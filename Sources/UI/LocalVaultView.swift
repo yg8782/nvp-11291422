@@ -31,6 +31,8 @@ struct LocalVaultView: View {
     @State private var tab: Tab = .stored
     @State private var largestFirst = true
     @State private var importing = false
+    /// 导入进度 0...1，-1 表示还没开始（按钮上显示「导入中…」而不显示百分比）
+    @State private var importPct: Double = -1
     @State private var pendingDelete: VideoItem?
     @State private var opened: VideoItem?
     @State private var compareRan = false
@@ -455,7 +457,7 @@ struct LocalVaultView: View {
                 HStack(spacing: 5) {
                     if importing { ProgressView().tint(Theme.gold).scaleEffect(0.65) }
                     else { Image(systemName: "plus.circle.fill").font(.system(size: 12, weight: .semibold)) }
-                    Text(importing ? "导入中…" : "导入").font(.system(size: 11.5, weight: .semibold))
+                    Text(importing ? importLabel : "导入").font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundColor(Theme.gold)
                 .padding(.horizontal, 10).padding(.vertical, 5)
@@ -818,25 +820,34 @@ struct LocalVaultView: View {
         return Array(Set(types))
     }
 
+    /// 按钮上那行字：有百分比就报百分比，没有就报「导入中…」
+    private var importLabel: String {
+        if importPct >= 0 { return "导入中 \(Int(importPct * 100))%" }
+        return "导入中…"
+    }
+
     private func presentImporter() {
         FilePickerPresenter.present(types: videoTypes, allowsMultiple: true) { urls in
             guard !urls.isEmpty else { importing = false; return }
             importing = true
+            importPct = 0
+            NVTrace.mark("import-picked", "\(urls.count) 个 · \(urls.first?.lastPathComponent ?? "")")
+            ToastHub.shared.show("收到 \(urls.count) 个，开始导入…")
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = LocalLibrary.shared.importURLs(urls)
+                let r = LocalLibrary.shared.importURLs(urls) { _, p in
+                    DispatchQueue.main.async { importPct = p }
+                }
                 DispatchQueue.main.async {
                     importing = false
+                    importPct = -1
                     store.refreshLocal()
                     runCompare()
-                    if r.added > 0 {
-                        ToastHub.shared.show("已导入 \(r.added) 部" + (r.failed > 0 ? "，\(r.failed) 个没成功" : ""))
-                    } else {
-                        ToastHub.shared.show("没导进来，看看选的是不是视频文件")
-                    }
+                    ToastHub.shared.show(r.summary)
                 }
             }
         } onCancel: {
             importing = false
+            importPct = -1
         }
     }
 }

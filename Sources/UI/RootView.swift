@@ -19,6 +19,8 @@ struct RootView: View {
     /// 专区列表不再常驻在主页上，点「切换」才弹出来
     @State private var showCats = false
     @State private var importing = false
+    /// 导入进度 0...1，-1 表示还没开始
+    @State private var importPct: Double = -1
     @State private var importMsg: String?
     /// 欧美 8 大厂周更的进度（跑的时候这一行会跟着变）
     @ObservedObject private var weekly = StudioWeekly.shared
@@ -220,22 +222,25 @@ struct RootView: View {
             handlePick(urls)
         } onCancel: {
             importing = false
+            importPct = -1
         }
     }
 
     private func handlePick(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         importing = true
+        importPct = 0
+        NVTrace.mark("import-picked", "\(urls.count) 个 · \(urls.first?.lastPathComponent ?? "")")
+        ToastHub.shared.show("收到 \(urls.count) 个，开始导入…")
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = LocalLibrary.shared.importURLs(urls)
+            let r = LocalLibrary.shared.importURLs(urls) { _, p in
+                DispatchQueue.main.async { importPct = p }
+            }
             DispatchQueue.main.async {
                 importing = false
+                importPct = -1
                 store.refreshLocal()
-                if r.added > 0 {
-                    importMsg = "已导入 \(r.added) 部" + (r.failed > 0 ? "，\(r.failed) 个没成功" : "")
-                } else {
-                    importMsg = "没导进来，看看选的是不是视频文件"
-                }
+                importMsg = r.summary
             }
         }
     }
@@ -699,7 +704,7 @@ struct RootView: View {
                                     Image(systemName: "plus.circle.fill")
                                         .font(.system(size: 13, weight: .semibold))
                                 }
-                                Text(importing ? "导入中…" : "导入视频")
+                                Text(importing ? (importPct >= 0 ? "导入中 \(Int(importPct * 100))%" : "导入中…") : "导入视频")
                                     .font(.system(size: 12.5, weight: .semibold))
                             }
                             .foregroundColor(Theme.gold)

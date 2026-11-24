@@ -53,6 +53,8 @@ struct DocumentPicker: UIViewControllerRepresentable {
 final class FilePickerBox: NSObject, UIDocumentPickerDelegate {
     private let onPick: ([URL]) -> Void
     private let onCancel: (() -> Void)?
+    /// 是不是已经给过回复了。给过就不再兜底，免得一次点击提示两遍。
+    private(set) var answered = false
 
     init(onPick: @escaping ([URL]) -> Void, onCancel: (() -> Void)?) {
         self.onPick = onPick
@@ -60,12 +62,32 @@ final class FilePickerBox: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        FilePickerPresenter.release(controller)
-        if urls.isEmpty { onCancel?() } else { onPick(urls) }
+        guard !answered else { return }
+        answered = true
+        NVTrace.mark("import-picked", "\(urls.count) 个")
+        // 先把回调抓住，再异步放掉 delegate：在自己的回调里立刻把 box 释放掉，
+        // 等于回调走到一半把座子抽了，属于「点了没反应」的经典死法之一。
+        let pick = onPick
+        let cancel = onCancel
+        DispatchQueue.main.async { FilePickerPresenter.release(controller) }
+        if urls.isEmpty { cancel?() } else { pick(urls) }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        FilePickerPresenter.release(controller)
+        guard !answered else { return }
+        answered = true
+        let cancel = onCancel
+        DispatchQueue.main.async { FilePickerPresenter.release(controller) }
+        cancel?()
+    }
+
+    /// 选择器自己关掉了，可两个回调一个都没来——点「打开」石沉大海就是这个。
+    /// 兜底给一句话，别让界面停在「什么都没发生」。
+    func silentDismiss() {
+        guard !answered else { return }
+        answered = true
+        NVTrace.mark("import-picker-silent", "选择器关了但没回调")
+        ToastHub.shared.show("系统没把文件交回来，再点一次「导入」试试")
         onCancel?()
     }
 }
@@ -96,7 +118,41 @@ enum FilePickerPresenter {
             let box = FilePickerBox(onPick: onPick, onCancel: onCancel)
             retained[ObjectIdentifier(vc)] = box
             vc.delegate = box
-            host.present(vc, animated: true, completion: nil)
+            presentWithRetry(vc, on: host, box: box, tries: 0)
+        }
+    }
+
+    /// 有时候这一刻栈顶还在转场，直接 present 会被系统静默吞掉。让一步重试。
+    private static func presentWithRetry(_ vc: UIDocumentPickerViewController,
+                                         on host: UIViewController,
+                                         box: FilePickerBox,
+                                         tries: Int) {
+        if host.presentedViewController != nil, tries < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                presentWithRetry(vc, on: topViewController() ?? host, box: box, tries: tries + 1)
+            }
+            return
+        }
+        host.present(vc, animated: true) {
+            watch(vc, box: box, ticks: 0)
+        }
+    }
+
+    /// 盯住这次选择：两秒后如果它已经不在屏幕上了，却既没 pick 也没 cancel，
+    /// 就是系统把选择器收了、文件没交出来——给一句提示，别让用户对着无反应的界面猜。
+    private static func watch(_ vc: UIDocumentPickerViewController,
+                              box: FilePickerBox,
+                              ticks: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if box.answered { return }
+            if ticks >= 4 {
+                let onScreen = vc.presentingViewController != nil && vc.view.window != nil
+                if !onScreen {
+                    box.silentDismiss()
+                    return
+                }
+            }
+            if ticks < 3600 { watch(vc, box: box, ticks: ticks + 1) }
         }
     }
 

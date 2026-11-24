@@ -232,52 +232,261 @@ final class LocalLibrary: ObservableObject {
 
     // MARK: - 导入
 
-    /// 从「文件」App / 其它 App 选进来的文件，拷进 App 自己的目录（外部目录一拔就找不到）
+    /// 一次导入的账。失败必须带得出原因——用户看不见原因，只能干瞪眼说「没反应」。
+    struct ImportOutcome {
+        var added = 0
+        var failed = 0
+        var bytes: Int64 = 0
+        var reasons: [String] = []
+
+        var summary: String {
+            if added > 0 && failed == 0 { return "已导入 \(added) 部" }
+            if added > 0 {
+                let why = reasons.first.map { "（\($0)）" } ?? ""
+                return "已导入 \(added) 部，\(failed) 个没成功\(why)"
+            }
+            if let why = reasons.first { return "没导进来：\(why)" }
+            return "没导进来，看看选的是不是视频文件"
+        }
+    }
+
+    /// 导入进度：后台线程写，界面自己回主线程刷。拷大文件时按 0.2 秒节流，别把主线程刷爆。
+    final class ImportProgress {
+        let total: Int64
+        private(set) var done: Int64 = 0
+        private(set) var name: String = ""
+        private let cb: ((String, Double) -> Void)?
+        private var last = Date.distantPast
+
+        init(total: Int64, cb: ((String, Double) -> Void)?) {
+            self.total = total
+            self.cb = cb
+        }
+
+        func setName(_ n: String) {
+            name = n
+            emit()
+        }
+
+        func advance(_ n: Int64) {
+            done &+= n
+            let now = Date()
+            guard now.timeIntervalSince(last) > 0.2 else { return }
+            last = now
+            emit()
+        }
+
+        func emit() {
+            guard let cb = cb else { return }
+            // 拿不到总量就给 -1：界面显示「导入中…」而不是一个永远不动的 0%
+            let p: Double = total > 0 ? min(0.999, Double(done) / Double(total)) : -1
+            cb(name, p)
+        }
+    }
+
+    /// 从「文件」App / 其它 App 选进来的文件，拷进 App 自己的目录（外部目录一拔就找不到）。
+    ///
+    /// 这一版把三处一起修掉，全都是「点打开没反应」的根：
+    /// ① 走 NSFileCoordinator 协调读：网盘 / SMB / 第三方文件提供者给的地址，裸 copyItem
+    ///    经常直接抛错；旧代码失败后会拿 Data(contentsOf:) 把整部片读进内存，
+    ///    6 个 G 的片子能把进程当场撑死，表现就是点了没反应、然后 App 没了。
+    /// ② 改字节流分块拷（每块 4M），边拷边回进度，屏幕上一直有数在动。
+    /// ③ 后缀不认识就读文件头认容器（下载器改过后缀的片子），认出来照样收。
     @discardableResult
-    func importURLs(_ urls: [URL]) -> (added: Int, failed: Int) {
-        var added = 0, failed = 0
+    func importURLs(_ urls: [URL], onProgress: ((String, Double) -> Void)? = nil) -> ImportOutcome {
+        var out = ImportOutcome()
+        NVTrace.mark("import-start", "\(urls.count) 个")
+
+        var total: Int64 = 0
+        for u in urls { total &+= byteSize(u) }
+        let prog = ImportProgress(total: total, cb: onProgress)
+
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-            if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                // 选了整个文件夹：里面的视频全搬进来
-                if let e = fm.enumerator(at: url, includingPropertiesForKeys: nil,
-                                         options: [.skipsHiddenFiles]) {
-                    for case let f as URL in e where Self.videoExts.contains(f.pathExtension.lowercased()) {
-                        if copyIn(f) {
-                            added += 1
-                            copySideSubtitles(for: f)
-                        } else { failed += 1 }
-                    }
-                }
-                continue
-            }
-            guard Self.videoExts.contains(url.pathExtension.lowercased()) else {
-                failed += 1
-                continue
-            }
-            if copyIn(url) {
-                added += 1
-                copySideSubtitles(for: url)
-            } else { failed += 1 }
+            importTree(url, out: &out, prog: prog)
         }
+
+        prog.emit()
         refresh()
-        return (added, failed)
+        NVTrace.mark("import-done", "成 \(out.added) 败 \(out.failed) · \(out.reasons.first ?? "-")")
+        return out
     }
 
-    private func copyIn(_ src: URL) -> Bool {
-        let dest = uniqueDest(for: src.lastPathComponent)
-        do {
-            try fm.copyItem(at: src, to: dest)
-            return true
-        } catch {
-            // 跨盘拷贝有时要先读数据
-            if let data = try? Data(contentsOf: src, options: .mappedIfSafe) {
-                return (try? data.write(to: dest)) != nil
+    private func importTree(_ url: URL, out: inout ImportOutcome, prog: ImportProgress) {
+        if isDirectory(url) {
+            guard let e = fm.enumerator(at: url,
+                                        includingPropertiesForKeys: [.isDirectoryKey],
+                                        options: [.skipsHiddenFiles]) else { return }
+            for case let f as URL in e where !isDirectory(f) {
+                importFile(f, out: &out, prog: prog)
             }
-            return false
+        } else {
+            importFile(url, out: &out, prog: prog)
         }
+    }
+
+    private func importFile(_ src: URL, out: inout ImportOutcome, prog: ImportProgress) {
+        prog.setName(src.lastPathComponent)
+
+        guard let ext = detectVideoExt(src) else {
+            out.failed += 1
+            out.reasons.append("\(src.lastPathComponent) 不是能播的视频格式")
+            return
+        }
+
+        let need = byteSize(src)
+        let free = freeSpace()
+        if need > 0, free > 0, need + 200 * 1024 * 1024 > free {
+            out.failed += 1
+            out.reasons.append("空间不够，要 \(Self.humanSize(need))，剩 \(Self.humanSize(free))")
+            return
+        }
+
+        let dest = uniqueDest(for: destName(for: src, ext: ext))
+        do {
+            try copyStreaming(src, to: dest, prog: prog)
+            out.added += 1
+            out.bytes &+= byteSize(dest)
+            copySideSubtitles(for: src)
+        } catch {
+            out.failed += 1
+            out.reasons.append("\(src.lastPathComponent) \(reasonText(error))")
+            try? fm.removeItem(at: dest)
+        }
+    }
+
+    // MARK: 拷贝本体
+
+    private func copyStreaming(_ src: URL, to dest: URL, prog: ImportProgress) throws {
+        var coordError: NSError?
+        var inner: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: src, options: .withoutChanges,
+                               error: &coordError) { readable in
+            do { try copyStream(readable, to: dest, prog: prog) }
+            catch { inner = error }
+        }
+        if let e = inner { throw e }
+        if let e = coordError, !fm.fileExists(atPath: dest.path) { throw e }
+    }
+
+    private func copyStream(_ src: URL, to dest: URL, prog: ImportProgress) throws {
+        fm.createFile(atPath: dest.path, contents: nil)
+        guard let reader = try? FileHandle(forReadingFrom: src) else {
+            throw NSError(domain: "nv.import", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "读不到源文件"])
+        }
+        guard let writer = try? FileHandle(forWritingTo: dest) else {
+            try? reader.close()
+            throw NSError(domain: "nv.import", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "写不进 App 目录"])
+        }
+        defer { try? reader.close(); try? writer.close() }
+
+        while true {
+            let chunk = try reader.read(upToCount: 4 * 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            try writer.write(contentsOf: chunk)
+            prog.advance(Int64(chunk.count))
+        }
+    }
+
+    // MARK: 认文件
+
+    private func isDirectory(_ u: URL) -> Bool {
+        (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+    }
+
+    private func byteSize(_ u: URL) -> Int64 {
+        if let v = try? u.resourceValues(forKeys: [.fileSizeKey, .totalFileSizeKey]) {
+            if let t = v.totalFileSize { return Int64(t) }
+            if let s = v.fileSize { return Int64(s) }
+        }
+        return 0
+    }
+
+    private func freeSpace() -> Int64 {
+        if let v = try? documents.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let n = v.volumeAvailableCapacityForImportantUsage {
+            return Int64(n)
+        }
+        if let a = try? fm.attributesOfFileSystem(forPath: documents.path),
+           let n = a[.systemFreeSize] as? NSNumber {
+            return n.int64Value
+        }
+        return 0
+    }
+
+    static func humanSize(_ n: Int64) -> String {
+        if n <= 0 { return "0" }
+        let g = Double(n) / 1_073_741_824.0
+        if g >= 1 { return String(format: "%.1fG", g) }
+        let m = Double(n) / 1_048_576.0
+        return String(format: "%.0fM", m)
+    }
+
+    /// 先看后缀，后缀不认识就读文件头认容器
+    private func detectVideoExt(_ u: URL) -> String? {
+        let ext = u.pathExtension.lowercased()
+        if Self.videoExts.contains(ext) { return ext }
+        if let s = LocalLibrary.sniffHead(u) { return s }
+        var s: String?
+        let c = NSFileCoordinator()
+        var err: NSError?
+        c.coordinate(readingItemAt: u, options: .withoutChanges, error: &err) { readURL in
+            s = LocalLibrary.sniffHead(readURL)
+        }
+        return s
+    }
+
+    /// 读头 64 字节认容器。下载器改过后缀、或网盘给的 .stored 这类，靠它认。
+    static func sniffHead(_ u: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: u) else { return nil }
+        defer { try? h.close() }
+        guard let head = try? h.read(upToCount: 64), head.count >= 8 else { return nil }
+        let b = [UInt8](head)
+
+        func text(_ from: Int, _ to: Int) -> String {
+            guard from >= 0, to <= b.count, from < to else { return "" }
+            return String(bytes: b[from..<to], encoding: .ascii) ?? ""
+        }
+
+        if b.count >= 12, text(4, 8) == "ftyp" {
+            let brand = text(8, 12)
+            if brand.hasPrefix("qt") { return "mov" }
+            if brand.hasPrefix("3g") { return "3gp" }
+            if brand.hasPrefix("M4V") { return "m4v" }
+            return "mp4"
+        }
+        if b[0] == 0x1A, b[1] == 0x45, b[2] == 0xDF, b[3] == 0xA3 { return "mkv" }
+        if text(0, 4) == "RIFF", text(8, 12) == "AVI " { return "avi" }
+        if text(0, 3) == "FLV" { return "flv" }
+        if text(0, 4) == ".RMF" { return "rmvb" }
+        if text(0, 4) == "OggS" { return "ogv" }
+        if b[0] == 0x30, b[1] == 0x26, b[2] == 0xB2, b[3] == 0x75 { return "wmv" }
+        if b[0] == 0x47 { return "ts" }
+        if b[0] == 0x00, b[1] == 0x00, b[2] == 0x01, b[3] == 0xBA { return "mpg" }
+        return nil
+    }
+
+    private func destName(for src: URL, ext: String) -> String {
+        var base = src.deletingPathExtension().lastPathComponent
+        if base.isEmpty { base = "video-\(Int(Date().timeIntervalSince1970))" }
+        return base + "." + ext
+    }
+
+    private func reasonText(_ e: Error) -> String {
+        let ns = e as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            switch ns.code {
+            case NSFileReadNoPermissionError: return "没有读权限"
+            case NSFileReadNoSuchFileError: return "源文件读不到了（网盘/共享盘断开了？）"
+            case NSFileWriteOutOfSpaceError: return "空间不够"
+            default: break
+            }
+        }
+        return "没拷进来（\(ns.localizedDescription)）"
     }
 
     // MARK: - 顺带把同名字幕搬进来
