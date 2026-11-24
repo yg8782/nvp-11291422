@@ -305,6 +305,8 @@ struct RootView: View {
                 // 进收藏页先自检一遍：老版本只留了 id 的、下完以后 id 变了的、
                 // 快照和 ids 对不上的，都在这一步对齐，不用用户自己找按钮。
                 store.repairFavorites()
+                // 主库那会儿可能还在路上，落地之后再对一遍
+                Task { await store.refillFavorites() }
             }
             NavIconButton(icon: "clock.arrow.circlepath",
                           active: store.section == .history) {
@@ -677,7 +679,7 @@ struct RootView: View {
                                detail: favoriteEmptyDetail,
                                actionTitle: store.query.isEmpty ? "重新整理收藏" : "清空搜索") {
                     if store.query.isEmpty {
-                        ToastHub.shared.show(store.repairFavorites())
+                        Task { ToastHub.shared.show(await store.refillFavorites()) }
                     } else {
                         store.setQuery("")
                     }

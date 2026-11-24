@@ -109,8 +109,15 @@ final class AppStore: ObservableObject {
 
     /// 收藏到底存成什么样了，直接摆到收藏页上。
     /// 以前这事完全是黑箱：心形亮了、收藏页空着，只能靠猜。现在数字摆在明面上。
+    /// 收藏里有几条只有 id、没有卡片（老版本留下的、或者写盘时丢了的）。
+    /// 这几条在收藏页也要摆出来，不能因为「查不到卡」就整条消失。
+    var favMissingCount: Int { favorites.filter { favCards[$0] == nil }.count }
+
     var favHealth: String {
         var s = "收藏 \(favorites.count) 条 · 卡片快照 \(favCards.count) 张"
+        if favMissingCount > 0 {
+            s += " · 待补 \(favMissingCount) 条"
+        }
         // 顺带把盘上那份文件的情况说出来：文件在不在、多大。
         // 出问题的时候这三个数一比，就知道是没存上、存了没读出来、还是存了读出来了但没铺到页面上。
         if let attr = try? FileManager.default.attributesOfItem(atPath: favFileURL.path),
@@ -1349,7 +1356,14 @@ final class AppStore: ObservableObject {
                 if let r = XxxClub.shared.records.first(where: { $0.infohash.lowercased() == h }),
                    let card = XxxClub.makeCard(r, filtered: false) {
                     if seen.insert(id).inserted { out.append(card) }
+                    continue
                 }
+            }
+            // 4) 三条路都没认出来：也要摆一张占位卡。
+            //    以前这里是 `continue`，于是「收藏 2 条」下面一片空白，
+            //    看着就跟收藏全丢了没区别。现在至少看得见有这一条。
+            if let ph = Self.placeholderCard(id), seen.insert(id).inserted {
+                out.append(ph)
             }
         }
 
@@ -1404,6 +1418,50 @@ final class AppStore: ObservableObject {
         favStoreNote = note
         invalidateFilter()
         return note
+    }
+
+    /// 「重新整理收藏」：冷启动时主库还在路上，先等它落地再对齐，
+    /// 不然刚打开就去捞，捞的是一张空表。
+    @discardableResult
+    func refillFavorites() async -> String {
+        if items.isEmpty {
+            await loadIfNeeded()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+        }
+        let note = repairFavorites()
+        invalidateFilter()
+        return note
+    }
+
+    /// 只留了 id、卡片怎么都找不回来的那一条：摆一张「占位卡」。
+    ///
+    /// 目的只有一个——别让人看到「收藏 2 条」下面一片空白。
+    /// 摆出来能看见是哪一条（磁力卡就把 infohash 前几位写上），
+    /// 点开还是能照常复制磁力 / 去站上搜。
+    static func placeholderCard(_ id: String) -> VideoItem? {
+        let isHash = id.hasPrefix("xc:")
+        let hash = isHash ? String(id.dropFirst(3)) : ""
+        let short = String(hash.prefix(12))
+        let title = isHash
+            ? "这一条的卡片信息没存下来 · \(short)…"
+            : "这一条的卡片信息没存下来"
+        var json: [String: Any] = [
+            "id": id,
+            "title": title,
+            "fname": "",
+            "code": "",
+            "cover": "",
+            "date": "",
+            "tags": ["待补全"],
+            "res": "",
+            "play": "",
+            "embed": "",
+            "source": "placeholder",
+            "label": "待补全",
+            "page": ""
+        ]
+        if isHash { json["code"] = short.uppercased() }
+        return VideoItem(json: json)
     }
 
     /// 快照那条片在主库里有没有同一部。比的是「去掉标点、小写」的前 24 个字符，

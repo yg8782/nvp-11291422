@@ -113,6 +113,11 @@ final class XxxClub: ObservableObject {
         static let onlyStudios = "nv.xc.onlyStudios"
     }
 
+    /// 「过验证」那一页开哪个地址：用户在设置里粘的那个优先，没粘就用第一个候选。
+    static var verifyBase: String {
+        MagnetSites.list(from: StudioWeekly.siteRaw).first ?? MagnetSites.primary
+    }
+
     /// 这一区默认只收 4K（用户的口径：只要 4K，别的不要）
     static var only4K: Bool {
         get {
@@ -1468,6 +1473,11 @@ final class XxxClub: ObservableObject {
                 usedHost = host
                 break
             }
+            if crawler.hitChallenge {
+                // 这个不是「站挂了」也不是「改版了」：页面停在验证页，过一次就好
+                notes.append("\(host) → 站上人机验证挡着（点顶栏「过验证」过一次就好）")
+                continue
+            }
             if let first = crawler.pageNotes.first {
                 // 第一行是首页/列表页的真实样子，最关键；后面几行（翻列表、退回首页）一起带上，
                 // 一次就能看出是「站改版了没认出来」还是「站把请求挡了」。
@@ -1483,7 +1493,9 @@ final class XxxClub: ObservableObject {
         guard !hits.isEmpty else {
             diag = notes
             var msg: String
-            if notes.contains(where: { $0.contains("源站故障") }) {
+            if notes.contains(where: { $0.contains("人机验证") }) {
+                msg = "站上有人机验证挡着。点顶栏「过验证」，过一次回来再抓"
+            } else if notes.contains(where: { $0.contains("源站故障") }) {
                 msg = "站点在故障：候选域名回的都是 5xx（站自己挂了，不是你这边的问题）"
             } else if notes.contains(where: { $0.contains("被挡") }) {
                 msg = "站点把请求挡了（换网络或等一会儿再试）"

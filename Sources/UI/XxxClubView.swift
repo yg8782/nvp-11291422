@@ -9,6 +9,8 @@ import UIKit
 struct XxxClubView: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject private var club = XxxClub.shared
+    /// 站方人机验证状态（撞上挑战页时「过验证」那颗按钮会亮起来）
+    @ObservedObject private var gate = SiteChallenge.shared
 
     @State private var playItem: VideoItem?
     /// 切到某位演员的作品墙（nil = 看整片墙）
@@ -27,6 +29,8 @@ struct XxxClubView: View {
     @State private var showLocalDone = false
     /// 站点体检结果（「查站」那张纸）
     @State private var showDiag = false
+    /// 人机验证页（站要你确认「是人类」时用）
+    @State private var showVerify = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,6 +47,11 @@ struct XxxClubView: View {
         }
         .sheet(isPresented: $showDiag) {
             diagSheet
+        }
+        .sheet(isPresented: $showVerify) {
+            SiteVerifyView(base: XxxClub.verifyBase) { ok in
+                if ok { ToastHub.shared.show("验证过了，接着抓片") }
+            }
         }
         .alert("没下成", isPresented: Binding(
             get: { failure != nil },
@@ -210,6 +219,30 @@ struct XxxClubView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(club.running)
+
+                // Cloudflare 那种「确认一下是人类」：抓取容器是离屏的，
+                // 要真点一下的页面在离屏容器里点不到，只能摆到台前来。
+                Button {
+                    showVerify = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("过验证")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(gate.challengeSeen ? Theme.gold : Theme.dim)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(gate.challengeSeen
+                                  ? Theme.gold.opacity(0.14) : Color.white.opacity(0.06))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Theme.gold.opacity(gate.challengeSeen ? 0.34 : 0), lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
             }
 
             searchRow

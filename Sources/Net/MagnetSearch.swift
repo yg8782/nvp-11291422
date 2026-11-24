@@ -504,8 +504,11 @@ final class MagnetCrawler {
     /// 状态回调（界面状态行用）
     var onPhase: (@MainActor (String) -> Void)?
 
-    private static let ua = "Mozilla/5.0 (iPad; CPU OS 16_5 like Mac OS X) "
-        + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1"
+    /// 这一趟有没有撞上人机验证页
+    private(set) var hitChallenge = false
+
+    /// 和可见验证页同一份 UA（cf_clearance 绑 UA，两边不一致等于没过）
+    private static let ua = SiteChallenge.ua
 
     private func say(_ s: String) {
         note = s
@@ -518,6 +521,7 @@ final class MagnetCrawler {
     func probe(base rawBase: String, query: String,
                budget: Double) async -> (ok: Bool, template: String, hits: [MagnetHit], note: String) {
         deadline = Date().addingTimeInterval(max(20, budget))
+        hitChallenge = false
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else {
             return (false, "", [], "站点地址不对（要 http:// 或 https:// 开头）")
@@ -573,6 +577,7 @@ final class MagnetCrawler {
                 studios: [String], allow4K: Bool, allow1080: Bool,
                 maxDetail: Int, budget: Double, nameQuery: String = "") async -> [MagnetHit] {
         deadline = Date().addingTimeInterval(max(15, budget))
+        hitChallenge = false
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else { return [] }
         guard let url = Self.searchURL(template: template, base: base, query: query) else { return [] }
@@ -648,6 +653,7 @@ final class MagnetCrawler {
                      pages: Int, detailPerPage: Int, maxDetail: Int,
                      budget: Double) async -> PagedOutcome {
         deadline = Date().addingTimeInterval(max(25, budget))
+        hitChallenge = false
         defer { close() }
         var out = PagedOutcome()
         guard let base = Self.normalizeBase(rawBase) else { out.note = "站点地址看不懂"; return out }
@@ -842,10 +848,14 @@ final class MagnetCrawler {
     /// 跑一次这个就能分清是哪一种，不用来回猜。
     func inspect(base rawBase: String, paths: [String], budget: Double) async -> [String] {
         deadline = Date().addingTimeInterval(max(25, budget))
+        hitChallenge = false
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else { return ["地址看不懂：\(rawBase)"] }
         var out: [String] = []
         guard await load(base, timeout: step(22)) else {
+            if hitChallenge {
+                return ["首页停在人机验证页 · 点顶上「过验证」过一次再来"]
+            }
             let why = nav.failure.map { "（\(String($0.prefix(30)))）" } ?? ""
             return ["首页没打开（超时 / 被挡 / 域名没解析）\(why)"]
         }
@@ -875,12 +885,17 @@ final class MagnetCrawler {
     func browse(base rawBase: String, paths: [String], maxDetail: Int,
                 budget: Double) async -> [MagnetHit] {
         deadline = Date().addingTimeInterval(max(25, budget))
+        hitChallenge = false
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else { return [] }
         say("打开 \(base.host ?? "") …")
         guard await openHome(base) else {
-            let why = nav.failure.map { "（\(String($0.prefix(30)))）" } ?? ""
-            pageNotes.append("首页没打开（超时 / 被挡 / 域名没解析）\(why)")
+            if hitChallenge {
+                pageNotes.append("首页停在人机验证页 · 要过一次验证（顶上「过验证」）")
+            } else {
+                let why = nav.failure.map { "（\(String($0.prefix(30)))）" } ?? ""
+                pageNotes.append("首页没打开（超时 / 被挡 / 域名没解析）\(why)")
+            }
             return []
         }
 
@@ -967,6 +982,7 @@ final class MagnetCrawler {
     /// 拼不出来就退回 URL，至少不会是一条没名字的记录。
     func single(link rawLink: String, base rawBase: String) async -> MagnetHit? {
         deadline = Date().addingTimeInterval(70)
+        hitChallenge = false
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else { return nil }
         let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1244,10 +1260,15 @@ final class MagnetCrawler {
         if #available(iOS 14.0, *) {
             cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         }
+        // 挑战页会先问「这页看得见吗」，看不见就直接摆图不跑脚本。
+        // 这里让它一律以为在可见前台上。
+        cfg.userContentController.addUserScript(SiteChallenge.stealthScript())
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 414, height: 900), configuration: cfg)
         w.customUserAgent = Self.ua
         w.navigationDelegate = nav
-        w.isHidden = true
+        // 关键：挂到离屏窗口上。以前这里只 isHidden = true，
+        // 那一档 WebKit 会停掉 requestAnimationFrame，挑战页永远算不完。
+        OffscreenWebHost.shared.attach(w)
         web = w
         return w
     }
@@ -1257,19 +1278,41 @@ final class MagnetCrawler {
         w.stopLoading()
         nav.reset()
         w.load(URLRequest(url: url, timeoutInterval: timeout))
-        let end = Date().addingTimeInterval(timeout)
+        var end = Date().addingTimeInterval(timeout)
+        var extended = false
         while Date() < end {
             try? await Task.sleep(nanoseconds: 400_000_000)
             if Task.isCancelled { return false }
             guard let s = await jsString("document.readyState + '|' + (document.title || '')", timeout: 5) else { continue }
             if s.hasPrefix("complete") {
-                if s.contains("Just a moment") || s.contains("请稍候")
-                    || s.contains("Attention Required") || s.contains("Checking your browser") {
+                if Self.isChallenge(s) {
+                    // 撞上人机验证：多半在自动算，再多给一轮时间。
+                    noteChallenge()
+                    if !extended {
+                        extended = true
+                        end = Date().addingTimeInterval(14)
+                    }
                     continue
                 }
                 return true
             }
         }
+        return false
+    }
+
+    private func noteChallenge() {
+        if !hitChallenge {
+            hitChallenge = true
+            SiteChallenge.shared.markChallenge()
+        }
+    }
+
+    /// 这页是不是「人机验证 / 正在检查浏览器」那一类。
+    static func isChallenge(_ s: String) -> Bool {
+        let keys = ["Just a moment", "请稍候", "Attention Required", "Checking your browser",
+                    "Verify you are human", "确认您是人类", "人机验证", "cf-challenge",
+                    "Enable JavaScript and cookies", "DDoS protection"]
+        for k in keys where s.localizedCaseInsensitiveContains(k) { return true }
         return false
     }
 
@@ -1297,6 +1340,7 @@ final class MagnetCrawler {
     private func close() {
         web?.stopLoading()
         web?.configuration.userContentController.removeAllUserScripts()
+        if let w = web { OffscreenWebHost.shared.detach(w) }
         web = nil
     }
 }

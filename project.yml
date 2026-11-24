@@ -86,6 +86,7 @@ targets:
       - path: Sources/Net/SehuaPlaySource.swift
       - path: Sources/Net/SehuaSubtitleZone.swift
       - path: Sources/Net/MagnetSearch.swift
+      - path: Sources/Net/SiteChallenge.swift
       - path: Sources/Net/MagnetSites.swift
       - path: Sources/Net/MissAVActress.swift
       - path: Sources/Net/RealtimeSource.swift
@@ -116,6 +117,7 @@ targets:
       - path: Sources/UI/KakaLibraryView.swift
       - path: Sources/UI/LocalVaultView.swift
       - path: Sources/UI/XxxClubView.swift
+      - path: Sources/UI/SiteVerifyView.swift
       - path: Resources/Assets.xcassets
       - path: Resources/115-jp.json
       - path: Resources/free-115.json
@@ -152,8 +154,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.272.0"
-        CURRENT_PROJECT_VERSION: "317"
+        MARKETING_VERSION: "4.273.0"
+        CURRENT_PROJECT_VERSION: "318"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"
