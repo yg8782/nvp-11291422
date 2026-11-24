@@ -1351,6 +1351,10 @@ struct PlayerScreen: View {
     /// 转场那一帧就把控制条 / 面板 / 手势层 / 封面全建出来，老机型背不动，
     /// 系统会直接把进程收掉——留痕停在 player-body 之后、player-appear 之前（2026-11-24 实测）。
     @State private var uiReady = false
+    /// 335：第二波。手势层（那一大坨手势）先不建，等画面层稳住半秒再挂。
+    /// 334 的留痕把死点锁在 ui-build-start 之后、ui-build-done 之前的那一下，
+    /// 也就是「整棵树一次性建完」这一下；先把手势层这一坨摘出去，看它是不是凶手。
+    @State private var layerB = false
     /// 起播那几秒左上角显示构建号：出问题时截个图，一眼就知道装的是哪一版。
     /// 以前连着几轮都在拿旧版的截图推新代码，白折腾。
     @State private var showBuildTag = true
@@ -3077,7 +3081,14 @@ struct PlayerScreen: View {
     /// 整棵播放页（控制条 / 面板 / 手势层 / 封面全在这）。
     /// 首帧不建它：见 body 里的 uiReady 和 bootVeil 的说明。
     private var playContent: some View {
-        ZStack {
+        // 335：这一页每重算一次 body 都会走这儿，markOnce 只记第一次落进哪条分支。
+        // 要是下一轮留痕连这一笔都没有，就说明死点还在更外层，别再来回猜树里哪块。
+        let _ = NVTrace.markOnce("l0-branch",
+                                 "ui-l0",
+                                 resolvedURL == nil
+                                   ? (isCloudItem ? "取地址中（115）" : "取地址中（别的路）")
+                                   : "地址到手，直接建画面")
+        let treeView = ZStack {
             Color.black.ignoresSafeArea()
 
             // 没画面时整屏可点：点空白处就把控制条拉回来。
@@ -3095,6 +3106,8 @@ struct PlayerScreen: View {
             // 流断开、带宽归零。以前只是把网页叠在上面，底下内核还在接着拉，
             // 结果同一部片两条线一起跑：双份带宽、还可能双份声音。
             if let resolvedURL, !show115Web, !showWebFallback {
+                let _ = NVTrace.markOnce("surface-branch", "surface-branch",
+                                         resolvedURL.isFileURL ? "本地片" : "网络流")
                 MPVSurface(url: resolvedURL,
                            startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
                            subtitleCandidates: localSubCandidates,
@@ -3112,13 +3125,19 @@ struct PlayerScreen: View {
                     // 表现就是「点了/划了没反应、下方的进度条怎么都出不来」。
                     .allowsHitTesting(false)
 
-                PlaybackGestureLayer(engine: engine,
-                                     onSingleTap: { toggleControls() },
-                                     onGestureEnded: { showControls() },
-                                     onEdgeSwipeBack: {
-                                         exitToHome()
-                                     })
-                    .ignoresSafeArea()
+                // 335：手势层这一步以后建（见 .onAppear 里的 ui-l1）。
+                // 它是这一页里最重的一块：双击、单击、上下滑、左右滑、边缘返回全挂在一起，
+                // 一次性跟画面层同时建，就是 334 留痕里「ui-build-start 之后一秒无声」的那一下。
+                if layerB {
+                    PlaybackGestureLayer(engine: engine,
+                                         onSingleTap: { toggleControls() },
+                                         onGestureEnded: { showControls() },
+                                         onEdgeSwipeBack: {
+                                             exitToHome()
+                                         })
+                        .ignoresSafeArea()
+                        .onAppear { NVTrace.markOnce("l1-built", "gesture-built") }
+                }
 
 
                 // 跳转反馈：拖完松手，这里写「跳到 12:34」+ 缓冲百分比，
@@ -3466,6 +3485,12 @@ struct PlayerScreen: View {
                 .transition(.opacity)
             }
         }
+
+        // 335：到这儿说明这棵树的值建出来了（还没摆上屏）。这一笔能分开两种完全不同的病：
+        // 只有 ui-l0、没有这一笔 = 死在"建这棵树"的过程里；
+        // 有这一笔、没有 ui-build-done = 树建出来了，死在摆上屏/布局那一步。
+        let _ = NVTrace.markOnce("l0-end", "ui-l0-end")
+        return treeView
     }
 
     var body: some View {
@@ -3515,6 +3540,9 @@ struct PlayerScreen: View {
         }
         .onAppear {
             NVTrace.mark("player-appear", westZone ? "欧美区" : item.sourceValue)
+            // 这一轮进程里播放页真的建起来了：心跳探子从这儿才开始跳，
+            // 进程一重启这个标记自动没了（334 拿落盘的旗当开关，重启后还在片墙上一路跳假心跳）。
+            NVTrace.playerLive(true)
             // 进了播放页就先立旗：下次启动判定「上次是不是死在起播这一段」看它，
             // 不再指望最后一行里刚好有个 player-* 的字样。
             PlayGuard.enterPlayer()
@@ -3524,15 +3552,23 @@ struct PlayerScreen: View {
             let slimNow = PlayGuard.slim
             let buildDelay: Double = slimNow ? 0.95 : 0.35
             let controlsDelay: Double = slimNow ? 1.9 : 0.8
+            // 335：手势层故意比画面层再晚半秒——334 的死点就在「一次建完」这一下。
+            let layerBDelay: Double = buildDelay + (slimNow ? 1.6 : 0.6)
             DispatchQueue.main.asyncAfter(deadline: .now() + buildDelay) {
                 guard !uiReady else { return }
                 ImageStore.shared.trimMemory()
                 NVTrace.mark("ui-build-start", slimNow ? "省内存档·晚建整棵树" : "常规建整棵树")
                 uiReady = true
-                // 这一帧是同步建树的：能走到下一轮 runloop，说明这棵树建完了
+                // 这一帧是同步建树的：能走到下一轮 runloop，说明这棵树建完了。
+                // 反过来，留痕里只有 ui-build-start、没有这一笔 = 主线程压根没回来 = 死在建树里。
                 DispatchQueue.main.async {
                     NVTrace.mark("ui-build-done", controlsVisible ? "含控制条" : "先只画面层")
                 }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + layerBDelay) {
+                guard !layerB else { return }
+                NVTrace.mark("ui-l1", "第二波：挂手势层")
+                layerB = true
             }
             // 控制条比整棵树再晚一点亮：先把画面层稳稳送上去，再挂那两百多行。
             DispatchQueue.main.asyncAfter(deadline: .now() + controlsDelay) {
@@ -3750,6 +3786,7 @@ struct PlayerScreen: View {
             }
         }
         .onDisappear {
+            NVTrace.playerLive(false)
             stopWatchdog()
             frameCheck?.cancel()
             frameCheck = nil
@@ -7244,6 +7281,7 @@ struct PlayerScreen: View {
     private func resolveCloud(fresh: Bool = false) async {
         guard !cloudResolving else { return }
         cloudResolving = true
+        NVTrace.mark("cloud-fetch-start", fresh ? "手动重取" : "")
         cloudResolveAt = Date()
         defer {
             cloudResolving = false
@@ -7295,6 +7333,7 @@ struct PlayerScreen: View {
         let pick = pending115Pick.isEmpty ? item.id : pending115Pick
         do {
             let url = try await cloudStream(pickcode: pick, skipCache: fresh)
+            NVTrace.mark("cloud-fetch-ok", "直链到手")
             cloudURL = url
             sessionID += 1
             // 欧美区：115 现在对 App 自己的请求（含本机中转）回 403 空包，
@@ -7311,6 +7350,8 @@ struct PlayerScreen: View {
             // 高档常被 403 跳过，所以这一步不能省。
             if cloudURL != nil { startQualityLadder(pick: pick) }
         } catch {
+            NVTrace.mark("cloud-fetch-fail",
+                         (error as? LocalizedError)?.errorDescription ?? "取流失败")
             // 欧美区先给「115 内核播」这一级一次机会：115 现在只给浏览器那条网络栈放流，
             // 原生这条取流（含本机中转）必然四档全空——再跑一轮诊断只是让人多等十几秒。
             if westDirectOnly, !web115Failed {
@@ -8444,6 +8485,7 @@ struct PlayerScreen: View {
         saveProgress()
         // 用户自己按返回走的：这不是「死在起播」，把旗收掉，别让下一次起播白背省内存档
         PlayGuard.leavePlayer()
+        NVTrace.playerLive(false)
         NotificationCenter.default.post(name: .nvBackToHome, object: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             dismiss()

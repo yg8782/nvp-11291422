@@ -41,6 +41,8 @@ enum PlayGuard {
         let steps = ["play-tap", "play-present", "player-build", "player-body",
                      "player-veil", "player-appear", "player-alive", "mpv-surface",
                      "west-pick-start", "west-pick-done", "west-cloud-done",
+                     "ui-build-start", "ui-build-done", "ui-l0", "ui-l1", "ui-l2",
+                     "surface-branch", "gesture-built", "cloud-fetch-start",
                      "kernel-build-queued", "kernel-build-start", "kernel-build-done"]
         // 标记优先：进过播放页还没好好出来 = 就是死在起播这一段。
         // 字面匹配留着兜底（标记之前的老记录没有旗）。
@@ -197,6 +199,19 @@ enum NVTrace {
     private static var hangReported = 0
     private static var watchStarted = false
 
+    /// 这一轮进程里播放页真的建起来了没有（只在内存里，进程一重启就没了）。
+    /// 心跳只在这上面写：落盘的旗子会跨进程活着，拿它当开关就会写出假心跳（334 的坑）。
+    private static var playerLive = false
+    private static func setPlayerLiveFlag(_ on: Bool) {
+        hangLock.lock(); playerLive = on; hangLock.unlock()
+    }
+    static var isPlayerLive: Bool {
+        hangLock.lock(); let v = playerLive; hangLock.unlock(); return v
+    }
+
+    /// 播放页建起来了 / 走掉了：给心跳探子用，界面层在 onAppear / 退出时各调一次。
+    static func playerLive(_ on: Bool) { setPlayerLiveFlag(on) }
+
     private static func setLastStep(_ s: String) {
         hangLock.lock(); lastStepName = s; hangLock.unlock()
         nvCrashLock.lock(); nvCrashLastStep = s; nvCrashLock.unlock()
@@ -222,7 +237,13 @@ enum NVTrace {
                 hangLock.unlock()
                 // 在播放页里：每秒留一格心跳。进程是被系统瞬间收掉的时候，
                 // 崩溃处理来不及跑，只有这几格能证明「最后活着到哪一秒、当时占了多少」。
-                if PlayGuard.diedInPlayer {
+                //
+                // ⚠️ 334 这里用的是 PlayGuard.diedInPlayer —— 那是一个**落盘的、跨进程都在**的旗，
+                // 只有用户正常退回主页才收。结果进程闪退重启之后，人还停在片墙上，
+                // 这个探子照样每秒写一句「播放页还活着」，把整整 30 秒的空档全记成了播放页心跳
+                // （21:19:50～21:20:19 那一段就是这么来的，全是假的）。
+                // 现在只认「这一轮进程里，播放页真的建起来了」——重启就自动归零。
+                if isPlayerLive {
                     lifeSync.lock(); lifeTick += 1; let tick = lifeTick; lifeSync.unlock()
                     if tick % 2 == 0 {
                         note("player-alive · 播放页还活着（最后一步 \(step.isEmpty ? "刚进页" : step)）")
