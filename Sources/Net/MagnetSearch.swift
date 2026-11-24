@@ -447,6 +447,44 @@ private struct ListEntry {
     var title: String
 }
 
+/// 记下每次导航真实返回的 HTTP 状态码和网络错误。
+///
+/// 为什么必须有这一层：站挂了的时候，网页内核交回来的是个空页面 —— 标题空、正文空，
+/// 跟「被挡了」「域名没了」长得一模一样，体检报告只能写「标题（空）」。
+/// 其实站那边回的是 502 / 520 纯文本错误页，只有状态码能把三种情况分开：
+/// 5xx = 站那边故障（等它修）、403/503 + 挑战页 = 被挡、拿不到状态 = 根本没连上。
+@MainActor
+private final class CrawlNavWatcher: NSObject, WKNavigationDelegate {
+    var status: Int?
+    var failure: String?
+    var finalURL: String?
+
+    func reset() {
+        status = nil
+        failure = nil
+        finalURL = nil
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if let r = navigationResponse.response as? HTTPURLResponse {
+            status = r.statusCode
+            finalURL = r.url?.absoluteString
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        failure = (error as NSError).localizedDescription
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failure = (error as NSError).localizedDescription
+    }
+}
+
 /// 在 App 自己的网页内核里打开站点搜索页，把磁力链捞回来。
 ///
 /// 为什么必须在网页内核里做：这类站挂在 Cloudflare 后面，机房 IP / 直连拿到的
@@ -455,6 +493,7 @@ private struct ListEntry {
 final class MagnetCrawler {
 
     private var web: WKWebView?
+    private let nav = CrawlNavWatcher()
     private var deadline = Date()
     private(set) var note = ""
     /// 这一趟每打开一个页面，页面本身到底长什么样（标题、有没有条目、是不是错误页）。
@@ -769,7 +808,20 @@ final class MagnetCrawler {
         let links = (a.count > 2 ? ((a[2] as? NSNumber)?.intValue ?? 0) : 0)
         let mags = (a.count > 3 ? ((a[3] as? NSNumber)?.intValue ?? 0) : 0)
         let loose = (a.count > 4 ? ((a[4] as? NSNumber)?.intValue ?? 0) : 0)
-        var s = "标题「\(title.isEmpty ? "(空)" : String(title.prefix(40)))」· 详情链接 \(links) 条 · 磁力 \(mags) · 疑似条目 \(loose)"
+        var s = ""
+        // 先报状态码：站挂了自己回 5xx 的时候，页面是空的，只有这一行说得清是谁的问题。
+        if let st = nav.status {
+            s += "HTTP \(st)"
+            if st >= 500 {
+                s += " · 源站故障（站点自己挂了，不是你的网络、也不是被挡）"
+            } else if st == 403 || st == 429 {
+                s += " · 被挡（机房 IP / 地区限制，换网络再试）"
+            }
+            s += " · "
+        } else if let f = nav.failure, !f.isEmpty {
+            s += "没连上（\(String(f.prefix(34)))） · "
+        }
+        s += "标题「\(title.isEmpty ? "(空)" : String(title.prefix(40)))」· 详情链接 \(links) 条 · 磁力 \(mags) · 疑似条目 \(loose)"
         let low = body.lowercased()
         if let r = body.range(of: "error code", options: .caseInsensitive) {
             s += " · 页面写着「\(String(body[r.lowerBound...]).prefix(22))」"
@@ -778,6 +830,8 @@ final class MagnetCrawler {
             s += " · 卡在验证页（Cloudflare）"
         } else if links == 0, mags == 0, !body.isEmpty {
             s += " · 页面正文「\(String(body.prefix(40)))」"
+        } else if links == 0, mags == 0, (nav.status ?? 200) >= 400 {
+            s += " · 错误页没有正文（站点把状态码丢回来就断了）"
         }
         return s
     }
@@ -792,7 +846,13 @@ final class MagnetCrawler {
         guard let base = Self.normalizeBase(rawBase) else { return ["地址看不懂：\(rawBase)"] }
         var out: [String] = []
         guard await load(base, timeout: step(22)) else {
-            return ["首页没打开（超时 / 被挡 / 域名没解析）"]
+            let why = nav.failure.map { "（\(String($0.prefix(30)))）" } ?? ""
+            return ["首页没打开（超时 / 被挡 / 域名没解析）\(why)"]
+        }
+        // 5xx 有时候只是那一下的后端抖动：等两秒再来一次，还是 5xx 才是真挂了。
+        if let st = nav.status, st >= 500, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            _ = await load(base, timeout: step(16))
         }
         out.append("首页：" + (await snapshot()))
         for path in paths.prefix(2) {
@@ -819,7 +879,8 @@ final class MagnetCrawler {
         guard let base = Self.normalizeBase(rawBase) else { return [] }
         say("打开 \(base.host ?? "") …")
         guard await openHome(base) else {
-            pageNotes.append("首页没打开（超时 / 被挡 / 域名没解析）")
+            let why = nav.failure.map { "（\(String($0.prefix(30)))）" } ?? ""
+            pageNotes.append("首页没打开（超时 / 被挡 / 域名没解析）\(why)")
             return []
         }
 
@@ -1185,6 +1246,7 @@ final class MagnetCrawler {
         }
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 414, height: 900), configuration: cfg)
         w.customUserAgent = Self.ua
+        w.navigationDelegate = nav
         w.isHidden = true
         web = w
         return w
@@ -1193,6 +1255,7 @@ final class MagnetCrawler {
     private func load(_ url: URL, timeout: Double) async -> Bool {
         let w = ensureWeb()
         w.stopLoading()
+        nav.reset()
         w.load(URLRequest(url: url, timeoutInterval: timeout))
         let end = Date().addingTimeInterval(timeout)
         while Date() < end {

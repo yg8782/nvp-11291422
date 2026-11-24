@@ -1482,9 +1482,16 @@ final class XxxClub: ObservableObject {
 
         guard !hits.isEmpty else {
             diag = notes
-            var msg = "站点这次没给片（域名可能换了，或者站暂时挡着）"
+            var msg: String
+            if notes.contains(where: { $0.contains("源站故障") }) {
+                msg = "站点在故障：候选域名回的都是 5xx（站自己挂了，不是你这边的问题）"
+            } else if notes.contains(where: { $0.contains("被挡") }) {
+                msg = "站点把请求挡了（换网络或等一会儿再试）"
+            } else {
+                msg = "站点这次没给片（域名可能换了，或者页面结构改了）"
+            }
             if let first = notes.first { msg += "。\(first)" }
-            lastNote = msg + "。点「查站」看是哪种情况"
+            lastNote = msg
             return
         }
 
@@ -1583,7 +1590,13 @@ final class XxxClub: ObservableObject {
             if out.count >= 9 { break }
         }
         diag = out
-        lastNote = "体检完了，结果在上面（可复制发我）"
+        let homeLines = out.filter { $0.contains("首页：") }
+        let deadHomes = homeLines.filter { $0.contains("源站故障") }.count
+        if !homeLines.isEmpty, deadHomes == homeLines.count {
+            lastNote = "候选域名全是 5xx：站点自己挂了，不是你这边的问题，过一阵再点一次「查站」"
+        } else {
+            lastNote = "体检完了，结果在上面（可复制发我）"
+        }
     }
 
 
