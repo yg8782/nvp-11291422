@@ -1335,7 +1335,10 @@ struct PlayerScreen: View {
     @StateObject private var engine = PlayerEngine()
     /// 已经不再相信「片里自带中文」这个判定了（那条轨是空的 / 名不副实）
     @State private var ignoreEmbeddedClaim = false
-    @State private var controlsVisible = true
+    /// 控制条先不建。老机型上它是一整块两百多行的重视图，跟画面层挤在同一帧里，
+    /// 起播那一下内存峰值会顶到系统上限（留痕：player-body 之后 1.76 秒进程就被收掉）。
+    /// 现在等首帧落定（见 onAppear）再亮出来。
+    @State private var controlsVisible = false
     /// 整棵播放页要不要建。首帧先只铺黑底（见 bootVeil）：
     /// 转场那一帧就把控制条 / 面板 / 手势层 / 封面全建出来，老机型背不动，
     /// 系统会直接把进程收掉——留痕停在 player-body 之后、player-appear 之前（2026-11-24 实测）。
@@ -3508,6 +3511,10 @@ struct PlayerScreen: View {
             // 别让第一帧同时去建控制条、面板、手势层和封面。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 if !uiReady { uiReady = true }
+            }
+            // 控制条比整棵树再晚一点亮：先把画面层稳稳送上去，再挂那两百多行。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                if !controlsVisible { showControls() }
             }
             // 只留本地开着：远程片一律不起播，别让它一头撞上去转圈。
             // 本地片不受影响（下面那条 isLocalItem 分支本来就是零网络）。
