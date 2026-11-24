@@ -51,12 +51,23 @@ enum QualityRank {
 /// 不记的话同一部片每次点开都要先黑九秒，比不换还烦。
 enum QualityLadderMemo {
     private static let key = "nv.115.ladderBlocked"
-    private static let gap: Double = 6 * 3600
+    // v4.276：以前是 6 小时。撞一次 115 没放行，这部片半天以内都不许再自动升档，
+    // 用户手动点「1080P」也还是 480，看着就是「升档根本没修好」。
+    // 现在 25 分钟：够久，不会每次点开都先黑九秒；又不至于一天之内彻底试不动。
+    private static let gap: Double = 25 * 60
 
     static func blocked(_ pick: String) -> Bool {
         guard !pick.isEmpty else { return false }
         guard let until = table()[pick] else { return false }
         return until > Date().timeIntervalSince1970
+    }
+
+    /// 手动解禁：面板里点「再试一次」时清掉这一部片的暂停记录
+    static func clear(_ pick: String) {
+        guard !pick.isEmpty else { return }
+        var t = table()
+        t.removeValue(forKey: pick)
+        UserDefaults.standard.set(t, forKey: key)
     }
 
     static func markBlocked(_ pick: String) {
@@ -4411,6 +4422,32 @@ struct PlayerScreen: View {
                         .font(.system(size: 10.5))
                         .foregroundColor(Theme.dim.opacity(0.9))
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // 自动升档在这部片上刚试失败过：以前是一声不吭地停六小时，
+                // 用户点进来看到画质还是 480，只能以为是废的。现在把这件事摆出来，
+                // 并且给一颗当场解禁的按钮（不用等冷却，也不用重开 App）。
+                if !qualityPickcode.isEmpty, QualityLadderMemo.blocked(qualityPickcode) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.right.circle")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.gold.opacity(0.9))
+                        Text("这部片刚才自动升档被 115 挡回来过，暂时没再自动试")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            QualityLadderMemo.clear(qualityPickcode)
+                            flash("已解禁，回到播放会自动再往上试一次")
+                        } label: {
+                            Text("再试一次")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Theme.gold)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 2)
                 }
 
                 if qualityOptions.isEmpty {

@@ -109,18 +109,28 @@ struct VideoItem: Identifiable, Hashable {
                           "Vixen", "Deeper", "Milfy", "Wifey"]
 
     /// 这部片属于哪家厂。识别不出来就是空。
-    var studio: String {
-        let hay = (title + " " + label + " " + tags.joined(separator: " ") + " " + code).lowercased()
-        if hay.contains("slayed") { return "" }
-        if hay.contains("vixenplus") || hay.contains("vixen plus") || hay.contains("vixen+") { return "" }
-        if hay.contains("blackedraw") || hay.contains("blacked raw") || hay.contains("blacked-raw") { return "Blacked Raw" }
-        if hay.contains("tushyraw") || hay.contains("tushy raw") || hay.contains("tushy-raw") { return "Tushy Raw" }
-        if hay.contains("blacked") { return "Blacked" }
-        if hay.contains("tushy") { return "Tushy" }
-        if hay.contains("vixen") { return "Vixen" }
-        if hay.contains("deeper") { return "Deeper" }
-        if hay.contains("milfy") { return "Milfy" }
-        if hay.contains("wifey") { return "Wifey" }
+    ///
+    /// 判定分两段，顺序有讲究：
+    ///   ① 先看片名 / 真文件名 / 番号 —— 这是片子自己带的身份，最可信
+    ///   ② 名字里一个厂牌词都没有，再去翻标签和目录名（115 扫盘那批会打厂牌标）
+    ///
+    /// 以前是三路和在一起 `contains`，于是「标签里被前一次抓取写歪了 Deeper」的片
+    /// 会一路带着那个错厂牌进专区（实测 `ExploitedTeens 26 11 21` 就这么被当成 Deeper）。
+    var studio: String { studioLookup(allowTags: true) }
+
+    /// 只认片名 / 真文件名 / 番号，不看标签。
+    /// 「只看 8 大厂」的专区用这个：那个区的门槛必须是片子自己说得清身份，
+    /// 否则一条标签写错的杂牌片就能混进来。
+    var strictStudio: String { studioLookup(allowTags: false) }
+
+    private func studioLookup(allowTags: Bool) -> String {
+        switch MagnetParse.studioVerdict(title + " " + fileName + " " + code) {
+        case .some(let s): return s          // 认出了某一家，或者明确是别家（空串）
+        case .none: break                     // 片名里一个厂牌词都没有，接着往下找
+        }
+        guard allowTags else { return "" }
+        let tagHay = label + " " + tags.joined(separator: " ")
+        if case .some(let s) = MagnetParse.studioVerdict(tagHay) { return s }
         return ""
     }
 
@@ -406,11 +416,13 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             //
             // 以前这格是「标签里有 欧美TVB / MILFY 就收」，于是 115 扫进来的普通欧美片、
             // 别家厂牌、1080 的、甚至没厂牌的散片全挤在这儿，翻起来跟「欧美大厂」那格没区别。
-            // 现在只认两件事：认得出这 8 家里的哪一家 + 是 4K。
-            //   · 厂牌用的是 item.studio（片名 / 目录名 / 标签 / 厂牌字段四路认，跟筛选条同一套）
+            // 现在只认两件事：片名自己说得清是哪一家 + 是 4K。
+            //   · 厂牌用的是 item.strictStudio（只看片名 / 真文件名 / 番号，不看标签）——
+            //     标签那一路上游只要写错一次，杂牌片就会一路混进这个专区（实测
+            //     `ExploitedTeens 26 11 21 Jojo` 被标成 Deeper 混了进来）。
             //   · 4K 用的是 is4KQuality（res 字段 + 4K 标签 + 4K 播放路径，三路认）
-            // Slayed / Vixen Plus 照旧不算（studio 本来就返回空）。
-            guard !item.studio.isEmpty else { return false }
+            // Slayed / Vixen Plus 照旧不算，别人家的厂牌名也算不出来。
+            guard !item.strictStudio.isEmpty else { return false }
             if VaultCategory.eutvbOnly4K { return item.is4KQuality }
             return true
         case .xxxclub:

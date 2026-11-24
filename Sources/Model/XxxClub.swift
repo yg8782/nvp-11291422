@@ -1660,6 +1660,16 @@ final class XxxClub: ObservableObject {
                 "/torrents/browse/\(catAll)/\(p)\(order)"]
     }
 
+    /// 从外面找回来的一条（收藏里只剩哈希那种）：并进片单，返回它的卡片。
+    /// 收藏页补卡走这里——补回来的标题 / 封面 / 磁力跟正常抓来的一模一样。
+    func adopt(_ hit: MagnetHit) async -> VideoItem? {
+        _ = merge([hit])
+        save()
+        guard let r = records.first(where: { $0.infohash.lowercased() == hit.infohash.lowercased() })
+        else { return nil }
+        return Self.makeCard(r, filtered: false)
+    }
+
     @discardableResult
     private func merge(_ hits: [MagnetHit]) -> Int {
         var byHash: [String: Record] = [:]

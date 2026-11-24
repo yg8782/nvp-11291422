@@ -98,11 +98,39 @@ enum MagnetParse {
         ("wifey", "Wifey"),
     ]
 
+    /// 明确**不**属于这 8 家的其他厂牌 / 系列名（全部小写、去分隔符）。
+    ///
+    /// 为什么要有这张表：只做 `contains` 判断时，标题里随便某个词撞上
+    /// `deeper` / `tushy` 就会被认成那一家。实测就有
+    /// `ExploitedTeens.26.11.21.Jojo.XXX.2160p` 被标成 Deeper 混进「只看 8 大厂」的
+    /// 专区（片名里根本没有 Deeper，是厂牌字段被前一次抓取带歪了）。
+    /// 见到这些名字，就按「认不出 8 大厂」处理，别硬塞给某一家。
+    static let foreignStudios: [String] = [
+        // 这两个是「明确不要」的老规矩：Slayed、Vixen Plus 不参与任何分组
+        "slayed", "vixenplus",
+        "exploitedteens", "teamskeet", "brazzers", "realitykings", "naughtyamerica",
+        "mofos", "pornpros", "bangbros", "julesjordan", "trueanal", "analonly",
+        "swallowed", "throated", "allanal", "digitalplayground", "21sextury",
+        "evilangel", "filthyking", "adulttime", "legalporno", "hardx", "lesbianx",
+        "tiny4k", "cum4k", "perfectgonzo", "passionhd", "nubilefilms", "sexart",
+        "realityjunkies", "21naturals", "sweetsinner", "myfriendshotmom",
+    ]
+
     /// 标题里认厂牌。把分隔符全去掉再比，`Blacked.24.05.12` / `BlackedRaw-2024` 都能认。
     static func studio(_ text: String) -> String {
+        studioVerdict(text) ?? ""
+    }
+
+    /// 认厂牌，但把「认不出」和「明确是别家」分开：
+    ///   · `nil`  —— 这段文字里一个厂牌词都没出现（片名没写厂牌，可以去看别的字段）
+    ///   · `""`   —— 出现了，但属于别家（Brazzers / ExploitedTeens…），别再猜成 8 大厂
+    ///   · 厂名   —— 认出来了
+    static func studioVerdict(_ text: String) -> String? {
         let flat = flatLower(text)
+        guard !flat.isEmpty else { return nil }
+        if foreignStudios.contains(where: { flat.contains($0) }) { return "" }
         for (alias, name) in studioAliases where flat.contains(alias) { return name }
-        return ""
+        return nil
     }
 
     static func flatLower(_ s: String) -> String {
@@ -1095,6 +1123,47 @@ final class MagnetCrawler {
         """
         let title = (await jsString(titleJS, timeout: 8)) ?? ""
         return await detailHit(entry: ListEntry(href: u.absoluteString, title: title), base: base)
+    }
+
+    /// 按 infohash 把一条片子找回来说明书（收藏里只剩个哈希时用）。
+    ///
+    /// 三条路依次试：
+    ///   ① 站上的搜索页直接搜这串哈希（大多数站能命中）
+    ///   ② 猜详情页地址 `<base>/torrents/<hash>`
+    ///   ③ 猜 `<base>/torrent/<hash>`
+    /// 命中一条就够了，取它的标题 / 封面 / 厂牌回来，收藏那张占位卡才有得救。
+    func lookup(hash rawHash: String, base rawBase: String, template: String) async -> MagnetHit? {
+        deadline = Date().addingTimeInterval(80)
+        hitChallenge = false
+        defer { close() }
+        let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard hash.count >= 16, let base = Self.normalizeBase(rawBase) else { return nil }
+        _ = await openHome(base)
+
+        // ① 搜索页
+        if !template.isEmpty, let url = Self.searchURL(template: template, base: base, query: hash),
+           await load(url, timeout: step(18)) {
+            let entries = await grabEntries()
+            var tries: [ListEntry] = []
+            if let hit = entries.first(where: { $0.href.lowercased().contains(hash) }) {
+                tries.append(hit)
+            }
+            tries.append(contentsOf: entries.prefix(2))
+            for e in tries {
+                guard Date() < deadline else { break }
+                if let h = await detailHit(entry: e, base: base),
+                   h.infohash.lowercased() == hash || h.infohash.lowercased().hasPrefix(String(hash.prefix(16))) {
+                    return h
+                }
+            }
+        }
+
+        // ②③ 猜地址
+        for path in ["torrents/\(hash)", "torrent/\(hash)", "t/\(hash)"] {
+            guard Date() < deadline else { break }
+            if let h = await single(link: path, base: base.absoluteString) { return h }
+        }
+        return nil
     }
 
     // MARK: 地址

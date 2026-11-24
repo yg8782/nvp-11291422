@@ -882,7 +882,13 @@ final class AppStore: ObservableObject {
         if section != .history, section != .favorite, !codeHit {
             list = list.filter { quality.matches($0) }
             if section == .home && (category == .western || category == .eutvb) && !studio.isEmpty {
-                list = list.filter { $0.studio == studio }
+                // 欧美TVB 的厂牌跟这一区的门槛同一套（只看片名自己说的身份），
+                // 不然筛选条点进去会蹦出「区里有、但这条不算这家」的片
+                if category == .eutvb {
+                    list = list.filter { $0.strictStudio == studio }
+                } else {
+                    list = list.filter { $0.studio == studio }
+                }
             }
             if section == .home && !actress.isEmpty {
                 list = list.filter { $0.actressAll.contains(actress) || $0.actress == actress }
@@ -1278,9 +1284,11 @@ final class AppStore: ObservableObject {
         // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
         // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
         let only4K = section == .home && category == .eutvb && VaultCategory.eutvbOnly4K
+        // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
+        let strict = section == .home && category == .eutvb
         return VideoItem.studios.filter { name in
             items.contains { it in
-                it.studio == name && (!only4K || it.is4KQuality)
+                (strict ? it.strictStudio : it.studio) == name && (!only4K || it.is4KQuality)
             }
         }
     }
@@ -1422,15 +1430,81 @@ final class AppStore: ObservableObject {
 
     /// 「重新整理收藏」：冷启动时主库还在路上，先等它落地再对齐，
     /// 不然刚打开就去捞，捞的是一张空表。
+    ///
+    /// v4.276：本地三路都翻不出来（只剩一个 infohash、站内片单里也没有）的，
+    /// 再联网按哈希去站上找一次——以前到这一步就永远停在「这一条的卡片信息没存下来」。
     @discardableResult
     func refillFavorites() async -> String {
         if items.isEmpty {
             await loadIfNeeded()
             try? await Task.sleep(nanoseconds: 600_000_000)
         }
-        let note = repairFavorites()
+        var note = repairFavorites()
         invalidateFilter()
+        if favMissingCount > 0 {
+            let remote = await restoreMissingFavorites()
+            if !remote.isEmpty { note += "\n" + remote }
+        }
         return note
+    }
+
+    /// 正在按哈希联网补卡片（按钮上要显示「找着…」）
+    @Published var favFixing = false
+
+    /// 补一条就行的那次：补一条少一条，不用等全补完。
+    /// 收藏页顶上那条横幅点一下走这里。
+    func fixOneMissingFavorite() async {
+        guard !favFixing else { return }
+        guard let id = favorites.first(where: { favCards[$0] == nil }) else { return }
+        favFixing = true
+        defer { favFixing = false }
+        guard id.hasPrefix("xc:") else {
+            favStoreNote = "这条不是磁力卡的 id，补不了"
+            return
+        }
+        let hash = String(id.dropFirst(3))
+        if let hit = await StudioWeekly.lookupHash(hash),
+           let card = await XxxClub.shared.adopt(hit) {
+            favCards[id] = card
+            saveFavoriteStore()
+            invalidateFilter()
+            favStoreNote = "补回来了：\(card.title)"
+        } else {
+            favStoreNote = "这条站上也翻不到了（片子可能被删了），只剩哈希补不回片名"
+        }
+    }
+
+    /// 收藏里只剩一个哈希、卡片快照没存下来的那几条：联网去站上找回片名 / 封面 / 磁力，
+    /// 补进 `favCards` 写盘。补回来了那一格就从「这一条的卡片信息没存下来」换成真卡。
+    ///
+    /// 找不回来的（站上已经删了片子、或者本机根本没配站点）就照实说一句，
+    /// 别让那两张占位卡一直摆着不说人话。
+    @discardableResult
+    func restoreMissingFavorites() async -> String {
+        let missing = favorites.filter { favCards[$0] == nil }
+        guard !missing.isEmpty else { return "" }
+        // 一次最多补 4 条：一条要过一次详情页，等人时别没完没了地转
+        var fixed = 0
+        var failed = 0
+        for id in missing.prefix(4) {
+            guard id.hasPrefix("xc:") else { failed += 1; continue }
+            let hash = String(id.dropFirst(3))
+            if let hit = await StudioWeekly.lookupHash(hash),
+               let card = await XxxClub.shared.adopt(hit) {
+                favCards[id] = card
+                fixed += 1
+            } else {
+                failed += 1
+            }
+        }
+        if fixed > 0 {
+            saveFavoriteStore()
+            invalidateFilter()
+            favStoreNote = "联网补回 \(fixed) 张卡片"
+            return "又联网补回 \(fixed) 张卡片" + (failed > 0 ? "，还有 \(failed) 条站上也翻不到了" : "")
+        }
+        favStoreNote = "这 \(missing.count) 条站上也翻不到了（片子可能已经被站删掉），只剩哈希补不回片名"
+        return favStoreNote
     }
 
     /// 只留了 id、卡片怎么都找不回来的那一条：摆一张「占位卡」。

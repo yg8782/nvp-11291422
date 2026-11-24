@@ -25,6 +25,11 @@ final class StudioWeekly: ObservableObject {
     @Published private(set) var items: [VideoItem] = []
     /// 最近一次检查新增了几部
     @Published private(set) var lastNewCount = 0
+    /// 这一趟每家厂各抓到几条。设置页直接显示——哪家是 0 一眼看得出来，
+    /// 不用再对着「抓到 24 部」猜「为什么只有 Tushy / Deeper 有新片」。
+    @Published private(set) var studioStats: [String: Int] = [:]
+    /// 按厂搜搜空以后，从「4K 最新列表」兜底补了几条
+    @Published private(set) var lastBrowseNote = ""
 
     struct Record: Codable, Identifiable {
         var infohash: String
@@ -128,6 +133,40 @@ final class StudioWeekly: ObservableObject {
     static func normalized(_ raw: String) -> String {
         guard let u = MagnetCrawler.normalizeBase(raw) else { return raw }
         return u.absoluteString
+    }
+
+    /// 拿一个 infohash 去站上把它找回来（收藏里只剩哈希的那种用）。
+    ///
+    /// 本地片单缓存里有的，调用方（收藏页那一套）早就认出来了；走到这儿
+    /// 就是本地一张卡都翻不出来，只能按哈希去站上查一次详情页。
+    /// 站点按配置的候选域名逐个试，第一个给出东西的就用。
+    static func lookupHash(_ hash: String,
+                           onPhase: @escaping (String) -> Void = { _ in }) async -> MagnetHit? {
+        let raw = hash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let list = sites
+        guard !list.isEmpty else { return nil }
+        for base in list {
+            let key = normalized(base)
+            var tpl = templates[key] ?? ""
+            if tpl.isEmpty {
+                let c = MagnetCrawler()
+                let r = await c.probe(base: base, query: "Blacked", budget: 60)
+                if r.ok {
+                    tpl = r.template
+                    var m = templates
+                    m[key] = tpl
+                    templates = m
+                }
+            }
+            guard !tpl.isEmpty else { continue }
+            let crawler = MagnetCrawler()
+            crawler.onPhase = onPhase
+            if let h = await crawler.lookup(hash: raw, base: base, template: tpl) {
+                return h
+            }
+        }
+        return nil
     }
 
     /// 隔多久检查一次（天）。默认 1 天 = 每次打开 App 看到的是「今天的新片」。
@@ -309,9 +348,20 @@ final class StudioWeekly: ObservableObject {
             Self.lastCheck = Date().timeIntervalSince1970
             lastNewCount = 0
             phase = ""
-            lastNote = hits.isEmpty
-                ? "站点这次没给新片（或抓取没通，看下面的自测）"
-                : "抓到的都已经在库里了"
+            let detail = VideoItem.studios
+                .map { "\($0) \(studioStats[$0] ?? 0)" }
+                .joined(separator: " · ")
+            let zeroOnes = VideoItem.studios.filter { (studioStats[$0] ?? 0) == 0 }
+            var ls: [String] = []
+            ls.append(hits.isEmpty
+                      ? "站点这次没给新片（或抓取没通，看下面的自测）"
+                      : "抓到的都已经在库里了")
+            ls.append("各家抓到：\(detail)")
+            if !lastBrowseNote.isEmpty { ls.append(lastBrowseNote) }
+            if !zeroOnes.isEmpty {
+                ls.append("这次 \(zeroOnes.joined(separator: "、")) 一台新片都没有——站上这会儿没这批 4K 片，或者搜索没覆盖到；过一天再点「现在就跑一次」看看")
+            }
+            lastNote = ls.joined(separator: "\n")
             return
         }
 
@@ -340,20 +390,41 @@ final class StudioWeekly: ObservableObject {
         Self.lastCheck = Date().timeIntervalSince1970
         lastNewCount = records.count - before
         phase = ""
+        // 每家抓了几条写进状态里：一部都没抓到的厂单独点出来，
+        // 免得又变成「看着有 8 大厂，实际只有 Tushy / Deeper 在更新」
+        let detail = VideoItem.studios
+            .map { "\($0) \(studioStats[$0] ?? 0)" }
+            .joined(separator: " · ")
+        let zeroOnes = VideoItem.studios.filter { (studioStats[$0] ?? 0) == 0 }
+        var lines: [String] = []
         if okCount > 0 {
-            lastNote = "抓到 \(fresh.count) 部，已提交 \(okCount) 部到 115，下完自动进「欧美TVB」"
+            lines.append("抓到 \(fresh.count) 部，已提交 \(okCount) 部到 115，下完自动进「欧美TVB」")
         } else {
-            lastNote = "抓到了但没提交成功：" + (failNote.isEmpty ? "115 那边没接" : failNote)
+            lines.append("抓到了但没提交成功：" + (failNote.isEmpty ? "115 那边没接" : failNote))
         }
+        lines.append("各家抓到：\(detail)")
+        if !lastBrowseNote.isEmpty { lines.append(lastBrowseNote) }
+        if !zeroOnes.isEmpty {
+            lines.append("这次 \(zeroOnes.joined(separator: "、")) 一台新片都没有——站上这会儿没这批 4K 片，或者搜索没覆盖到；过一天再点「现在就跑一次」看看")
+        }
+        lastNote = lines.joined(separator: "\n")
         save()
     }
 
     /// 按厂逐个搜。网页内核只有一个，串行抓，慢一点但稳。
+    ///
+    /// v4.276：搜索这条路对某些厂经常是空的（站上的搜索索引没覆盖到那几家），
+    /// 结果就永远是 Tushy / Deeper 那几家的新片，另外几家一部也不出。
+    /// 所以补第二段：按厂搜完还有谁 0 条，就去翻「4K 最新列表」，
+    /// 本地按片名分厂，缺哪家从里面捞哪家。每家抓了几条记在 `studioStats` 里。
     private func fetchAll() async -> [MagnetHit] {
         let crawler = MagnetCrawler()
         crawler.onPhase = { [weak self] s in self?.phase = s }
         let list = Self.studios
         var all: [MagnetHit] = []
+        var stats: [String: Int] = [:]
+        var usedBase = ""
+        lastBrowseNote = ""
 
         for base in Self.sites {
             let key = Self.normalized(base)
@@ -375,8 +446,10 @@ final class StudioWeekly: ObservableObject {
             }
 
             var got: [MagnetHit] = []
+            stats.removeAll()
             for (idx, studio) in list.enumerated() {
                 phase = "抓 \(studio)（\(idx + 1)/\(list.count)）…"
+                var mine: [MagnetHit] = []
                 for q in MagnetParse.queries(for: studio) {
                     let hits = await crawler.search(base: base, template: tpl, query: q,
                                                     studios: Self.studios,
@@ -387,16 +460,63 @@ final class StudioWeekly: ObservableObject {
                         MagnetParse.accept($0, studios: Self.studios,
                                             allow4K: Self.allow4K, allow1080: Self.allow1080)
                     }
-                    got.append(contentsOf: good)
+                    // 搜索结果里常混着别家的：只留片名对得上这一家的那几条，
+                    // 一条都对不上才原样收（站上片名没写厂牌的时候，别整批丢掉）
+                    let only = good.filter { MagnetParse.studio($0.title) == studio }
+                    mine.append(contentsOf: only.isEmpty ? good : only)
                     if !good.isEmpty { break }   // 这个词能出东西就不用再换写法
                 }
+                stats[studio] = mine.count
+                got.append(contentsOf: mine)
             }
             if !got.isEmpty {
                 all = got
+                usedBase = base
                 break          // 第一个有货的站就用它，别再多跑
             }
             lastNote = "\(key) 这次一部都没抓到"
         }
+
+        // 第二段：列表兜底。缺哪家就从「4K 最新」里捞哪家。
+        let missing = list.filter { (stats[$0] ?? 0) == 0 }
+        if !usedBase.isEmpty, !missing.isEmpty {
+            phase = "\(missing.count) 家按厂搜是空的（\(missing.joined(separator: "、"))），翻 4K 最新列表补…"
+            let more = MagnetCrawler()
+            more.onPhase = { [weak self] s in self?.phase = s }
+            var extra: [MagnetHit] = []
+            var still = missing
+            for page in 1...2 {
+                guard !still.isEmpty else { break }
+                let hits = await more.browse(base: usedBase,
+                                             paths: XxxClub.listPaths(page: page),
+                                             maxDetail: 70, budget: 160)
+                guard !hits.isEmpty else { break }
+                var addedThisPage = 0
+                for h in hits {
+                    let s = h.studio.isEmpty ? MagnetParse.studio(h.title) : h.studio
+                    guard still.contains(s) else { continue }
+                    guard MagnetParse.accept(h, studios: Self.studios,
+                                             allow4K: Self.allow4K, allow1080: Self.allow1080) else { continue }
+                    // 列表页没写厂牌，但片名认出来了：把认出来的写回去，
+                    // 不然这条记录进库还是「无厂牌」，卡片上不会挂这家厂的角标
+                    var hit = h
+                    if hit.studio.isEmpty { hit.studio = s }
+                    stats[s, default: 0] += 1
+                    addedThisPage += 1
+                    extra.append(hit)
+                }
+                if addedThisPage == 0 { break }
+                still = list.filter { (stats[$0] ?? 0) == 0 }
+            }
+            if !extra.isEmpty {
+                all.append(contentsOf: extra)
+                lastBrowseNote = "列表兜底又补了 \(extra.count) 部"
+            } else {
+                lastBrowseNote = "列表兜底也没捞到那几家（站上这会儿确实没有它们的 4K 新片）"
+            }
+        }
+
+        studioStats = stats
         return MagnetParse.dedupeByTitle(all)
     }
 

@@ -1906,9 +1906,15 @@ final class Cloud115: @unchecked Sendable {
         //   可 4K 新片刚离线完最常见的样子是「转码档给了、地址全 404」(file_status=1)，
         //   于是整条链一路试着死，明明原档直链本来就能放。
         //   4K / 转码中 / 转码档空，这三类都先试原档。
+        // 3 再加一类：文件本体本身就是 1080 以上、可 115 转码只给了低档。
+        //   「片名写着 1080p、画面却只有 480」最常见的就是这一种：
+        //   转码档里明明有一条 480 能拉通，一路试下来就落在它上面，原档直链
+        //   反倒排到最后连一次都没试过。文件本体够大就先把原档试一遍。
+        let bodyIsBig = meta.map { $0.height >= 1080 || $0.width >= 1920 } ?? false
         if let meta, !meta.originURL.isEmpty,
            let o = URL(string: meta.originURL), o.scheme?.hasPrefix("http") == true,
-           meta.videoURL.isEmpty || meta.definitions.isEmpty || meta.status == 1 || meta.res == "4K" {
+           meta.videoURL.isEmpty || meta.definitions.isEmpty || meta.status == 1
+            || meta.res == "4K" || bodyIsBig {
             onPhase?("先试 115 原档直链…")
             let originNote = await probeAddress(o, cookie: cookie)
             noteTrace("原档直链：\(originNote)")

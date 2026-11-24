@@ -60,6 +60,9 @@ struct RootView: View {
                     if store.section == .home && store.category == .eutvb {
                         weeklyBar
                     }
+                    if store.section == .favorite && store.favMissingCount > 0 {
+                        favoriteFixBar
+                    }
                     content
                 }
             }
@@ -378,7 +381,10 @@ struct RootView: View {
                  : (weekly.lastNote.isEmpty ? weekly.overview : weekly.lastNote))
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.dim)
-                .lineLimit(1)
+                // 不跑的时候允许摆三行：每家抓了几条、哪几家 0 条要看得见，
+                // 一行装不下（以前只给一行，后面的明细全被截掉了）
+                .lineLimit(weekly.running ? 1 : 3)
+                .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 6)
 
@@ -411,6 +417,35 @@ struct RootView: View {
             }
             .buttonStyle(.plain)
             .disabled(weekly.running)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
+    }
+
+    /// 收藏页顶上那条：还有几条只剩哈希、卡片信息没存下来时摆出来。
+    /// 以前这几条就是几格「这一条的卡片信息没存下来」，摆到天荒地老也没人管。
+    private var favoriteFixBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "heart.slash")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(0.85))
+            Text(store.favFixing
+                 ? "正在按哈希去站上找…"
+                 : "有 \(store.favMissingCount) 条只剩哈希，片名和封面没存下来")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Button {
+                Task { await store.fixOneMissingFavorite() }
+            } label: {
+                Text(store.favFixing ? "找着…" : "联网补回来")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(store.favFixing ? Theme.dim.opacity(0.6) : Theme.gold)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.favFixing)
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 6)
