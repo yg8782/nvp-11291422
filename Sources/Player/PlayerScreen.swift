@@ -531,6 +531,29 @@ enum SubtitleStore {
         return exact + loose
     }
 
+    /// 带缓存的候选表：同一部片算过就不再翻目录。
+    ///
+    /// `candidates(for:)` 要列两个目录、再逐份把字幕文件整份读出来判中文，
+    /// 之前它是挂在 SwiftUI 的 body 上的——播放中 body 跟着 0.4 秒一次的进度
+    /// 反复重算，等于一直在主线程扫盘读文件，起播那几秒还要和建内核抢线程。
+    /// 现在同一部片只算一次，两个调用点（起播后台那趟、远程字幕那趟）共用一份。
+    static func cachedCandidates(for item: VideoItem) -> [String] {
+        let key = "\(item.source)#\(item.id)#\(item.code)#\(item.playPath)"
+        candLock.lock()
+        let hit = candCache[key]
+        candLock.unlock()
+        if let hit { return hit }
+        let fresh = candidates(for: item)
+        candLock.lock()
+        if candCache.count > 40 { candCache.removeAll() }
+        candCache[key] = fresh
+        candLock.unlock()
+        return fresh
+    }
+
+    private static var candCache: [String: [String]] = [:]
+    private static let candLock = NSLock()
+
     /// 把用户选的字幕拷进 App，下次自动加载
     static func importFile(_ url: URL) -> String? {
         let needsScope = url.startAccessingSecurityScopedResource()
@@ -1488,6 +1511,13 @@ struct PlayerScreen: View {
     @State private var resumeAt: Double = 0
     @State private var stallTicks = 0
     @State private var lastPos: Double = -1
+    /// 本地已有字幕的候选表。
+    /// 以前这一份是直接在 body 里调 `SubtitleStore.candidates(for:)` 现算的：
+    /// 那函数要列目录、还要把每个字幕文件整份读出来判中文。body 在播放中
+    /// 每 0.4 秒跟着进度重算一次，等于反复扫盘读文件，全压在主线程上——
+    /// 起播那几秒本来就要建内核，再叠这一层，看门狗很容易判死。
+    /// 现在起播时在后台算一次，结果放这儿给内核用。
+    @State private var localSubCandidates: [String] = []
 
     // 黑屏自查：有没有画面、要不要换解码、探针问了什么
     @State private var frameCheck: DispatchWorkItem?
@@ -2807,6 +2837,22 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 本地字幕候选：起播时在后台算一次，算完回主线程放进状态里。
+    /// 扫目录 + 逐份读文件判中文这件事本身不重，重的是它以前挂在 body 上——
+    /// 播放中 body 跟着进度反复重算，等于在主线程一遍遍扫盘。
+    private func loadLocalSubtitleCandidates() {
+        let it = item
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = SubtitleStore.cachedCandidates(for: it)
+            DispatchQueue.main.async {
+                guard list != localSubCandidates else { return }
+                localSubCandidates = list
+                // 内核可能已经建好了：把候选补给它，别让这趟白算
+                engine.controller?.setSubtitleCandidates(list)
+            }
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -2818,7 +2864,7 @@ struct PlayerScreen: View {
             if let resolvedURL, !show115Web, !showWebFallback {
                 MPVSurface(url: resolvedURL,
                            startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
-                           subtitleCandidates: SubtitleStore.candidates(for: item),
+                           subtitleCandidates: localSubCandidates,
                            engine: engine,
                            extraHeaders: liveHeaders,
                            mode: engine.decodeMode,
@@ -3198,6 +3244,8 @@ struct PlayerScreen: View {
                 return
             }
             applySubPosition()
+            // 字幕候选放后台算：这一下以前压在 body 上，跟建内核抢主线程
+            loadLocalSubtitleCandidates()
             // 构建号角标：看一眼就够，8 秒自己淡掉，不碍事
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 withAnimation(.easeInOut(duration: 0.6)) { showBuildTag = false }
@@ -6119,7 +6167,7 @@ struct PlayerScreen: View {
         // 谁也不好看。所以这里直接收工；你手动点「重新自动匹配」照样能挂。
         if shtApplied { return }
         // 本机的候选字幕先算一次，后面几处都要用（算一次就够，别来回翻目录）
-        let localCand = SubtitleStore.candidates(for: item).first
+        let localCand = SubtitleStore.cachedCandidates(for: item).first
         // 本地片没番号：网上也帮不上忙，只看本机这条 .srt 够不够用。
         // 以前这里直接 return，全靠内核进场顺手挂——挂了也不核它是不是半份，
         // 于是本地片只翻到前十分钟的那种，后半段永远没有字幕。

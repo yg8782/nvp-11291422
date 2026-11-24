@@ -240,8 +240,25 @@ final class MPVPlayerController: UIViewController {
         view.layer.addSublayer(metalLayer)
 
         configureAudioSession()
-        setupMPV()
-        startTicker()
+        // ⚠️ 内核建立是起播这条路上最重的一下：MoltenVK 上下文、解码器、一圈 gpu 选项，
+        // 全在这一步里跑完。以前它是 viewDidLoad 里同步跑完的，也就是跟全屏转场的
+        // 首帧挤在同一帧上——主线程一口气被占死，系统看门狗（0x8BADF00D）五秒判死。
+        // 11-24 17:39:59 那次异常退出就是：点播放之后整段记录停在 play-tap，
+        // 详情页那三笔（detail-open / built / cover）都是好的，说明崩在起播这一下。
+        //
+        // 现在把黑底先铺出来、让这一帧过去，下一轮 runloop 再建内核。
+        // 画面上看不出区别（本来就是黑底等首帧），主线程却不用在转场那一帧背这份活。
+        NVTrace.mark("kernel-build-queued", pendingURL?.isFileURL == true ? "本地片" : "网络流")
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.didSetup else { return }
+            NVTrace.mark("kernel-build-start")
+            self.setupMPV()
+            NVTrace.mark("kernel-build-done")
+            // 内核晚建了这一帧：viewDidAppear 那次 startIfReady 会因为 didSetup=false
+            // 直接 return，这里补一把，不然画面会一直停在黑底等下一次布局
+            self.startIfReady()
+            self.startTicker()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -968,6 +985,9 @@ final class MPVPlayerController: UIViewController {
                 if !self.pictureSeen {
                     self.pictureSeen = true
                     self.rescueStage = 0
+                    // 首帧留痕：下次异常退出时，从「建内核完成」到「真有画面」
+                    // 中间卡没卡、卡多久，一眼能分开
+                    NVTrace.mark("first-frame", "\(w)x\(h)")
                     // 画质增强已下线：画面出来之后不再补挂任何滤镜
                 }
             } else if self.loadStartedAt > 0 {
