@@ -56,7 +56,10 @@ struct DetailView: View {
             }
         }
         .fullScreenCover(item: $playItem) { target in
-            PlayerScreen(item: target)
+            // 起播走两段式：转场那一帧只铺黑底，落定之后才建播放页。
+            // 11-24 两次异常退出都断在「点播放 → 播放页露面」这一段，
+            // 见 PlayerLaunch 里的说明。
+            PlayerLaunch(item: target)
                 .environmentObject(store)
         }
     }

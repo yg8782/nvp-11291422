@@ -39,7 +39,7 @@ struct XxxClubView: View {
             content
         }
         .fullScreenCover(item: $playItem) { item in
-            PlayerScreen(item: item)
+            PlayerLaunch(item: item)
                 .environmentObject(store)
         }
         .sheet(isPresented: $showLocalDone) {

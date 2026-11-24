@@ -159,6 +159,9 @@ struct NightVaultApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                 // 系统喊内存紧了：把解出来的封面先放掉，别等到被系统直接收掉（那就是闪退）
+                // 留一笔：下一次异常退出时，前面有没有这条「内存告警」，
+                // 直接说明是内存不够被收掉，还是代码卡死。
+                NVTrace.mark("memory-warning", "系统喊内存紧")
                 ImageStore.shared.trimMemory()
                 URLCache.shared.removeAllCachedResponses()
             }
@@ -169,7 +172,8 @@ struct NightVaultApp: App {
                 openExternally(url)
             }
             .fullScreenCover(item: $openedLocal) { it in
-                PlayerScreen(item: it)
+                // 跟详情页一样走两段式：转场那一帧别让整页播放界面跟它挤在一起
+                PlayerLaunch(item: it)
                     .environmentObject(store)
                     .environmentObject(security)
             }

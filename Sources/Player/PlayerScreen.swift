@@ -588,12 +588,15 @@ struct MPVSurface: UIViewControllerRepresentable {
     var onEmbeddedSubText: ((String, Double) -> Void)? = nil
     /// 要不要开始截获那句字幕
     var captureEmbeddedSub: Bool = false
+    /// 起播按省内存档缓存（4K 原档用）：4K 一份 demuxer 缓存就能吃掉一屏封面那么多内存
+    var lightCache: Bool = false
 
     func makeUIViewController(context: Context) -> MPVPlayerController {
         // 内核是在这一下建起来的：内存真正开始吃的地方就是这里。
         // 留一笔，万一系统在这一步收掉进程，下次启动能指到这儿。
         NVTrace.mark("mpv-surface", url.isFileURL ? "本地片" : "网络流")
         let vc = MPVPlayerController()
+        vc.lightCache = lightCache
         vc.setSubtitleCandidates(subtitleCandidates)
         vc.onEmbeddedSubText = onEmbeddedSubText
         vc.setEmbeddedSubCapture(captureEmbeddedSub)
@@ -1249,6 +1252,70 @@ enum FallbackMemo {
         let k = FreeSource.norm(code)
         guard !k.isEmpty else { return }
         map[k] = nil
+    }
+}
+
+/// 起播外壳：先把一张「极轻」的黑底页铺上来，等全屏转场这一帧过去，
+/// 再把真正的播放页建出来。
+///
+/// 为什么这么做：11-24 连着两次异常退出都停在「点播放之后、播放页露面之前」。
+/// 那一段里两件事挤在同一帧上——全屏转场的动画，加上一整页播放界面的首次布局。
+/// 这台是 2017 款 iPad，主线程一口气顶不住，系统的看门狗五秒就判死。
+///
+/// 现在拆成两段：
+/// · 第 0 段（转场那一帧）：只有一个黑底 + 一行字，布局几乎不花时间；
+/// · 第 1 段（转场结束后 0.45 秒）：才建播放页、才去取流、才建内核。
+/// 视觉上看到的还是「点下去就黑屏等画面」，但主线程不再在那一帧背一整页的活。
+struct PlayerLaunch: View {
+    let item: VideoItem
+
+    /// 0 = 过渡页，1 = 播放页
+    @State private var stage = 0
+    @State private var work: DispatchWorkItem?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if stage == 0 {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(Theme.gold)
+                    Text("正在起播")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Theme.dim)
+                    Text("夜匣 " + PlayerScreen.buildTag)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Theme.dim.opacity(0.55))
+                }
+            } else {
+                PlayerScreen(item: item)
+            }
+        }
+        .onAppear {
+            NVTrace.mark("player-present", item.displayTitle)
+            // 全屏转场这一帧先过去：把一个只画黑底和一行的页面交给转场，
+            // 等它落定，再建播放页
+            let w = DispatchWorkItem {
+                NVTrace.mark("player-build", "转场已落定，开始建播放页")
+                // 建页之前再放一次封面内存：转场这一小段时间里可能又解了几张图
+                ImageStore.shared.trimMemory()
+                // 这一进程已经占得很多了：起播直接按省内存档来，别再往里加
+                let mem = NVTrace.footprintMB()
+                if mem > 0, mem >= 850 {
+                    PlayGuard.arm(true)
+                    NVTrace.mark("play-mem-high", "起播前已占 \(mem)M，这一次走省内存档")
+                }
+                stage = 1
+            }
+            work = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
+        }
+        .onDisappear {
+            work?.cancel()
+            work = nil
+        }
     }
 }
 
@@ -2854,6 +2921,10 @@ struct PlayerScreen: View {
     }
 
     var body: some View {
+        // 这一页第一次建出来时记一笔。它要是没出现，就说明死在上一步（转场 / 建页）里。
+        let _ = NVTrace.markOnce("player-body",
+                                 "player-body",
+                                 "web115=\(show115Web) web兜底=\(showWebFallback) 地址=\(resolvedURL == nil ? "还没取到" : "有了")")
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -2868,7 +2939,9 @@ struct PlayerScreen: View {
                            engine: engine,
                            extraHeaders: liveHeaders,
                            mode: engine.decodeMode,
-                           captureEmbeddedSub: false)
+                           captureEmbeddedSub: false,
+                           // 4K 原档：缓存先按省内存档起步，把内存留给解码
+                           lightCache: QualityRank.claim(item.title + " " + item.code) >= 4)
                     .id("\(sessionID)-\(engine.decodeMode.rawValue)")
                     .ignoresSafeArea()
                     // 内核那块画面只负责出图像，不接触摸：触摸全交给上面的手势层。
@@ -3236,6 +3309,7 @@ struct PlayerScreen: View {
             }
         }
         .onAppear {
+            NVTrace.mark("player-appear", westZone ? "欧美区" : item.sourceValue)
             // 只留本地开着：远程片一律不起播，别让它一头撞上去转圈。
             // 本地片不受影响（下面那条 isLocalItem 分支本来就是零网络）。
             if !isLocalItem, LocalOnlyMode.shared.enabled {
@@ -3278,13 +3352,20 @@ struct PlayerScreen: View {
                 westRefillCount = 0
                 westNativeKnownBlocked = false
                 Task { @MainActor in
+                    NVTrace.mark("west-pick-start")
                     let pick = await resolve115Pick()
                     if !pick.isEmpty { pending115Pick = pick }
+                    NVTrace.mark("west-pick-done", pick.isEmpty ? "没对上" : "对上了")
                     await resolveCloud()
+                    NVTrace.mark("west-cloud-done", cloudURL == nil ? "没取到直链" : "直链到手")
                 }
                 // 115 直链照旧先上（主路不动）。同时在后台去色花堂比一遍同一部：
                 // 比中了、日期和厂牌都对得上，就换成那份现成的中字版播。
-                Task { @MainActor in await startSehuaContentCompare() }
+                // 11-24：这一路以前跟取流同一秒起跑，两条网络流 + 两次全库比对挤在起播
+                // 那一帧上；现在错开 1.2 秒，先让主路把直链取回来。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    Task { @MainActor in await startSehuaContentCompare() }
+                }
                 scheduleHide()
                 startWatchdog()
                 loadRemoteSubtitleIfNeeded()

@@ -96,6 +96,20 @@ enum KernelSettings {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: cacheKey) }
     }
 
+    /// 起播时真正用的档位（跟设置里选的那档是两件事）。
+    ///
+    /// 两个理由会让它比设置更保守：
+    /// · 上一次异常退出停在起播那一段（PlayGuard.slim）——那一轮不管怎么死的，
+    ///   下一轮先把内存收着用，等真出了画面再恢复；
+    /// · 这一部是 4K 原档——一个 4K 的 demuxer 缓存能吃到 100MB 以上，
+    ///   而这台机器（4GB）在起播那一刻可用内存只剩一两百兆，先按省内存档起步最稳。
+    ///
+    /// 用户自己选的档位仍然有效：省内存 / 多缓存照他选的走（4K 会被压到省内存）。
+    static func effectiveCacheLevel(heavy4K: Bool = false) -> CacheLevel {
+        if PlayGuard.slim || heavy4K { return .light }
+        return cacheLevel
+    }
+
     // MARK: - 字幕字号
 
     private static let subFontKey = "nv.kernel.subFontSize"

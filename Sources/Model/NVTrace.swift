@@ -1,14 +1,44 @@
 import Foundation
+import Darwin
 
-/// 崩溃留痕（轻量版）。
+/// 起播保护：下一次起播要不要先按「省内存 + 轻量」起步。
 ///
-/// 系统把整个进程收掉的时候，App 自己来不及写任何东西——事后只能靠
-/// 设置里的 .ips 一条条猜。所以这里只在关键跳转处各记一行到磁盘：
-/// 点卡片、详情页建出来、起播内核。
+/// 11-24 连着两次（17:39、17:54）都是「点播放之后整段记录断掉」，
+/// 而详情页那几笔一直是好的。所以只要上次死在这一段（点播放 → 第一帧之间），
+/// 下一次起播就先收着来：缓存按省内存档、封面内存先放掉、重活往后推。
+/// 等真出了画面（first-frame）再解除，别一直背着这份保守。
+enum PlayGuard {
+    private static let key = "nv.play.slim"
+
+    static var slim: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    static func arm(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: key)
+    }
+
+    /// 上一次异常退出停在起播这一段吗？
+    static func evaluate(lastLine line: String) {
+        let steps = ["play-tap", "play-present", "player-build", "player-body",
+                     "player-appear", "mpv-surface", "kernel-build-queued",
+                     "kernel-build-start", "kernel-build-done"]
+        arm(steps.contains { line.contains($0) })
+    }
+}
+
+/// 崩溃留痕（耐久版）。
 ///
-/// 下次启动先看一眼：上次要是没走到「正常退到后台」，就把最后一笔
-/// 写进日志，并在设置页能一键复制。这样再闪退，一眼就知道停在哪一步，
-/// 不用再靠猜。
+/// 系统把整个进程收掉时，App 自己来不及写任何东西——事后只能靠设置里的 .ips
+/// 一条条猜。所以这里在关键跳转处各记一行到磁盘。
+///
+/// 这一版改三件事：
+/// 1. **写盘改成同步 + fsync**。上一版是丢到后台队列异步写：进程被收掉的那一刻，
+///    排队的写入跟着一起没了——11-24 两次都只留下 play-tap，就是丢在这儿。
+///    一行几十字节 + fsync 在主线程只花一两毫秒，换的是「被杀也留得下」。
+/// 2. **每笔都带内存占用**。phys_footprint 一读就知道当时占了多大；
+///    要是被杀前那一笔写着「mem 1100M」，那就是内存被系统收掉，不是代码卡死。
+/// 3. **加了主线程心跳看门狗**。主线程被卡死时，任何写在主线程上的东西都落不了盘；
+///    所以这个探子跑在独立线程上，主线程 1.5 秒没回拍就自己写一笔「main-hang Ns」。
+///    这样「看门狗判死（0x8BADF00D）」和「内存不够被收掉」两种情况能当场分开。
 enum NVTrace {
     private enum K {
         static let alive = "nv.trace.alive"
@@ -16,10 +46,14 @@ enum NVTrace {
         static let pending = "nv.trace.pending"
     }
 
-    private static let queue = DispatchQueue(label: "nv.trace", qos: .utility)
+    private static let fileQ = DispatchQueue(label: "nv.trace.file")
+    private static var handle: FileHandle?
+    private static var lineCount = 0
+    private static let maxLines = 240
+
     private static let stamp: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
+        f.dateFormat = "MM-dd HH:mm:ss.SSS"
         return f
     }()
 
@@ -29,22 +63,141 @@ enum NVTrace {
         return d.appendingPathComponent("nv-trace.log")
     }
 
+    // MARK: - 记一笔
+
     /// 记一笔。step 用短词，extra 放片名这种一眼能认出来的东西。
-    /// 写盘放在后台队列，主线程只写一个 UserDefaults 字符串。
+    /// 同步落盘（见文件头注释），主线程代价一两毫秒。
     static func mark(_ step: String, _ extra: String = "") {
-        let line = "\(stamp.string(from: Date()))  \(step)\(extra.isEmpty ? "" : " · \(extra)")"
+        let line = "\(stamp.string(from: Date()))  \(step)\(extra.isEmpty ? "" : " · \(extra)")  · mem \(footprintMB())M"
+        setLastStep(step)
         UserDefaults.standard.set(line, forKey: K.last)
-        guard let url = fileURL else { return }
-        queue.async {
-            var text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            text += line + "\n"
-            // 只留最后 120 行：排障用，不能越积越大拖慢启动
-            var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-            if lines.count > 120 { lines = Array(lines.suffix(120)) }
-            try? (lines.joined(separator: "\n") + "\n")
-                .write(to: url, atomically: true, encoding: .utf8)
+        write(line)
+    }
+
+    /// 同一件事只记一次（body 那种会被反复重算的地方用）。
+    private static let onceLock = NSLock()
+    private static var onceTokens: Set<String> = []
+
+    static func markOnce(_ token: String, _ step: String, _ extra: String = "") {
+        onceLock.lock()
+        let fresh = onceTokens.insert(token).inserted
+        onceLock.unlock()
+        guard fresh else { return }
+        mark(step, extra)
+    }
+
+    /// 后台线程/看门狗线程用：不经主线程，直接写。
+    static func note(_ text: String) {
+        write("\(stamp.string(from: Date()))  \(text)  · mem \(footprintMB())M")
+    }
+
+    private static func write(_ line: String) {
+        fileQ.sync {
+            guard let url = fileURL else { return }
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                }
+                handle = try? FileHandle(forWritingTo: url)
+                handle?.seekToEndOfFile()
+                lineCount = (try? String(contentsOf: url, encoding: .utf8))?
+                    .split(separator: "\n", omittingEmptySubsequences: true).count ?? 0
+            }
+            guard let h = handle, let data = (line + "\n").data(using: .utf8) else { return }
+            h.write(data)
+            // 关键：不 fsync 的话，这一行还在内核缓冲区里，进程被收掉就没了
+            fsync(h.fileDescriptor)
+            lineCount += 1
+            if lineCount > maxLines { compact(url) }
         }
     }
+
+    /// 只留最后 160 行：排障用，不能越积越大拖慢启动
+    private static func compact(_ url: URL) {
+        handle?.closeFile()
+        handle = nil
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        if lines.count > 160 { lines = Array(lines.suffix(160)) }
+        try? (lines.joined(separator: "\n") + "\n")
+            .write(to: url, atomically: true, encoding: .utf8)
+        handle = try? FileHandle(forWritingTo: url)
+        handle?.seekToEndOfFile()
+        lineCount = lines.count
+    }
+
+    // MARK: - 内存
+
+    /// 这个进程此刻占了多少 MB（phys_footprint，跟系统看的是同一个数）
+    static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return -1 }
+        return Int(info.phys_footprint / 1024 / 1024)
+    }
+
+    // MARK: - 主线程看门狗
+
+    private static let hangLock = NSLock()
+    private static var lastBeat = Date()
+    private static var lastStepName = ""
+    private static var hangReported = 0
+    private static var watchStarted = false
+
+    private static func setLastStep(_ s: String) {
+        hangLock.lock(); lastStepName = s; hangLock.unlock()
+    }
+
+    /// 启动时调一次。主线程每 0.25 秒回一次拍；
+    /// 独立线程盯着这个拍子，超过 1.5 秒没回就写一笔（它不在主线程上，主线程死着也写得动）。
+    static func startWatch() {
+        hangLock.lock()
+        if watchStarted { hangLock.unlock(); return }
+        watchStarted = true
+        lastBeat = Date()
+        hangLock.unlock()
+
+        DispatchQueue.main.async { beat() }
+
+        let t = Thread {
+            while true {
+                Thread.sleep(forTimeInterval: 0.5)
+                hangLock.lock()
+                let age = Date().timeIntervalSince(lastBeat)
+                let step = lastStepName
+                hangLock.unlock()
+                if age >= 1.5 && age <= 20 {
+                    let secs = Int(age)
+                    // 每多卡一秒记一笔，别把整个文件刷满
+                    if secs > hangReported {
+                        hangReported = secs
+                        note("main-hang \(secs)s · 卡在 \(step.isEmpty ? "启动" : step)")
+                    }
+                } else if age > 20 {
+                    // 退到后台被挂起时线程一起停了，醒来会看到一大截空档——那不是卡死
+                    hangReported = 0
+                } else if hangReported > 0 {
+                    note("main-ok · 松开了（刚才卡了 \(hangReported)s，卡在 \(step)）")
+                    hangReported = 0
+                }
+            }
+        }
+        t.name = "nv.hangwatch"
+        t.stackSize = 256 * 1024
+        t.start()
+    }
+
+    private static func beat() {
+        hangLock.lock(); lastBeat = Date(); hangLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { beat() }
+    }
+
+    // MARK: - 启动检查 / 正常退出
 
     /// 启动时调一次：上次没有「活着退出」的标记，就是被系统收掉的。
     static func launchCheck() {
@@ -53,10 +206,15 @@ enum NVTrace {
             let last = d.string(forKey: K.last) ?? "（没留下记录）"
             d.set(last, forKey: K.pending)
             AccountShield.shared.log("夜匣", "上次异常退出，停在：\(last)", level: "warn")
+            // 死在这一段 → 下一次起播先按省内存 + 轻量来
+            PlayGuard.evaluate(lastLine: last)
         } else {
             d.removeObject(forKey: K.pending)
         }
         d.set(true, forKey: K.alive)
+        // 插一条分界线：下次报错时一眼看出哪些是这一轮留下的
+        mark("launch", PlayGuard.slim ? "起播走省内存档" : "")
+        startWatch()
     }
 
     /// 退到后台 / 正常收工时调。这一笔落下去，下次启动就不会误报异常。
@@ -74,10 +232,11 @@ enum NVTrace {
     /// 整份留痕（给「复制」按钮用）
     static func report() -> String {
         let head = "上次异常退出停在：\(lastLine)\n"
+        let guardLine = PlayGuard.slim ? "这一轮起播：省内存档（上次死在起播）\n" : ""
         guard let url = fileURL,
               let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return head + "（本机没有留痕文件）"
+            return head + guardLine + "（本机没有留痕文件）"
         }
-        return head + "\n" + text
+        return head + guardLine + "\n" + text
     }
 }

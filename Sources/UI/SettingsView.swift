@@ -600,6 +600,10 @@ struct SettingsView: View {
                                     .font(.system(size: 11.5))
                                     .foregroundColor(Theme.dim.opacity(0.75))
                                     .fixedSize(horizontal: false, vertical: true)
+                                Text("4K 原档起播会自动按「省内存」档走：内存先留给解码，拖进度多等一会儿，但不容易被系统收掉。")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Theme.dim.opacity(0.55))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
 
                             Divider().overlay(Theme.cardHi)
@@ -1467,6 +1471,9 @@ private struct NVTraceCard: View {
                 .foregroundColor(Theme.dim.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            Text(PlayGuard.slim ? "这一轮起播：省内存档（上次停在起播那一段）" : "这一轮起播：按你选的缓存档")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.dim.opacity(0.6))
             HStack(spacing: 14) {
                 Button {
                     UIPasteboard.general.string = NVTrace.report()

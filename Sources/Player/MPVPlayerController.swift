@@ -135,6 +135,8 @@ final class MPVPlayerController: UIViewController {
     private var pendingSeekAfterLoad: Double?
     private var pendingHeaders: String?
     private var pendingMode: DecodeMode = .hardware
+    /// 起播按省内存档缓存（4K 原档 / 上次死在起播时由外层置上）
+    var lightCache = false
     private var didSetup = false
     private var didLoad = false
     private var shuttingDown = false
@@ -343,7 +345,8 @@ final class MPVPlayerController: UIViewController {
         // 三档由用户在「播放内核」里选：省内存 / 标准 / 多缓存。
         // 默认标准（向前 128MiB + 向后 32MiB）：iPad 2017 内存 4G 以内，
         // 再往上压 4K 长片容易吃满，一旦被系统压内存就跟着解码一起抖，表现同样是掉帧。
-        let cacheLevel = KernelSettings.cacheLevel
+        let cacheLevel = KernelSettings.effectiveCacheLevel(heavy4K: lightCache)
+        NVTrace.mark("kernel-cache", "\(cacheLevel.title)\(lightCache ? " · 4K 原档" : "")")
         mpv_set_option_string(handle, "cache", "yes")
         mpv_set_option_string(handle, "cache-secs", cacheLevel.seconds)
         mpv_set_option_string(handle, "demuxer-max-bytes", cacheLevel.forwardBytes)
@@ -988,6 +991,8 @@ final class MPVPlayerController: UIViewController {
                     // 首帧留痕：下次异常退出时，从「建内核完成」到「真有画面」
                     // 中间卡没卡、卡多久，一眼能分开
                     NVTrace.mark("first-frame", "\(w)x\(h)")
+                    // 真出画面了：起播这一关过了，下一部不用再背「省内存起步」这份保守
+                    PlayGuard.arm(false)
                     // 画质增强已下线：画面出来之后不再补挂任何滤镜
                 }
             } else if self.loadStartedAt > 0 {
