@@ -79,7 +79,7 @@ struct RootView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $selected) { item in
-            DetailView(item: item)
+            DetailCover(item: item)
                 .environmentObject(store)
         }
         // 设置页走全屏，不再用 iPad 的那种卡片弹层：
@@ -193,6 +193,16 @@ struct RootView: View {
     }
 
     /// 直接弹系统文件选择器（不经过 SwiftUI 的 sheet，iPadOS 16 上 sheet 里弹会没反应）
+    /// 点卡片 → 打开详情。所有入口都走这里，好处是两件事不会漏：
+    /// ① 留一笔「点到哪一部了」，闪退后能对上是哪一下；
+    /// ② 进详情前把解出来的封面先放掉——详情页和播放器起来的时候内存最紧，
+    ///    几张十几 MB 的位图躺在那儿，纯属给系统递刀。
+    private func openDetail(_ item: VideoItem) {
+        NVTrace.mark("tap-card", item.displayTitle)
+        ImageStore.shared.trimMemory()
+        selected = item
+    }
+
     private func presentImporter() {
         FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true) { urls in
             handlePick(urls)
@@ -938,7 +948,7 @@ struct RootView: View {
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
-                                              selected = item
+                                              openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
                                           canRemove: item.source == "115",
@@ -961,7 +971,7 @@ struct RootView: View {
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
-                                              selected = item
+                                              openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
                                           canRemove: item.source == "115",
@@ -1358,6 +1368,36 @@ struct RoundedCorner: Shape {
 /// 设置页的外壳：先把底铺上，等弹层动画走完再让真正的设置页出场。
 /// 目的只有一个——别让「弹层动画」和「设置页首次布局」同时压在主线程上。
 /// 老 iPad 上这两件事撞一起，主线程一堵，系统就当 App 卡死了。
+/// 详情页的「先铺底、再建设」包装。
+///
+/// 老 iPad 上「卡片弹层动画」和「一整页控件首次布局」撞在同一帧里，主线程会被
+/// 堵死，表现就是点一下、整个 App 直接没了。设置页当初就是这么修的（见下面的
+/// SettingsCover），详情页一直还留着老写法——点卡片就闪退，多半就是这一下。
+struct DetailCover: View {
+    let item: VideoItem
+    @EnvironmentObject var store: AppStore
+    @State private var ready = false
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            if ready {
+                DetailView(item: item)
+                    .environmentObject(store)
+            }
+        }
+        .task {
+            NVTrace.mark("detail-cover", item.displayTitle)
+            if !ready {
+                // 等弹层动画走完再建详情页（280ms 差不多，和设置页一个节奏）
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                ready = true
+                NVTrace.mark("detail-built", item.displayTitle)
+            }
+        }
+    }
+}
+
 struct SettingsCover: View {
     @EnvironmentObject var store: AppStore
     @State private var ready = false

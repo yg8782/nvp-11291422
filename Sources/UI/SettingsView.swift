@@ -1184,6 +1184,29 @@ struct SettingsView: View {
                             statRow("欧美区封面", coverBorrowText)
                         }
 
+                        section("崩溃留痕") {
+                            Text(NVTrace.lastLine)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(Theme.text.opacity(0.9))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("点卡片、开详情、起播这几步都会各记一笔。上一回要是被系统直接收掉，这里就写着停在哪一步；点下面复制，发我就能对。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Theme.dim.opacity(0.85))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 14) {
+                                smallButton("复制留痕") {
+                                    copyToPasteboard(NVTrace.report(), "留痕已复制")
+                                }
+                                Spacer(minLength: 0)
+                                if !copiedNote.isEmpty {
+                                    Text(copiedNote)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Theme.gold.opacity(0.85))
+                                }
+                            }
+                        }
+
                         Color.clear.frame(height: 30)
                     }
                     .padding(.horizontal, 26)

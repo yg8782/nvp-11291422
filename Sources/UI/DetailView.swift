@@ -10,6 +10,10 @@ struct DetailView: View {
     @State private var playItem: VideoItem?
     /// 这部在 115 库里的所有版本。只算一次，别每帧去遍历全库。
     @State private var versions: [(id: String, title: String, res: String, cn: Bool, current: Bool)] = []
+    /// 顶部那层模糊背景晚一拍再挂。它要整块做高斯模糊 + 8 倍放大铺回去，
+    /// 首帧就和标题、按钮挤在一起算，老 iPad 上容易卡在那一帧。
+    /// 先让文字和按钮落位，再把虚化底淡进来，看着一样，但首帧轻得多。
+    @State private var bgReady = false
 
     private var coverURL: URL? {
         _ = covers.rev
@@ -41,8 +45,15 @@ struct DetailView: View {
         }
         .preferredColorScheme(.dark)
         .task(id: item.id) {
+            NVTrace.mark("detail-open", item.displayTitle)
             loadVersions()
             if coverURL == nil { CoverStore.shared.claim(item) }
+        }
+        .task {
+            if !bgReady {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                bgReady = true
+            }
         }
         .fullScreenCover(item: $playItem) { target in
             PlayerScreen(item: target)
@@ -58,15 +69,18 @@ struct DetailView: View {
                 // 全屏 GPU 运算，点进详情会明显顿一下。
                 // 现在按 1/8 大小模糊完再放大 8 倍铺回去 —— 反正最后都是虚的，
                 // 看着一模一样，开销只剩 1/64。
-                CoverImage(url: coverURL, corner: 0, fallback: item.displayTitle,
-                           onPrimaryFail: { CoverStore.shared.claim(item) },
-                           maxPixel: 200)
-                    .frame(height: 44)
-                    .blur(radius: 5)
-                    .scaleEffect(8.0)
-                    .frame(height: 340)
-                    .clipped()
-                    .opacity(0.42)
+                if bgReady {
+                    CoverImage(url: coverURL, corner: 0, fallback: item.displayTitle,
+                               onPrimaryFail: { CoverStore.shared.claim(item) },
+                               maxPixel: 200)
+                        .frame(height: 44)
+                        .blur(radius: 5)
+                        .scaleEffect(8.0)
+                        .frame(height: 340)
+                        .clipped()
+                        .opacity(0.42)
+                        .transition(.opacity)
+                }
                 LinearGradient(colors: [.black.opacity(0.15), Theme.bg],
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: 340)
@@ -273,6 +287,9 @@ struct DetailView: View {
     /// 115 条目在库里已经按「中字优先」挑好了；站上 / 外站源的条目，
     /// 只要 115 里有同一部的中字版，就换成那个中字版播。
     private func startPlay(_ base: VideoItem) {
+        // 播放器起来比详情页吃内存得多：先把封面位图全放掉，别让它在后面抢
+        NVTrace.mark("play-tap", base.displayTitle)
+        ImageStore.shared.trimMemory()
         if base.source != "115",
            CloudLibrary.preferCN,
            let twin = CloudLibrary.shared.cnTwin(for: base),

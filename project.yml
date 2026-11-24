@@ -31,6 +31,7 @@ targets:
       - path: Sources/Model/Cloud115WebFetch.swift
       - path: Sources/Model/CloudLibrary.swift
       - path: Sources/Model/JavCode.swift
+      - path: Sources/Model/NVTrace.swift
       - path: Sources/Model/WesternScene.swift
       - path: Sources/Model/Cloud115Offline.swift
       - path: Sources/Model/Cloud115OfflineKernel.swift
@@ -154,8 +155,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.279.0"
-        CURRENT_PROJECT_VERSION: "324"
+        MARKETING_VERSION: "4.280.0"
+        CURRENT_PROJECT_VERSION: "325"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

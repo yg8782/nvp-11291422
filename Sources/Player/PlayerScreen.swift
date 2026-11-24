@@ -567,6 +567,9 @@ struct MPVSurface: UIViewControllerRepresentable {
     var captureEmbeddedSub: Bool = false
 
     func makeUIViewController(context: Context) -> MPVPlayerController {
+        // 内核是在这一下建起来的：内存真正开始吃的地方就是这里。
+        // 留一笔，万一系统在这一步收掉进程，下次启动能指到这儿。
+        NVTrace.mark("mpv-surface", url.isFileURL ? "本地片" : "网络流")
         let vc = MPVPlayerController()
         vc.setSubtitleCandidates(subtitleCandidates)
         vc.onEmbeddedSubText = onEmbeddedSubText

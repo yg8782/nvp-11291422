@@ -72,6 +72,9 @@ struct NightVaultApp: App {
             .environmentObject(store)
             .preferredColorScheme(.dark)
             .task {
+                // 崩溃留痕：上一次要是没正常退到后台，说明是被系统收掉的，
+                // 把「停在哪个动作」写进日志，设置页能一键复制。
+                NVTrace.launchCheck()
                 // 账号防护跨天清零（115 每天 3 次、JavDB / MissAV 各 6 次的自动重登额度）
                 AccountShield.shared.refresh()
                 // 打开客户端就该是登录状态：
@@ -137,6 +140,8 @@ struct NightVaultApp: App {
                     // 周更那批磁力任务：回前台顺手看一眼下完没，下完的直接进「欧美TVB」
                     Task { await StudioWeekly.shared.harvest() }
                 case .background:
+                    // 这一笔落下去，下次启动就不会把「正常切后台」误报成闪退
+                    NVTrace.cleanExit()
                     // 退出 / 切走之前把最新登录态写回本机四处。
                     // 115 在请求回包里续下来的 cookie 万一只落在内存，这一下就补进磁盘——
                     // 下次打开（哪怕进程已经被系统收掉）还是登录状态。
