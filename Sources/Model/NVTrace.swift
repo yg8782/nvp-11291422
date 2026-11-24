@@ -151,6 +151,7 @@ enum NVTrace {
 
     private static func setLastStep(_ s: String) {
         hangLock.lock(); lastStepName = s; hangLock.unlock()
+        nvCrashLock.lock(); nvCrashLastStep = s; nvCrashLock.unlock()
     }
 
     /// 启动时调一次。主线程每 0.25 秒回一次拍；
@@ -204,39 +205,20 @@ enum NVTrace {
     /// 为什么需要：19:12 那次停在 player-body 就没了，文件里连 main-hang 都没有——
     /// 说明进程是被一下收掉的，不是主线程卡死。这一层能把「SIGSEGV 还是 SIGABRT」
     /// 以及最后落在哪一步留下来，下次就不用再猜。
-    private static var crashPath = ""
-
     static func installCrashCapture() {
-        guard crashPath.isEmpty, let url = fileURL else { return }
-        crashPath = url.path
-        if !FileManager.default.fileExists(atPath: crashPath) {
-            FileManager.default.createFile(atPath: crashPath, contents: nil)
+        guard nvCrashPath.isEmpty, let url = fileURL else { return }
+        nvCrashPath = url.path
+        if !FileManager.default.fileExists(atPath: nvCrashPath) {
+            FileManager.default.createFile(atPath: nvCrashPath, contents: nil)
         }
         NSSetUncaughtExceptionHandler { ex in
-            crashWrite("crash-exception \(ex.name.rawValue) · \(ex.reason ?? "")")
+            nvCrashWrite("crash-exception \(ex.name.rawValue) · \(ex.reason ?? "")")
         }
         for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP] {
             signal(sig) { s in
-                crashWrite("crash-signal \(s)")
+                nvCrashWrite("crash-signal \(s)")
             }
         }
-    }
-
-    /// 信号里只做最原始的一件事：拼一行、写进文件、关掉。
-    /// 不用 Foundation，不碰队列 —— 崩溃那一刻这些都可能已经不可用了。
-    private static func crashWrite(_ text: String) {
-        guard !crashPath.isEmpty else { return }
-        hangLock.lock()
-        let step = lastStepName
-        hangLock.unlock()
-        let line = "\(text) · 最后一步 \(step.isEmpty ? "未知" : step)\n"
-        let fd = open(crashPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
-        guard fd >= 0 else { return }
-        line.withCString { p in
-            _ = Darwin.write(fd, p, strlen(p))
-        }
-        fsync(fd)
-        close(fd)
     }
 
     // MARK: - 启动检查 / 正常退出
@@ -281,4 +263,30 @@ enum NVTrace {
         }
         return head + guardLine + "\n" + text
     }
+}
+
+// MARK: - 崩溃现场（文件级）
+
+/// 信号处理与未捕获异常回调是 C 函数指针，Swift 不允许它们捕获上下文，
+/// 所以这里用文件级变量 + 文件级函数，回调里只调这个函数，不碰任何实例/静态成员。
+private var nvCrashPath = ""
+private let nvCrashLock = NSLock()
+private var nvCrashLastStep = ""
+
+/// 信号里只做最原始的一件事：拼一行、写进文件、关掉。
+/// 不用 Foundation，不碰队列 —— 崩溃那一刻这些都可能已经不可用了。
+private func nvCrashWrite(_ text: String) {
+    let path = nvCrashPath
+    guard !path.isEmpty else { return }
+    nvCrashLock.lock()
+    let step = nvCrashLastStep
+    nvCrashLock.unlock()
+    let line = "\(text) · 最后一步 \(step.isEmpty ? "未知" : step)\n"
+    let fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+    guard fd >= 0 else { return }
+    line.withCString { p in
+        _ = Darwin.write(fd, p, Darwin.strlen(p))
+    }
+    Darwin.fsync(fd)
+    Darwin.close(fd)
 }
