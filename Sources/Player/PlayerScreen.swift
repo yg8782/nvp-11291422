@@ -3027,6 +3027,7 @@ struct PlayerScreen: View {
     /// 首帧的替身：黑底 + 一行字 + 一个永远走得通的返回键。
     /// 它要干的事只有一件——先把这一页稳稳地送上去（player-appear 能落笔），
     /// 整棵树等转场落定之后再建。
+    @ViewBuilder
     private var bootVeil: some View {
         let _ = NVTrace.markOnce("player-veil", "player-veil", "首帧只铺黑底")
         ZStack {
