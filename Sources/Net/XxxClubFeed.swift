@@ -20,9 +20,11 @@ struct XxxClubFeedItem: Decodable {
     let date: String
     let cast: [String]
     let page: String
+    /// 站上什么时候上的（和老记录里的 date 分开：date 是发行日期）
+    let added: String
 
     enum CodingKeys: String, CodingKey {
-        case infohash, title, magnet, poster, shots, quality, size, date, cast, page
+        case infohash, title, magnet, poster, shots, quality, size, date, cast, page, added
     }
 
     init(from decoder: Decoder) throws {
@@ -37,6 +39,7 @@ struct XxxClubFeedItem: Decodable {
         date = (try? c.decode(String.self, forKey: .date)) ?? ""
         cast = (try? c.decode([String].self, forKey: .cast)) ?? []
         page = (try? c.decode(String.self, forKey: .page)) ?? ""
+        added = (try? c.decode(String.self, forKey: .added)) ?? ""
     }
 }
 

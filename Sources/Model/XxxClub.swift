@@ -97,6 +97,8 @@ final class XxxClub: ObservableObject {
         var studio: String
         /// yyyy-MM-dd（从片名里认的，认不出就是空）
         var date: String
+        /// 站上什么时候上的（yyyy-MM-dd）。片墙按它排，才不会把「今天刚上的一部老片」埋掉。
+        var addedAt: String? = nil
         var size: String
         var page: String
         /// 详情页上的演员。空 = 站上没写，那这部就不进演员合集。
@@ -903,6 +905,13 @@ final class XxxClub: ObservableObject {
     }
 
     private static func newer(_ a: Record, _ b: Record) -> Bool {
+        let aa = a.addedAt ?? a.date
+        let bb = b.addedAt ?? b.date
+        if aa != bb {
+            if aa.isEmpty { return false }
+            if bb.isEmpty { return true }
+            return aa > bb
+        }
         if a.date != b.date {
             if a.date.isEmpty { return false }
             if b.date.isEmpty { return true }
@@ -1253,6 +1262,7 @@ final class XxxClub: ObservableObject {
                 if old.quality.isEmpty { old.quality = q }
                 if old.studio.isEmpty { old.studio = MagnetParse.studio(it.title) }
                 if old.date.isEmpty { old.date = it.date }
+                if old.addedAt == nil, !it.added.isEmpty { old.addedAt = it.added }
                 if old.size.isEmpty { old.size = it.size }
                 if (old.cast ?? []).isEmpty, !it.cast.isEmpty { old.cast = it.cast }
                 if old.page.isEmpty { old.page = it.page }
@@ -1267,6 +1277,7 @@ final class XxxClub: ObservableObject {
                                    quality: q,
                                    studio: MagnetParse.studio(it.title),
                                    date: it.date,
+                                   addedAt: it.added.isEmpty ? nil : it.added,
                                    size: it.size,
                                    page: it.page,
                                    cast: it.cast.isEmpty ? nil : it.cast,
