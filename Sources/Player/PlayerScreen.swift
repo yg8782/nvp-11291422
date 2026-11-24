@@ -92,10 +92,16 @@ enum QualityLadderMemo {
 
 /// 把播放内核的控制器暴露给 SwiftUI
 final class PlayerEngine: ObservableObject {
+    /// 起播档位：默认硬解；上一轮整个进程死在起播、而且是被信号打死的，
+    /// 这一次先走「老渲染后端 + 软解」——这条路能出画面，问题就锁在 gpu-next/硬解那一层了。
+    init() {
+        if PlayGuard.safe { decodeMode = .plainGPU }
+    }
+
     @Published var state = PlayerState()
     @Published var speed: Double = Defaults.preferredSpeed
     /// 当前解码/渲染档位。黑屏没画面时逐档往上换
-    @Published var decodeMode: DecodeMode = .hardware
+    @Published var decodeMode: DecodeMode = PlayGuard.safe ? .plainGPU : .hardware
     /// 开播前探针问了什么
     @Published var probeLines: [String] = []
     @Published var probeReachable: Bool? = nil
@@ -3045,7 +3051,8 @@ struct PlayerScreen: View {
                            mode: engine.decodeMode,
                            captureEmbeddedSub: false,
                            // 4K 原档：缓存先按省内存档起步，把内存留给解码
-                           lightCache: QualityRank.claim(item.title + " " + item.code) >= 4)
+                           lightCache: QualityRank.claim(item.title + " " + item.code) >= 4
+                                      || PlayGuard.slim)
                     .id("\(sessionID)-\(engine.decodeMode.rawValue)")
                     .ignoresSafeArea()
                     // 内核那块画面只负责出图像，不接触摸：触摸全交给上面的手势层。

@@ -253,13 +253,24 @@ final class MPVPlayerController: UIViewController {
         NVTrace.mark("kernel-build-queued", pendingURL?.isFileURL == true ? "本地片" : "网络流")
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.didSetup else { return }
-            NVTrace.mark("kernel-build-start")
-            self.setupMPV()
-            NVTrace.mark("kernel-build-done")
-            // 内核晚建了这一帧：viewDidAppear 那次 startIfReady 会因为 didSetup=false
-            // 直接 return，这里补一把，不然画面会一直停在黑底等下一次布局
-            self.startIfReady()
-            self.startTicker()
+            // ⚠️ 整段建内核 = MoltenVK 上下文 + 解码器 + 一圈 gpu 选项，在 A10X 上要 2～4 秒。
+            // 以前这段是压在主线程上的（只是从转场那一帧挪到了下一轮 runloop）——
+            // 主线程一堵就是三四秒，系统的看门狗直接判死：表现就是「点视频就闪退」，
+            // 留痕停在 player-body / kernel-build-start，mem 却只有 90M 左右。
+            // 现在放到后台线程，主线程只负责在它建好之后接上播放。
+            // mpv 的 create / initialize 本身线程安全；碰界面的一律回主线程（见 pushFailed）。
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                NVTrace.mark("kernel-build-start")
+                self.setupMPV()
+                NVTrace.mark("kernel-build-done")
+                DispatchQueue.main.async {
+                    // 内核晚建了：viewDidAppear 那次 startIfReady 会因为 didSetup=false
+                    // 直接 return，这里补一把，不然画面会一直停在黑底等下一次布局
+                    self.startIfReady()
+                    self.startTicker()
+                }
+            }
         }
     }
 
@@ -442,6 +453,19 @@ final class MPVPlayerController: UIViewController {
 
         let status = mpv_initialize(handle)
         if status < 0 {
+            // 先自己救一次：默认那套（gpu-next + 硬解）起不来时，直接换最保守的
+            // 「老渲染后端 + 软解」再建一个。以前这里只是把错误摆到界面上，
+            // 用户得自己找到「换解码」那颗按钮点一下才继续 —— 很多人到这一步就退出了。
+            if pendingMode != .plainGPU {
+                appendLog("初始化失败（\(pendingMode.title)，返回 \(status)），自动换渲染后端再试一次")
+                NVTrace.mark("kernel-retry-plain", "返回 \(status)")
+                pendingMode = .plainGPU
+                didSetup = false
+                mpv = nil
+                mpv_terminate_destroy(handle)
+                setupMPV()
+                return
+            }
             setupFailure = "mpv_initialize 返回 \(status)（渲染后端 \(pendingMode.title) 没起来）"
             appendLog("初始化失败：\(setupFailure)")
             pushFailed("播放内核没起来：初始化返回 \(status)，点「换解码」再试一次")
@@ -993,6 +1017,7 @@ final class MPVPlayerController: UIViewController {
                     NVTrace.mark("first-frame", "\(w)x\(h)")
                     // 真出画面了：起播这一关过了，下一部不用再背「省内存起步」这份保守
                     PlayGuard.arm(false)
+                    PlayGuard.armSafe(false)
                     // 画质增强已下线：画面出来之后不再补挂任何滤镜
                 }
             } else if self.loadStartedAt > 0 {
@@ -1102,9 +1127,14 @@ final class MPVPlayerController: UIViewController {
     }
 
     private func pushFailed(_ message: String) {
-        state.failed = message
-        state.paused = true
-        emit()
+        // 建内核现在跑在后台线程上，失败时这几行状态必须回主线程改
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.state.failed = message
+            self.state.paused = true
+            self.emit()
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
     // MARK: - 事件

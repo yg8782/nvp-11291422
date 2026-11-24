@@ -29,6 +29,9 @@ struct RootView: View {
     /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
     /// 一千多部一次交给 ForEach，光备数据在 A10X 上就是肉眼可见的一下卡。
     @State private var renderCap = 150
+    /// 上一轮整个进程被打死时留下的那一行（crash-signal 11 · 最后一步 xxx）。
+    /// 装上新版还闪的话，顶上这条红条点一下就能复制发过来 —— 不用再翻设置、更不用猜。
+    @State private var crashLine = ""
 
     var body: some View {
         GeometryReader { geo in
@@ -66,6 +69,9 @@ struct RootView: View {
                     if store.section == .home && store.hiddenCardCount > 0 {
                         hiddenBar
                     }
+                    if !crashLine.isEmpty {
+                        crashBar
+                    }
                     content
                 }
             }
@@ -100,6 +106,9 @@ struct RootView: View {
             Button("好", role: .cancel) { importMsg = nil }
         } message: {
             Text(importMsg ?? "")
+        }
+        .onAppear {
+            if crashLine.isEmpty { crashLine = NVTrace.pendingCrash }
         }
         .task {
             store.refreshLocal()
@@ -463,6 +472,51 @@ struct RootView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 6)
         .background(Color.white.opacity(0.03))
+    }
+
+    /// 上次闪退留下的现场。红条显示 + 一键复制。
+    /// 起播闪退这类问题，没有这一行只能靠猜；有了它「信号几 / 最后停在哪一步」
+    /// 一眼就知道该往渲染、解码还是详情页那边查。
+    private var crashBar: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(Color(red: 0.95, green: 0.42, blue: 0.35))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("上次闪退：\(crashLine)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.92))
+                    .lineLimit(2)
+                Text("点右边「复制」，把这一行发我就能定位")
+                    .font(.system(size: 10))
+                    .foregroundColor(Theme.dim.opacity(0.85))
+            }
+            Spacer(minLength: 6)
+            Button {
+                UIPasteboard.general.string = crashLine
+                ToastHub.shared.show("已复制，发我这一行就行")
+            } label: {
+                Text("复制")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.gold.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+            Button {
+                NVTrace.clearPendingCrash()
+                crashLine = ""
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Theme.dim)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 7)
+        .background(Color(red: 0.55, green: 0.12, blue: 0.10).opacity(0.28))
     }
 
     /// 「已隐藏 N 部」那一条。
@@ -928,11 +982,13 @@ struct RootView: View {
             // 12.9 寸横屏一排挤 7 张，封面太小。
             let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
             let gap = cover.gap
-            // 欧美TVB 区：封面整区走横版 16:9（那些片子站上给的本来就是横版剧照），
-            // 列宽也按横版那一档算——同一档横框要比竖框宽，一排比日本区少一张。
-            // 收藏 / 历史 / 排行 / 别的专区一律不动，还是 2:3 竖版。
-            let wideCover = store.section == .home && store.category == .eutvb
-            let columnWidth = wideCover ? cover.wideColumnWidth : cover.columnWidth
+            // 所有分区同一套卡片：同一列宽、同一个 2:3 竖框。
+            //
+            // 以前欧美TVB / 片墙单走 16:9 横框 + 宽列宽，日本区走 2:3 窄列宽——
+            // 同一档「中」在两区出来的卡片一个大一个小，横屏切过去像换了个 App。
+            // 现在只留一套尺寸，横版剧照在框里铺满（中间裁一条），大小跟别的区一模一样。
+            let euZone = store.section == .home && store.category == .eutvb
+            let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -973,8 +1029,8 @@ struct RootView: View {
                                           record: store.record(for: item),
                                           isFavorite: store.isFavorite(item),
                                           titleSize: cover.titleFont,
-                                          coverWide: wideCover,
-                                          brand: wideCover ? BrandMark.badge(for: item) : nil,
+                                          coverWide: false,
+                                          brand: euZone ? BrandMark.badge(for: item) : nil,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
@@ -982,7 +1038,7 @@ struct RootView: View {
                                               openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
-                                          canRemove: item.source != "local",
+                                          canRemove: true,
                                           onRemove: {
                                               guard store.hideEverywhere(item) > 0 else { return }
                                               ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
@@ -995,15 +1051,15 @@ struct RootView: View {
                                           record: store.record(for: item),
                                           isFavorite: store.isFavorite(item),
                                           titleSize: cover.titleFont,
-                                          coverWide: wideCover,
-                                          brand: wideCover ? BrandMark.badge(for: item) : nil,
+                                          coverWide: false,
+                                          brand: euZone ? BrandMark.badge(for: item) : nil,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
                                               openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
-                                          canRemove: item.source != "local",
+                                          canRemove: true,
                                           onRemove: {
                                               guard store.hideEverywhere(item) > 0 else { return }
                                               ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
@@ -1271,7 +1327,7 @@ struct VideoCard: View {
             .contextMenu {
                 if canRemove {
                     Button(role: .destructive) { onRemove() } label: {
-                        Label("从库里移除（网盘文件不动）", systemImage: "trash")
+                        Label("移除这部（新片榜 / 各专区都不再出现）", systemImage: "trash")
                     }
                 }
                 Button { onFav() } label: {

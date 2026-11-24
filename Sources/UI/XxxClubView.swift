@@ -794,6 +794,8 @@ struct XxxClubView: View {
         if !club.boardStudio.isEmpty {
             list = list.filter { $0.studio == club.boardStudio }
         }
+        // 用户在主屏「移除」过的片：墙上也不再挂（跟新片榜 / 各专区同一份名单）
+        list = list.filter { !store.isHiddenItem($0) }
         return list
     }
 
@@ -913,8 +915,9 @@ struct XxxClubView: View {
         GeometryReader { geo in
             let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
             let gap = cover.gap
-            // 这一区全是站上的横版剧照，跟「欧美TVB」一样走 16:9 横框
-            let columnWidth = cover.wideColumnWidth
+            // 跟主屏其它区同一套卡片尺寸（2:3 竖框、同一列宽），
+            // 横版剧照在框里铺满，不再出现「这一区卡片比别人大一圈」
+            let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
@@ -926,11 +929,16 @@ struct XxxClubView: View {
                                   record: store.record(for: item),
                                   isFavorite: store.isFavorite(item),
                                   titleSize: cover.titleFont,
-                                  coverWide: true,
+                                  coverWide: false,
                                   brand: nil,
                                   isNew: false,
                                   tapped: { tap(item) },
-                                  onFav: { store.toggleFavorite(item) })
+                                  onFav: { store.toggleFavorite(item) },
+                                  canRemove: true,
+                                  onRemove: {
+                                      guard store.hideEverywhere(item) > 0 else { return }
+                                      ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
+                                  })
                     }
                 }
                 .padding(.horizontal, 26)

@@ -205,12 +205,13 @@ final class AppStore: ObservableObject {
             .sink { [weak self] list in
                 guard let self else { return }
                 self.localItems = list
-                self.rebuild()
+                // 合并：扫描过程中会连着发好几次，全量重建一次够用
+                self.scheduleRebuild()
             }
         // 欧美 8 大厂周更离线完的片：入库那一刻就刷进主屏，不用等冷启动
         weeklySub = NotificationCenter.default.publisher(for: .nvWeeklyChanged)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.rebuild() }
+            .sink { [weak self] _ in self?.scheduleRebuild() }
         // XXXClub 片墙变了：欧美TVB / Melissa / Jessi 那几格的封面是上那儿借的，
         // 缓存的地址得作废重算，不然新片一直借不到图、老片也换不了图。
         xcSub = NotificationCenter.default.publisher(for: .nvXxxClubChanged)
@@ -221,7 +222,7 @@ final class AppStore: ObservableObject {
                 self.coverURLNil.removeAll(keepingCapacity: true)
                 // 片墙上下完一条：它就成了能直接播的 115 直链，得并进主库
                 // （「欧美TVB」区），并进来的同时片墙那侧会把对应卡撤掉。
-                self.rebuild()
+                self.scheduleRebuild(0.2)
                 self.objectWillChange.send()
             }
     }
@@ -266,10 +267,38 @@ final class AppStore: ObservableObject {
         return best
     }
 
+    /// 「片单变了」的合并入口：0.45 秒内的多次信号只重建一次。
+    ///
+    /// 启动那几十秒里，本地库补缩略图、周更入库、片墙回调会连着发信号；
+    /// 每来一个就整份重建一遍（几千条的合并 + 去重 + 借海报），主线程就被按住了——
+    /// 留痕里「卡在 launch 1～3 秒、松开又卡」正是这个节奏。
+    private func scheduleRebuild(_ delay: Double = 0.45) {
+        rebuildDebounce?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.rebuild() }
+        rebuildDebounce = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    private var rebuildDebounce: DispatchWorkItem?
+    /// 上一次重建用的是什么输入。输入没变就直接跳过，别白算一遍。
+    private var lastBuildSig = ""
+
     /// 远程片单 / 115 自动片库 / 本地视频 合并成一份
     private func rebuild() {
         // 片单重算本身也在主线程上：一条 3 千多条的重算要是拖到一秒以上，
         // 用户看到的就是「点一下卡一下」。慢就自己记一笔，下次闪退能直接对上是它。
+        // 输入没变就别重建：光比几个数和首尾 id，比整份合并便宜得多。
+        // （展示相关的筛选在 filtered() 里另算，不受这里影响。）
+        let sig = [
+            "\(remoteItems.count)", "\(CloudLibrary.shared.nodes.count)",
+            "\(localItems.count)", "\(StudioWeekly.shared.items.count)",
+            "\(XxxClub.shared.playableItems.count)", "\(hiddenKeys.count)",
+            localItems.first?.id ?? "", localItems.last?.id ?? "",
+            remoteItems.first?.id ?? "", remoteItems.last?.id ?? ""
+        ].joined(separator: "|")
+        if sig == lastBuildSig, !items.isEmpty { return }
+        lastBuildSig = sig
+
         let t0 = CFAbsoluteTimeGetCurrent()
         defer {
             let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -485,6 +514,31 @@ final class AppStore: ObservableObject {
         rebuild()
     }
 
+    /// 把老版本「115 库 → 清理」里删过的片迁进新的统一名单。
+    ///
+    /// v329 换名单时新名单是空的，老名单（nv.115.removed.v1）里那批片一下就全回来了——
+    /// 用户看到的就是「新片上架 / 新片榜压根没删」。这里开机迁一次，往后都走新名单。
+    private func migrateLegacyRemovedIfNeeded() {
+        let flag = "nv.hidden.migrated.v1"
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: flag) else { return }
+        d.set(true, forKey: flag)
+        let legacy = CloudLibrary.shared.removed
+        guard !legacy.isEmpty else { return }
+        var added = 0
+        var matched = 0
+        for node in CloudLibrary.shared.nodes where legacy.contains(node.id) {
+            matched += 1
+            for k in Self.hideKeys(code: node.code, title: node.title, id: node.id)
+            where hiddenKeys.insert(k).inserted {
+                added += 1
+            }
+        }
+        guard added > 0 else { return }
+        d.set(Array(hiddenKeys), forKey: hiddenKey)
+        NVTrace.mark("hidden-migrated", "老清理名单 \(legacy.count) 部 · 认到 \(matched) 部 · 记下 \(added) 个键")
+    }
+
     // MARK: - 移除（全来源统一）
 
     /// 一条片子在移除名单里用什么身份。
@@ -494,20 +548,40 @@ final class AppStore: ObservableObject {
     ///  · `h:` infohash —— 磁力站那批（XXXClub 点开下的）没有番号时的身份
     ///  · `t:` 片名词表 —— 欧美片没番号，按片名主体认；短于 10 个字符的不记，免得误伤
     static func hideKeys(for item: VideoItem) -> [String] {
+        hideKeys(code: item.code, title: item.title, id: item.id)
+    }
+
+    /// 同上，但直接给字段。老版本 115 清理名单里只有 pickcode + 文件名字符串，
+    /// 迁移时用得上同一个口径，不然两边算出来的键对不上、删过的片又冒回来。
+    static func hideKeys(code rawCode: String, title: String, id: String) -> [String] {
         var keys: [String] = []
-        let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if code.count >= 4 { keys.append("c:" + code) }
-        if item.id.hasPrefix("xc:") {
-            keys.append("h:" + item.id.dropFirst(3).lowercased())
+        if id.hasPrefix("xc:") {
+            keys.append("h:" + id.dropFirst(3).lowercased())
         }
-        let t = CoverStore.titleTokens(item.title).joined(separator: " ")
+        let t = CoverStore.titleTokens(title).joined(separator: " ")
         if t.count >= 10 { keys.append("t:" + t) }
+        // 兜底：片名太短、又没番号的（本地文件、素人片）就按 id 记。
+        // 不记这一条的话，这类卡片点「移除」会静默失败——按钮点了没反应。
+        if !id.isEmpty { keys.append("i:" + id) }
         return keys
     }
 
+    /// 这部该不该藏起来。
+    ///
+    /// 三路一起看：新名单（番号 / 哈希 / 片名）+ 老版本 115 清理面板记下的 pickcode。
+    /// 老面板（115 库 → 清理）现在还在用，它只记 id；不认这一份的话，
+    /// 从那儿删掉的片在主屏 / 新片榜上照样出现 —— 「删了没删」有一半是这么来的。
     private func isHiddenEverywhere(_ item: VideoItem) -> Bool {
-        Self.hideKeys(for: item).contains { hiddenKeys.contains($0) }
+        if Self.hideKeys(for: item).contains(where: { hiddenKeys.contains($0) }) { return true }
+        if CloudLibrary.shared.removed.contains(item.id) { return true }
+        return false
     }
+
+    /// 外部列表（XXXClub 片墙、演员合集）也要用同一份名单：
+    /// 在主屏删过的片，墙上不许再挂出来。
+    func isHiddenItem(_ item: VideoItem) -> Bool { isHiddenEverywhere(item) }
 
     /// 从片墙移除：记住了就哪条线都别再冒出来。返回 1 表示记下了。
     @discardableResult
@@ -921,6 +995,15 @@ final class AppStore: ObservableObject {
             // 本地库那一页自己算（占用、缺口、排序都在 LocalVaultView 里），
             // 这里只保证「有多少部」这个数对得上。
             list = localItems.sorted { $0.date > $1.date }
+        }
+
+        // 移除名单：主屏各专区、新片榜、历史、收藏，连「站内现搜出来的那批」一起过一遍。
+        // 以前只在 rebuild() 里过，而 missavHits 是算这一层时才并进 pool 的 ——
+        // 于是刚删掉的片搜一下、或者专区刚刷到它，又原样冒出来了。
+        // 本地库那一页不过滤：那一页本来就是用来管理片子（看占用、删文件）的。
+        if section != .local, !hiddenKeys.isEmpty || !CloudLibrary.shared.removed.isEmpty {
+            pool.removeAll { isHiddenEverywhere($0) }
+            list.removeAll { isHiddenEverywhere($0) }
         }
 
         let raw = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1687,6 +1770,7 @@ final class AppStore: ObservableObject {
         loadFavoriteStore()
         // 用户移除过的片（全来源统一名单）
         hiddenKeys = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
+        migrateLegacyRemovedIfNeeded()
         // 老版本存下的收藏没有快照：片墙那批下次进收藏页时按 infohash 现找回来
         if let data = UserDefaults.standard.data(forKey: histKey),
            let map = try? JSONDecoder().decode([String: WatchRecord].self, from: data) {

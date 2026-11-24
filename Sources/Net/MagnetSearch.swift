@@ -648,6 +648,18 @@ final class MagnetCrawler {
     /// 这一趟有没有撞上人机验证页
     private(set) var hitChallenge = false
 
+    /// 详情页取磁力这一趟的账（体检报告用）。
+    /// 「磁力 0」到底是页面没打开、页面里根本没有 btih、还是磁力藏在脚本/按钮后面，
+    /// 只有这几个数能把它们分开 —— 不然每轮都只能猜「是不是站改版了」。
+    private var dgTried = 0
+    private var dgFound = 0
+    private var dgNoMag = 0
+    private var dgChallenge = 0
+    private var dgBytes = 0
+    private var dgBtih = 0
+    private var dgHow: [String: Int] = [:]
+    private var dgSample = ""
+
     /// 和可见验证页同一份 UA（cf_clearance 绑 UA，两边不一致等于没过）
     private static let ua = SiteChallenge.ua
 
@@ -1147,8 +1159,13 @@ final class MagnetCrawler {
             }
         }
 
+        // 体检这一行现在把「为什么是 0」也写出来：
+        // 页面多大、页里有没有 btih、磁力用哪一路取到的、有没有撞验证页。
+        // 抓空的时候光看「磁力 0」只能猜，看这一行就能直接定性。
         if detailTried > 0 {
             pageNotes.append("详情页取磁力：试了 \(detailTried) 条 · 取到 \(out.count) 条 · 没磁力 \(detailNoMag) 条")
+            let diag = detailDiagLine
+            if !diag.isEmpty { pageNotes.append(diag) }
         }
         say("")
         return out
@@ -1376,63 +1393,37 @@ final class MagnetCrawler {
         guard let u = URL(string: entry.href, relativeTo: base)?.absoluteURL else { return nil }
         guard await load(u, timeout: step(14)) else { return nil }
 
-        let magJS = """
-        (function(){
-          var MAG='magnet:?xt=urn:btih:';
-          function ok(h){ return h && h.indexOf('urn:btih:')>0; }
-          function fromHash(h){ return (h && /^[A-Za-z0-9]{32,40}$/.test(h)) ? (MAG+h) : ''; }
-          var as=document.querySelectorAll('a[href^="magnet:"]');
-          for(var i=0;i<as.length;i++){ var h=as[i].getAttribute('href')||''; if(ok(h)) return h; }
-          // 站改版后常见的几种藏法：data-* 属性、隐藏 input、文本框
-          var attrs=['data-magnet','data-magneturi','data-clipboard-text','data-clipboard','data-hash','data-infohash'];
-          var els=document.querySelectorAll('[data-magnet],[data-magneturi],[data-clipboard-text],[data-clipboard],[data-hash],[data-infohash]');
-          for(var j=0;j<els.length;j++){
-            for(var k=0;k<attrs.length;k++){
-              var v=els[j].getAttribute(attrs[k])||'';
-              if(ok(v)) return v;
-              var b1=fromHash(v.trim()); if(b1) return b1;
-            }
-          }
-          var ins=document.querySelectorAll('input[value],textarea');
-          for(var n=0;n<ins.length;n++){
-            var v2=ins[n].value||ins[n].textContent||'';
-            if(ok(v2)) return v2.trim();
-            var b2=fromHash(v2.trim()); if(b2) return b2;
-          }
-          var b=document.body?document.body.innerHTML:'';
-          var m=b.match(/magnet:\\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\\s<>]*/);
-          if(m) return m[0];
-          var hh=b.match(/urn:btih:([A-Za-z0-9]{32,40})/);
-          if(hh) return MAG+hh[1];
-          return '';
-        })()
-        """
-        var mag = await jsString(magJS, timeout: 10) ?? ""
+        // 取磁力：三路轮流来。
+        //  ① DOM 里找（<a href="magnet:">、data-*、隐藏 input）
+        //  ② 页面上有「磁力 / 下载」入口就点进去再看一次（有的是 .torrent / 跳转页）
+        //  ③ 把页面原始 HTML 整个拉回来扫（很多站把 magnet 塞在 <script> 的 data 块里，
+        //     DOM 上根本没有这个节点 —— 这一条以前完全没有，是「磁力 0」最常见的来源）
+        // 每一路之间留一点时间：有的站先出页面、再用 XHR 把种子信息补上来。
+        var scan = await scanMagnet(tries: 3)
 
-        // 有的站把磁力藏在一个「Magnet / 磁力」按钮后面：点一下，再看一次。
-        // 不点这一下的话，详情页明明有磁力，抓回来也是空的（体检上就写着「磁力 0」）。
-        if mag.isEmpty {
-            let clickJS = """
-            (function(){
-              var all=document.querySelectorAll('a,button,span,div');
-              for(var i=0;i<all.length && i<600;i++){
-                var t=(all[i].textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();
-                if(t==='magnet'||t==='磁力'||t==='磁力链接'||t==='download magnet'){
-                  try{ all[i].click(); }catch(e){}
-                  return '1';
+        if scan.mag.isEmpty {
+            if let dl = await jsString(Self.downloadLinkJS, timeout: 6),
+               !dl.isEmpty,
+               let durl = URL(string: dl, relativeTo: u),
+               durl.absoluteString != u.absoluteString {
+                say("详情页有下载入口，进去看一眼…")
+                if await load(durl, timeout: step(12)) {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    scan = await scanMagnet(tries: 2)
                 }
-              }
-              var m=document.querySelector('[data-magnet],[data-clipboard-text]');
-              if(m){ try{ m.click(); }catch(e){} return '1'; }
-              return '';
-            })()
-            """
-            if (await jsString(clickJS, timeout: 6) ?? "") == "1" {
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                mag = await jsString(magJS, timeout: 10) ?? ""
             }
         }
-        guard !mag.isEmpty else { return nil }
+
+        if scan.mag.isEmpty {
+            if let raw = await jsAwait(Self.rawHTMLJS, timeout: 12), !raw.isEmpty {
+                scan.mag = raw
+                scan.how = "页面原始 HTML"
+            }
+        }
+
+        noteDetailDiag(scan)
+        guard !scan.mag.isEmpty else { return nil }
+        let mag = scan.mag
         guard var hit = MagnetParse.hit(link: mag, text: entry.title, page: u.absoluteString) else { return nil }
 
         let catJS = """
@@ -1516,6 +1507,199 @@ final class MagnetCrawler {
             hit.cast = list
         }
         return hit
+    }
+
+    // MARK: - 详情页取磁力（多路 + 记账）
+
+    /// 一次扫描的结论：拿到什么、用哪一路拿到的、页面多大、页里出现了几处 btih、是不是验证页。
+    struct DetailScan {
+        var mag = ""
+        var how = ""
+        var bytes = 0
+        var btih = 0
+        var challenge = 0
+    }
+
+    /// 在详情页上扫磁力。tries > 1 时，没扫到就等一等再来一次（页面常是异步补数据的）。
+    private func scanMagnet(tries: Int) async -> DetailScan {
+        var best = DetailScan()
+        for i in 0..<max(1, tries) {
+            if i > 0 { try? await Task.sleep(nanoseconds: UInt64(i) * 700_000_000) }
+            guard let raw = await jsString(Self.magnetFindJS, timeout: 10),
+                  let data = raw.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { continue }
+            let cur = DetailScan(
+                mag: (obj["mag"] as? String) ?? "",
+                how: (obj["how"] as? String) ?? "",
+                bytes: (obj["bytes"] as? Int) ?? 0,
+                btih: (obj["btih"] as? Int) ?? 0,
+                challenge: (obj["challenge"] as? Int) ?? 0)
+            best.bytes = max(best.bytes, cur.bytes)
+            best.btih = max(best.btih, cur.btih)
+            best.challenge = max(best.challenge, cur.challenge)
+            if !cur.mag.isEmpty {
+                best.mag = cur.mag
+                best.how = cur.how
+                return best
+            }
+        }
+        return best
+    }
+
+    private func noteDetailDiag(_ s: DetailScan) {
+        dgTried += 1
+        dgBytes = max(dgBytes, s.bytes)
+        dgBtih = max(dgBtih, s.btih)
+        if s.challenge > 0 { dgChallenge += 1 }
+        if s.mag.isEmpty {
+            dgNoMag += 1
+            if dgSample.isEmpty { dgSample = "页面 \(s.bytes) 字符 · btih \(s.btih) 处" }
+        } else {
+            dgFound += 1
+            dgHow[s.how.isEmpty ? "DOM" : s.how, default: 0] += 1
+        }
+    }
+
+    /// 体检里那一行账：磁力 0 的时候，能一眼分清是「页面没打开 / 页面里根本没 btih /
+    /// 有 btih 但藏在脚本里（这一版已经能取到） / 撞了验证页」。
+    private var detailDiagLine: String {
+        guard dgTried > 0 else { return "" }
+        var s = "详情页取磁力：试了 \(dgTried) 条 · 取到 \(dgFound) 条 · 没磁力 \(dgNoMag) 条"
+        s += " · 页面最大 \(dgBytes) 字符 · 页内 btih 最多 \(dgBtih) 处"
+        if !dgHow.isEmpty {
+            let how = dgHow.sorted { $0.value > $1.value }
+                .map { "\($0.key)×\($0.value)" }.joined(separator: "、")
+            s += " · 命中方式 \(how)"
+        }
+        if dgChallenge > 0 { s += " · 撞验证页 \(dgChallenge) 条" }
+        if dgFound == 0, dgBtih == 0, dgBytes > 0 {
+            s += " → 详情页里根本没有 btih，磁力不在这一层（要登录 / 换了版式），不是解析写漏"
+        }
+        if dgFound == 0, !dgSample.isEmpty {
+            s += " · 样本[" + dgSample + "]"
+        }
+        return s
+    }
+
+    /// DOM 层面找磁力。返回 JSON：mag / how / bytes / btih / challenge。
+    private static let magnetFindJS = #"""
+    (function(){
+      var MAG='magnet:?xt=urn:btih:';
+      var out={mag:'',how:'',bytes:0,btih:0,challenge:0};
+      var html='';
+      try{ html=(document.documentElement?document.documentElement.outerHTML:'')||'' }catch(e){}
+      out.bytes=html.length;
+      try{ out.btih=(html.match(/urn:btih:/g)||[]).length }catch(e){}
+      try{
+        var tt=String(document.title||'');
+        if(/just a moment|checking your browser|attention required|verify you are human|人机验证|请稍候/i.test(tt)) out.challenge=1;
+      }catch(e){}
+      function fix(s){ return String(s||'').replace(/&amp;/g,'&').replace(/&#38;/g,'&').trim() }
+      function ok(h){ return h && h.indexOf('urn:btih:')>0 }
+      function toMag(v){ v=String(v||'').trim(); return /^[A-Za-z0-9]{32,40}$/.test(v)?(MAG+v):'' }
+      function done(m,how){ out.mag=fix(m); out.how=how; return JSON.stringify(out) }
+
+      var as=document.querySelectorAll('a[href*="magnet:"]');
+      for(var i=0;i<as.length;i++){
+        var h=fix(as[i].getAttribute('href')||as[i].href||'');
+        if(ok(h)) return done(h,'详情页磁力链接');
+      }
+
+      var attrs=['data-magnet','data-magneturi','data-magnet-uri','data-clipboard-text','data-clipboard','data-hash','data-infohash','data-btih','href'];
+      var els=document.querySelectorAll('[data-magnet],[data-magneturi],[data-magnet-uri],[data-clipboard-text],[data-clipboard],[data-hash],[data-infohash],[data-btih]');
+      for(var j=0;j<els.length;j++){
+        for(var k=0;k<attrs.length;k++){
+          var v=fix(els[j].getAttribute(attrs[k])||'');
+          if(ok(v)) return done(v,'元素属性');
+          var b=toMag(v); if(b) return done(b,'元素属性里的哈希');
+        }
+      }
+
+      var ins=document.querySelectorAll('input,textarea');
+      for(var n=0;n<ins.length;n++){
+        var v2=String(ins[n].value||ins[n].textContent||'');
+        if(ok(v2)) return done(v2,'输入框');
+        var b2=toMag(v2); if(b2) return done(b2,'输入框里的哈希');
+      }
+
+      var m=html.match(/magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\s<>]*/);
+      if(m) return done(m[0],'页面源码');
+
+      var hh=html.match(/urn:btih:([A-Za-z0-9]{32,40})/);
+      if(hh) return done(MAG+hh[1],'页面源码里的哈希');
+
+      try{
+        var fr=document.querySelectorAll('iframe');
+        for(var q=0;q<fr.length;q++){
+          try{
+            var d=fr[q].contentDocument;
+            if(!d) continue;
+            var t=d.documentElement?d.documentElement.outerHTML:'';
+            var mm=t.match(/magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\s<>]*/);
+            if(mm) return done(mm[0],'内嵌页');
+          }catch(e){}
+        }
+      }catch(e){}
+      return JSON.stringify(out);
+    })()
+    """#
+
+    /// 详情页上那个「下载 / 磁力 / 种子」入口（有的站磁力挂在下载页，要给一下才看得到）。
+    private static let downloadLinkJS = #"""
+    (function(){
+      var as=document.querySelectorAll('a[href]');
+      var best='';
+      for(var i=0;i<as.length;i++){
+        var h=String(as[i].getAttribute('href')||'');
+        var t=String(as[i].textContent||'').replace(/\s+/g,' ').trim().toLowerCase();
+        if(/^magnet:/i.test(h)) continue;
+        if(/login|signup|register|premium|advert|广告/i.test(h)) continue;
+        var looks=/download|\.torrent|磁力|种子|bt/i.test(h) || /^(download|torrent|磁力|种子|下载)/i.test(t);
+        if(!looks) continue;
+        if(/\.torrent(\?|$)/i.test(h)) return h;
+        if(!best) best=h;
+      }
+      return best;
+    })()
+    """#
+
+    /// 页面自己再请求一遍当前地址，拿回没被 JS 处理过的原始 HTML 再扫一次。
+    /// 磁力常常只写在 <script> 的数据块里 —— DOM 上根本没有这个节点。
+    private static let rawHTMLJS = #"""
+    var r = await fetch(location.href, {credentials:'include', cache:'no-store'});
+    if(!r.ok) return '';
+    var t = await r.text();
+    var m = t.match(/magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\s<>]*/);
+    if(m) return m[0].replace(/&amp;/g,'&');
+    var hh = t.match(/urn:btih:([A-Za-z0-9]{32,40})/);
+    if(hh) return 'magnet:?xt=urn:btih:'+hh[1];
+    return '';
+    """#
+
+    /// 跑一段能 await 的 JS。普通 evaluateJavaScript 拿不到 Promise 的结果，
+    /// 页面自己 fetch 原始 HTML 这一步就必须走这个。
+    private func jsAwait(_ body: String, timeout: Double = 10) async -> String? {
+        let w = ensureWeb()
+        return await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            var done = false
+            let lock = NSLock()
+            func finish(_ v: String?) {
+                lock.lock()
+                if done { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                cont.resume(returning: v)
+            }
+            w.callAsyncJavaScript("return await (async function(){ \(body) })();",
+                                  arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .success(let v): finish(v as? String)
+                case .failure: finish(nil)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(nil) }
+        }
     }
 
     private func ensureWeb() -> WKWebView {

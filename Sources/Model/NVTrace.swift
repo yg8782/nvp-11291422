@@ -16,12 +16,32 @@ enum PlayGuard {
         UserDefaults.standard.set(on, forKey: key)
     }
 
+    /// 「安全起播」：上次是整个进程被信号打死的（crash-signal 11 这类），
+    /// 这一轮起播就别走默认那套（gpu-next + 硬解），改成最保守的组合：
+    /// vo=gpu（老渲染后端）+ 软解 + 省内存缓存。
+    ///
+    /// 为什么这么干：起播闪退看不到堆栈，能动手的只有「换一条更保守的渲染/解码路」。
+    /// 这条路要是能出画面，问题就锁在 gpu-next / VideoToolbox 那一层；
+    /// 还是闪，下一条留痕会直接写着 crash-signal，我们照着那条降。
+    private static let safeKey = "nv.play.safe"
+
+    static var safe: Bool { UserDefaults.standard.bool(forKey: safeKey) }
+
     /// 上一次异常退出停在起播这一段吗？
-    static func evaluate(lastLine line: String) {
+    static func evaluate(lastLine line: String, crashLine: String = "") {
         let steps = ["play-tap", "play-present", "player-build", "player-body",
                      "player-appear", "mpv-surface", "kernel-build-queued",
                      "kernel-build-start", "kernel-build-done"]
-        arm(steps.contains { line.contains($0) })
+        let inPlayer = steps.contains { line.contains($0) }
+        arm(inPlayer)
+        // 信号打死 + 死在这一段 → 这一轮直接走安全起播
+        let signalled = crashLine.contains("crash-signal") || crashLine.contains("crash-exception")
+        UserDefaults.standard.set(inPlayer && signalled, forKey: safeKey)
+    }
+
+    /// 出画面了就解除，别一直背着这份保守。
+    static func armSafe(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: safeKey)
     }
 }
 
@@ -44,6 +64,7 @@ enum NVTrace {
         static let alive = "nv.trace.alive"
         static let last = "nv.trace.last"
         static let pending = "nv.trace.pending"
+        static let crash = "nv.trace.crash"
     }
 
     private static let fileQ = DispatchQueue(label: "nv.trace.file")
@@ -229,11 +250,17 @@ enum NVTrace {
         if d.bool(forKey: K.alive) {
             let last = d.string(forKey: K.last) ?? "（没留下记录）"
             d.set(last, forKey: K.pending)
+            // 崩溃那一刻写进文件的那一行（crash-signal 11 · 最后一步 xxx）。
+            // 首页顶上那条红条就显示它——用户点一下就能复制发过来，
+            // 不用再去设置里翻、也不用再猜是怎么死的。
+            let crash = lastCrashLine
+            if crash.isEmpty { d.removeObject(forKey: K.crash) } else { d.set(crash, forKey: K.crash) }
             AccountShield.shared.log("夜匣", "上次异常退出，停在：\(last)", level: "warn")
             // 死在这一段 → 下一次起播先按省内存 + 轻量来
-            PlayGuard.evaluate(lastLine: last)
+            PlayGuard.evaluate(lastLine: last, crashLine: crash)
         } else {
             d.removeObject(forKey: K.pending)
+            d.removeObject(forKey: K.crash)
         }
         d.set(true, forKey: K.alive)
         // 插一条分界线：下次报错时一眼看出哪些是这一轮留下的
@@ -244,6 +271,24 @@ enum NVTrace {
     /// 退到后台 / 正常收工时调。这一笔落下去，下次启动就不会误报异常。
     static func cleanExit() {
         UserDefaults.standard.set(false, forKey: K.alive)
+    }
+
+    /// 文件里最近一条「崩溃现场」记录（crash-signal / crash-exception）。没有就是空。
+    static var lastCrashLine: String {
+        guard let url = fileURL,
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return text.split(separator: "\n")
+            .last { $0.contains("crash-signal") || $0.contains("crash-exception") }
+            .map(String.init) ?? ""
+    }
+
+    /// 上一次启动留下的那条崩溃现场（首页红条显示 / 一键复制用）
+    static var pendingCrash: String {
+        UserDefaults.standard.string(forKey: K.crash) ?? ""
+    }
+
+    static func clearPendingCrash() {
+        UserDefaults.standard.removeObject(forKey: K.crash)
     }
 
     /// 设置页那一行显示的短句

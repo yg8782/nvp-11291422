@@ -61,32 +61,22 @@ struct CoverImage: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
 
                 if let image {
-                    // 竖版框：竖版海报直接铺满；横版图（115 库那批补来的公开站图）铺满会把脸裁掉，
-                    // 改成「整张图放中间 + 四周用同一张图压暗垫底」。
-                    // 横版框反过来：图比框更竖才居中，横图直接铺满。
-                    if tallFit ? !isWide(image) : isWide(image) {
-                        ZStack {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .overlay(Color.black.opacity(0.58))
-                                .clipped()
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: geo.size.width)
-                        }
+                    // 一律铺满整格。
+                    //
+                    // 以前横版图（片商大图、115 那批补来的公开站图）在竖版框里走的是
+                    // 「虚化垫底 + 整张缩小居中」——垫底是虚的，真正看得见的那张只有框宽的
+                    // 一半多，一屏里就成了「有的卡是大图、有的卡中间一小张」。
+                    // 用户看到的就是「封面还是小图」。
+                    //
+                    // 现在统一按框铺满：竖版海报几乎不裁，横版剧照按中间裁一条。
+                    // 视觉上一整面墙是一个尺寸，不再参差。
+                    // 不再叠一层 .clipped()：外面那个 clipShape 已经把圆角外露的全裁掉了，
+                    // 再裁一次等于每张卡多走一遍离屏渲染，滚动时白烧 GPU
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                         .opacity(appeared ? 1 : 0)
-                    } else {
-                        // 不再叠一层 .clipped()：外面那个 clipShape 已经把圆角外露的全裁掉了，
-                        // 再裁一次等于每张卡多走一遍离屏渲染，滚动时白烧 GPU
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-                            .opacity(appeared ? 1 : 0)
-                    }
                 } else if failed {
                     // 封面没取到：以前这里会甩一个巨大的首字母（b、B、0…），
                     // 一屏里几十个字母看着像界面坏了。现在只留一个安静的胶片图标。

@@ -154,13 +154,41 @@ final class LocalLibrary: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.thumbPending.remove(n.id)
-                    guard let i = self.items.firstIndex(where: { $0.id == n.id }) else { return }
-                    if self.items[i].coverPath != n.dest.path {
-                        self.items[i] = self.items[i].withCoverPath(n.dest.path)
-                    }
+                    self.noteThumb(n.id, n.dest.path)
                 }
             }
         }
+    }
+
+    /// 缩略图补好了：先攒着，0.6 秒内的几十一百张合成一次发布。
+    ///
+    /// 以前是每补好一张就改一次 @Published 数组 —— 一次发布 = AppStore 那边
+    /// 整份片单重建一遍（几千条合并 / 去重 / 借海报）。启动那几十秒补上百张图，
+    /// 就等于在主屏背后连着做上百次重建，留痕里那串「卡在 launch 1～3 秒、松开又卡」
+    /// 就是这么来的。现在只发一次。
+    private var thumbUpdates: [String: String] = [:]
+    private var thumbFlush: DispatchWorkItem?
+
+    private func noteThumb(_ id: String, _ path: String) {
+        thumbUpdates[id] = path
+        thumbFlush?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.thumbUpdates.isEmpty else { return }
+            let batch = self.thumbUpdates
+            self.thumbUpdates.removeAll(keepingCapacity: true)
+            var list = self.items
+            var hit = false
+            for (tid, p) in batch {
+                guard let i = list.firstIndex(where: { $0.id == tid }) else { continue }
+                if list[i].coverPath != p {
+                    list[i] = list[i].withCoverPath(p)
+                    hit = true
+                }
+            }
+            if hit { self.items = list }
+        }
+        thumbFlush = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: w)
     }
 
     /// 清理面板把缩略图删了之后叫一次：把「试过了」的记录清空，重新截一遍。
