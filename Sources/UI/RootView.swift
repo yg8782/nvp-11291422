@@ -1184,10 +1184,15 @@ struct VideoCard: View {
 
                     // 卡片不再挂投影：一屏十几张卡各算一次高斯模糊，滚动时全压在 GPU 上，
                     // A10X 这种老芯片最吃不消。立体感靠外面那圈一像素描边就够，几乎不要钱。
+                    // 封面框的比例：Vixen Group 八个系列用官网那张的原始比例（320×362），
+                    // 别的片照旧 2:3。官网主图是竖版但偏方，塞进 2:3 会被裁掉两边，
+                    // 用户要的是「按官网的标准」——那就别裁、别变形。
                     CardCover(item: item, primary: coverURL,
-                              maxPixel: coverWide ? 760 : 560,
+                              maxPixel: coverWide ? 760 : (item.officialCoverRatio == nil ? 560 : 760),
                               wideFrame: coverWide)
-                        .aspectRatio(coverWide ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
+                        .aspectRatio(coverWide ? 16.0 / 9.0
+                                     : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0),
+                                     contentMode: .fit)
                         .allowsHitTesting(false)
 
                     // 左上角原来挂番号，现在番号挪到封面下面那一行（跟 missav 一样），

@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// 一部片子。字段来源是站上的 home-data.json，类型不完全统一，
 /// 所以这里统一按宽松方式解析，缺字段也不至于整条丢掉。
@@ -164,6 +165,16 @@ struct VideoItem: Identifiable, Hashable {
     /// 为什么本地库也要对官网：115 里那批片名是上传者自己写的，
     /// 「片名写着 Vixen，其实是别家」这种情况真实存在。用户要的是点 Vixen
     /// 只出 Vixen 系列，所以本地这片也得有官网这一场做背书。
+    /// 官网竖版封面的原始比例 **320 × 362**。
+    ///
+    /// 用户的要求：这个厂商（Vixen Group）的片子，封面一律用官网官图，
+    /// 而且**封面大小按官网的标准** —— 官网主图就是 320×362（2 倍 640×724），
+    /// 所以卡片框也按这个比例摆，别拿 2:3 的框去裁它（裁掉的是官方构图的两边）。
+    var officialCoverRatio: CGFloat? {
+        guard let s = vixenScene, !s.cover.isEmpty else { return nil }
+        return 320.0 / 362.0
+    }
+
     var vixenScene: VGScene? {
         let cat = VixenGroupCatalog.shared
         guard cat.ready else { return nil }
