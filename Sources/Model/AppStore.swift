@@ -239,7 +239,7 @@ final class AppStore: ObservableObject {
         let tags: [String]
     }
 
-    private static func posterIndex(_ list: [VideoItem]) -> [String: [PosterHit]] {
+    private nonisolated static func posterIndex(_ list: [VideoItem]) -> [String: [PosterHit]] {
         var idx: [String: [PosterHit]] = [:]
         for it in list {
             guard it.coverPath.hasPrefix("/") else { continue }
@@ -253,7 +253,7 @@ final class AppStore: ObservableObject {
         return idx
     }
 
-    private static func posterMatch(_ it: VideoItem,
+    private nonisolated static func posterMatch(_ it: VideoItem,
                                     index: [String: [PosterHit]]) -> (PosterHit, Double)? {
         let t = CoverStore.titleTokens(it.title)
         guard t.count >= 2 else { return nil }
@@ -283,33 +283,78 @@ final class AppStore: ObservableObject {
     /// 上一次重建用的是什么输入。输入没变就直接跳过，别白算一遍。
     private var lastBuildSig = ""
 
+    /// 重建世代号：后台算完回主线程时，只有最新那一次准许落地——
+    /// 不然连着排几次重建，先发出去的慢的算完回来，会把新的盖成旧的。
+    private var rebuildGen = 0
+
+    /// 重建输入快照：主线程一次性取好，后台只吃这份拷贝，不碰任何单例状态。
+    private struct RebuildInput {
+        var remote: [VideoItem]
+        var local: [VideoItem]
+        var weekly: [VideoItem]
+        var cloud: [VideoItem]
+        var xxx: [VideoItem]
+        var removed: Set<String>
+        var hidden: Set<String>
+    }
+
+    /// 后台算完的结果。主线程只负责落地，不再参与计算。
+    private struct RebuildOutcome {
+        var items: [VideoItem]
+        var hiddenCount: Int
+    }
+
     /// 远程片单 / 115 自动片库 / 本地视频 合并成一份
+    ///
+    /// ⚠️ 拆成两段（2026-11-24 实测）：
+    /// 留痕里 `rebuild-slow 11030 条 3633ms` 之后紧跟一串「卡在 launch 1～6 秒」，
+    /// 根因就是整段合并压在主线程上——合并 / 去重 / 逐条比片名借海报，8 千到 1 万多条
+    /// 要 1～4 秒，启动那几十秒里连着触发好几次，界面就一段段被按住。
+    /// 现在主线程只读快照比签名，计算全在后台，算完回主线程赋值（`applyMerged`）。
     private func rebuild() {
-        // 片单重算本身也在主线程上：一条 3 千多条的重算要是拖到一秒以上，
-        // 用户看到的就是「点一下卡一下」。慢就自己记一笔，下次闪退能直接对上是它。
+        // 主线程这一段：读快照 + 比签名，都是数组读取，不烧 CPU。
+        let input = RebuildInput(remote: remoteItems,
+                                 local: localItems,
+                                 weekly: StudioWeekly.shared.items,
+                                 cloud: CloudLibrary.shared.videoItems,
+                                 xxx: XxxClub.shared.playableItems,
+                                 removed: CloudLibrary.shared.removed,
+                                 hidden: hiddenKeys)
         // 输入没变就别重建：光比几个数和首尾 id，比整份合并便宜得多。
         // （展示相关的筛选在 filtered() 里另算，不受这里影响。）
         let sig = [
-            "\(remoteItems.count)", "\(CloudLibrary.shared.nodes.count)",
-            "\(localItems.count)", "\(StudioWeekly.shared.items.count)",
-            "\(XxxClub.shared.playableItems.count)", "\(hiddenKeys.count)",
-            localItems.first?.id ?? "", localItems.last?.id ?? "",
-            remoteItems.first?.id ?? "", remoteItems.last?.id ?? ""
+            "\(input.remote.count)", "\(input.cloud.count)",
+            "\(input.local.count)", "\(input.weekly.count)",
+            "\(input.xxx.count)", "\(input.hidden.count)",
+            input.local.first?.id ?? "", input.local.last?.id ?? "",
+            input.remote.first?.id ?? "", input.remote.last?.id ?? ""
         ].joined(separator: "|")
         if sig == lastBuildSig, !items.isEmpty { return }
         lastBuildSig = sig
 
-        let t0 = CFAbsoluteTimeGetCurrent()
-        defer {
+        rebuildGen &+= 1
+        let gen = rebuildGen
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let out = Self.mergeAll(input)
             let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-            if ms >= 800 { NVTrace.note("rebuild-slow \(ms)ms · \(items.count) 条") }
+            DispatchQueue.main.async {
+                // 算完之前片单又变了一次：这次结果已经过期，丢掉，让新的那一次落地。
+                guard let self, gen == self.rebuildGen else { return }
+                self.applyMerged(out, ms: ms)
+            }
         }
+    }
+
+    /// 后台干的活：把几条线合成一份片单。
+    /// 纯函数——只吃快照、不碰单例、不回写状态，所以可以放心在后台线程跑。
+    private nonisolated static func mergeAll(_ input: RebuildInput) -> RebuildOutcome {
         // 周更抓进来的那批，如果 115 库扫描也扫到了同一个文件（同一个 pickcode），
         // 以 115 库那条为基础，但把「欧美TVB / 厂牌 / 4K」这些标补上——
         // 否则它在厂区里就成了普通 115 片，用户根本找不到。
         var weeklyByID: [String: VideoItem] = [:]
-        for w in StudioWeekly.shared.items { weeklyByID[w.id] = w }
-        let cloudItems = CloudLibrary.shared.videoItems.map { raw -> VideoItem in
+        for w in input.weekly { weeklyByID[w.id] = w }
+        let cloudItems = input.cloud.map { raw -> VideoItem in
             guard let w = weeklyByID[raw.id] else { return raw }
             return Self.mergedTags(raw, w.tags)
         }
@@ -321,7 +366,7 @@ final class AppStore: ObservableObject {
         var cloudByID: [String: VideoItem] = [:]
         for c in cloudItems where cloudByID[c.id] == nil { cloudByID[c.id] = c }
 
-        var merged = remoteItems.filter { !Self.isJunkEntry($0) }.map { it -> VideoItem in
+        var merged = input.remote.filter { !Self.isJunkEntry($0) }.map { it -> VideoItem in
             guard let c = cloudByID[it.id] else { return it }
             return Self.mergedEntry(it, with: c)
         }
@@ -355,14 +400,14 @@ final class AppStore: ObservableObject {
             ids.insert(it.id)
         }
         if !absorb.isEmpty { merged.removeAll { absorb.contains($0.id) } }
-        for it in localItems where !ids.contains(it.id) {
+        for it in input.local where !ids.contains(it.id) {
             merged.append(it)
             ids.insert(it.id)
         }
         // 欧美 8 大厂周更：磁力 → 115 离线下完的那批。
         // 它们本身就是 115 文件（id = pickcode），所以直接走已有直链播放，
         // 不额外占一份空间，也不用等站上片单更新。
-        for it in StudioWeekly.shared.items where !ids.contains(it.id) {
+        for it in input.weekly where !ids.contains(it.id) {
             merged.append(it)
             ids.insert(it.id)
         }
@@ -370,7 +415,7 @@ final class AppStore: ObservableObject {
         // 也并进主库 —— 它们就是 8 大厂 4K，本来就该出现在「欧美TVB」区。
         // 并进来之后，XXXClub 片墙那侧会把它们撤下来，改由
         // 「本地已下载完成 · 已收进「欧美TVB」区」那条提示交代去处。
-        for it in XxxClub.shared.playableItems where !ids.contains(it.id) {
+        for it in input.xxx where !ids.contains(it.id) {
             merged.append(it)
             ids.insert(it.id)
         }
@@ -385,17 +430,24 @@ final class AppStore: ObservableObject {
 
         // 最后一道闸：用户移除过的片，不管是从 115、MissAV、周更还是 XXXClub 进来的，
         // 到这一步一律挡掉——所以「新片榜删了没用」「新片上架删了没用」到这里才真正生效。
-        if hiddenKeys.isEmpty {
-            hiddenCardCount = 0
-        } else {
+        var hiddenCount = 0
+        if !input.hidden.isEmpty {
             let before = merged.count
-            merged.removeAll { isHiddenEverywhere($0) }
-            hiddenCardCount = before - merged.count
+            merged.removeAll { Self.isHidden($0, hidden: input.hidden, removed: input.removed) }
+            hiddenCount = before - merged.count
         }
 
+        return RebuildOutcome(items: merged, hiddenCount: hiddenCount)
+    }
+
+    /// 主线程落地：赋值、记账、发信号、排补图。全是轻活，不扫盘、不算相似度。
+    private func applyMerged(_ out: RebuildOutcome, ms: Int) {
+        let merged = out.items
+        if ms >= 800 { NVTrace.note("rebuild-slow \(ms)ms · \(merged.count) 条") }
         let sameContent = (merged.count == items.count
                            && merged.first?.id == items.first?.id
                            && merged.last?.id == items.last?.id)
+        hiddenCardCount = out.hiddenCount
         items = merged
         searchHayCache.removeAll(keepingCapacity: true)
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
@@ -428,7 +480,7 @@ final class AppStore: ObservableObject {
     }
 
     /// 给一条片子补标签（不改别的字段）。周更入库和 115 库扫到的同一部片靠它合流。
-    static func mergedTags(_ item: VideoItem, _ extra: [String]) -> VideoItem {
+    nonisolated static func mergedTags(_ item: VideoItem, _ extra: [String]) -> VideoItem {
         var tags = item.tags
         for t in extra where !tags.contains(t) { tags.append(t) }
         let json: [String: Any] = [
@@ -443,7 +495,7 @@ final class AppStore: ObservableObject {
 
     /// 两个画质字段里取高的那个（4K > 1080 > 720 > 空）。
     /// 认法跟 VideoItem.qualityRank 一套口径：写 4K / 2160 / UHD 都算 4K。
-    static func betterRes(_ a: String, _ b: String) -> String {
+    nonisolated static func betterRes(_ a: String, _ b: String) -> String {
         func rank(_ s: String) -> Int {
             let t = s.uppercased()
             if t.contains("4K") || t.contains("2160") || t.contains("UHD") { return 3 }
@@ -459,7 +511,7 @@ final class AppStore: ObservableObject {
     /// 同一个 pickcode 的两条记录合成一条：站上那条留标题 / 封面（官方图），
     /// 标签和画质取两边的并集。卡卡这类「按 115 目录归区」的专区全靠标签，
     /// 少了这一步，网盘扫到的片只要有同一个 pickcode 在站上，就进不了那一格。
-    static func mergedEntry(_ item: VideoItem, with cloud: VideoItem) -> VideoItem {
+    nonisolated static func mergedEntry(_ item: VideoItem, with cloud: VideoItem) -> VideoItem {
         var tags = item.tags
         for t in cloud.tags where !tags.contains(t) { tags.append(t) }
         // 画质别盲目留站上那条：站上写 1080、网盘里那份其实是 4K 的情况不少见
@@ -478,7 +530,7 @@ final class AppStore: ObservableObject {
     /// 115 网盘里混进片单的非视频条目：.nfo / 截图 / 种子 / 「Scene 1 - xxx mp4 jpg」这种。
     /// 它们没有封面，pickcode 也不是视频文件，点开一定播不动，
     /// 以前就是这么把欧美区和女优专区糊成一屏黑卡的。
-    static func isJunkEntry(_ it: VideoItem) -> Bool {
+    nonisolated static func isJunkEntry(_ it: VideoItem) -> Bool {
         guard it.source == "115" else { return false }
         // 「卡卡欧美中文字幕」那一格按 115 目录收，扫盘阶段只列视频文件，
         // 这里不必再按标题后缀剔一遍 —— 字幕组的文件名常带「 .mp4 jpg」这种尾巴，
@@ -547,13 +599,13 @@ final class AppStore: ObservableObject {
     ///  · `c:` 番号 —— 日本片最硬的身份，换个源、换个发布组都还是同一个番号
     ///  · `h:` infohash —— 磁力站那批（XXXClub 点开下的）没有番号时的身份
     ///  · `t:` 片名词表 —— 欧美片没番号，按片名主体认；短于 10 个字符的不记，免得误伤
-    static func hideKeys(for item: VideoItem) -> [String] {
+    nonisolated static func hideKeys(for item: VideoItem) -> [String] {
         hideKeys(code: item.code, title: item.title, id: item.id)
     }
 
     /// 同上，但直接给字段。老版本 115 清理名单里只有 pickcode + 文件名字符串，
     /// 迁移时用得上同一个口径，不然两边算出来的键对不上、删过的片又冒回来。
-    static func hideKeys(code rawCode: String, title: String, id: String) -> [String] {
+    nonisolated static func hideKeys(code rawCode: String, title: String, id: String) -> [String] {
         var keys: [String] = []
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if code.count >= 4 { keys.append("c:" + code) }
@@ -574,8 +626,15 @@ final class AppStore: ObservableObject {
     /// 老面板（115 库 → 清理）现在还在用，它只记 id；不认这一份的话，
     /// 从那儿删掉的片在主屏 / 新片榜上照样出现 —— 「删了没删」有一半是这么来的。
     private func isHiddenEverywhere(_ item: VideoItem) -> Bool {
-        if Self.hideKeys(for: item).contains(where: { hiddenKeys.contains($0) }) { return true }
-        if CloudLibrary.shared.removed.contains(item.id) { return true }
+        Self.isHidden(item, hidden: hiddenKeys, removed: CloudLibrary.shared.removed)
+    }
+
+    /// 同一套判定，但两份名单直接给进来。
+    /// 后台合并那一段碰不到单例（类整体是 @MainActor 隔离的），所以走这个版本。
+    nonisolated static func isHidden(_ item: VideoItem, hidden: Set<String>,
+                                     removed: Set<String>) -> Bool {
+        if Self.hideKeys(for: item).contains(where: { hidden.contains($0) }) { return true }
+        if removed.contains(item.id) { return true }
         return false
     }
 

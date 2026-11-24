@@ -1336,6 +1336,10 @@ struct PlayerScreen: View {
     /// 已经不再相信「片里自带中文」这个判定了（那条轨是空的 / 名不副实）
     @State private var ignoreEmbeddedClaim = false
     @State private var controlsVisible = true
+    /// 整棵播放页要不要建。首帧先只铺黑底（见 bootVeil）：
+    /// 转场那一帧就把控制条 / 面板 / 手势层 / 封面全建出来，老机型背不动，
+    /// 系统会直接把进程收掉——留痕停在 player-body 之后、player-appear 之前（2026-11-24 实测）。
+    @State private var uiReady = false
     /// 起播那几秒左上角显示构建号：出问题时截个图，一眼就知道装的是哪一版。
     /// 以前连着几轮都在拿旧版的截图推新代码，白折腾。
     @State private var showBuildTag = true
@@ -3020,11 +3024,47 @@ struct PlayerScreen: View {
         resolvedURL == nil && !show115Web && !showWebFallback
     }
 
-    var body: some View {
-        // 这一页第一次建出来时记一笔。它要是没出现，就说明死在上一步（转场 / 建页）里。
-        let _ = NVTrace.markOnce("player-body",
-                                 "player-body",
-                                 "web115=\(show115Web) web兜底=\(showWebFallback) 地址=\(resolvedURL == nil ? "还没取到" : "有了")")
+    /// 首帧的替身：黑底 + 一行字 + 一个永远走得通的返回键。
+    /// 它要干的事只有一件——先把这一页稳稳地送上去（player-appear 能落笔），
+    /// 整棵树等转场落定之后再建。
+    private var bootVeil: some View {
+        let _ = NVTrace.markOnce("player-veil", "player-veil", "首帧只铺黑底")
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(Theme.gold)
+                Text("正在起播")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.dim)
+            }
+            VStack {
+                HStack {
+                    Button {
+                        exitToHome()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 52, height: 52)
+                            .background(Circle().fill(Color.black.opacity(0.62)))
+                            .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 14)
+            .padding(.leading, 18)
+        }
+    }
+
+    /// 整棵播放页（控制条 / 面板 / 手势层 / 封面全在这）。
+    /// 首帧不建它：见 body 里的 uiReady 和 bootVeil 的说明。
+    private var playContent: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -3414,6 +3454,20 @@ struct PlayerScreen: View {
                 .transition(.opacity)
             }
         }
+    }
+
+    var body: some View {
+        // 这一页第一次建出来时记一笔。它要是没出现，就说明死在上一步（转场 / 建页）里。
+        let _ = NVTrace.markOnce("player-body",
+                                 "player-body",
+                                 "web115=\(show115Web) web兜底=\(showWebFallback) 地址=\(resolvedURL == nil ? "还没取到" : "有了")")
+        Group {
+            if uiReady {
+                playContent
+            } else {
+                bootVeil
+            }
+        }
         .onChange(of: engine.state.failed) { msg in
             autoHealIfNeeded(msg)
         }
@@ -3449,6 +3503,11 @@ struct PlayerScreen: View {
         }
         .onAppear {
             NVTrace.mark("player-appear", westZone ? "欧美区" : item.sourceValue)
+            // 转场落定再把整棵播放页建起来：这一帧只背一个黑底，
+            // 别让第一帧同时去建控制条、面板、手势层和封面。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                if !uiReady { uiReady = true }
+            }
             // 只留本地开着：远程片一律不起播，别让它一头撞上去转圈。
             // 本地片不受影响（下面那条 isLocalItem 分支本来就是零网络）。
             if !isLocalItem, LocalOnlyMode.shared.enabled {
