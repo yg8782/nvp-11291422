@@ -45,6 +45,17 @@ final class XxxClub: ObservableObject {
     /// 搜索结果按 hash 回查，合并后要跟着换，否则搜出来的卡片会凭空少几张。
     private var lastAlias: [String: String] = [:]
 
+    /// 离线索引的状态（服务器抓好的那份片单）。空 = 还没取过。
+    @Published private(set) var feedNote = ""
+    @Published private(set) var feedLoading = false
+    @Published private(set) var feedCount = 0
+    /// 索引什么时候取过（秒）。超过 6 小时进页面就顺手更新一次。
+    private static let feedAtKey = "nv.xc.feedAt"
+    private static var feedAt: Double {
+        get { UserDefaults.standard.double(forKey: feedAtKey) }
+        set { UserDefaults.standard.set(newValue, forKey: feedAtKey) }
+    }
+
     /// 主库（「欧美TVB」区）刷新通知：那边一变，片墙就重算一次「哪些已经在本地下好了」
     private var libSub: AnyCancellable?
 
@@ -78,6 +89,9 @@ final class XxxClub: ObservableObject {
         var title: String
         var magnet: String
         var cover: String
+        /// 详情页的全套截图（第一张通常就是 cover）。
+        /// 以前只存 cover 一张，所以片子的图永远是那一张；离线索引里一页能给四五张。
+        var imgs: [String]? = nil
         /// "4K" / "1080P" / ""（站上 4K 分类给的就是 4K，标题不写也按 4K 算）
         var quality: String
         var studio: String
@@ -872,6 +886,22 @@ final class XxxClub: ObservableObject {
         return VideoItem(json: json)
     }
 
+    /// 卡片 → 记录（图集、详情用）。卡片 id 是 "xc:<hash>"，可播的是 115 的 pickcode。
+    func record(for item: VideoItem) -> Record? {
+        var h = item.id
+        if h.hasPrefix("xc:") { h = String(h.dropFirst(3)) }
+        let key = h.lowercased()
+        return records.first { $0.infohash.lowercased() == key }
+    }
+
+    /// 这一部的全套图（封面 + 详情页截图）。没有截图时至少给封面一张。
+    static func pictures(of r: Record) -> [String] {
+        var out: [String] = []
+        if !r.cover.isEmpty { out.append(r.cover) }
+        for u in (r.imgs ?? []) where !u.isEmpty && !out.contains(u) { out.append(u) }
+        return out
+    }
+
     private static func newer(_ a: Record, _ b: Record) -> Bool {
         if a.date != b.date {
             if a.date.isEmpty { return false }
@@ -1180,6 +1210,122 @@ final class XxxClub: ObservableObject {
         lastNote = ""
     }
 
+    // MARK: - 离线索引（服务器抓好的片单）
+
+    /// 进页面顺手调一次：有缓存先上屏，超过 6 小时就后台更新。
+    func refreshFeedIfStale() async {
+        if Date().timeIntervalSince1970 - Self.feedAt < 6 * 3600 { return }
+        await refreshFeed(force: false)
+    }
+
+    /// 取服务器那份索引并并进片墙。
+    ///
+    /// 为什么不再让手机现场抓：站点一回 502 / 撞人机验证，现场抓就是白页，
+    /// 表现成「搜不出东西」和「墙上永远是旧的」。索引在服务器上抓，客户端只读。
+    func refreshFeed(force: Bool) async {
+        guard !feedLoading else { return }
+        feedLoading = true
+        defer { feedLoading = false }
+        phase = "取片单索引…"
+        let r = await XxxClubFeed.load(force: force)
+        phase = ""
+        feedCount = r.items.count
+        feedNote = r.note
+        guard !r.items.isEmpty else { return }
+        ingest(r.items)
+        Self.feedAt = Date().timeIntervalSince1970
+    }
+
+    /// 把索引里的条目并进本地记录：同一条（infohash）只更新图和字段，
+    /// 下载状态（status / fileID / note）一个都不动。
+    private func ingest(_ list: [XxxClubFeedItem]) {
+        var byHash: [String: Record] = [:]
+        for r in records { byHash[r.infohash.lowercased()] = r }
+
+        for it in list {
+            let h = it.infohash.lowercased()
+            guard !h.isEmpty, !it.magnet.isEmpty else { continue }
+            let q = Self.qualityNorm(it.quality)
+            let imgs = it.shots.filter { !$0.isEmpty }
+            if var old = byHash[h] {
+                if old.cover.isEmpty { old.cover = it.poster }
+                if !imgs.isEmpty { old.imgs = imgs }
+                if old.quality.isEmpty { old.quality = q }
+                if old.studio.isEmpty { old.studio = MagnetParse.studio(it.title) }
+                if old.date.isEmpty { old.date = it.date }
+                if old.size.isEmpty { old.size = it.size }
+                if (old.cast ?? []).isEmpty, !it.cast.isEmpty { old.cast = it.cast }
+                if old.page.isEmpty { old.page = it.page }
+                if old.title.isEmpty { old.title = it.title }
+                byHash[h] = old
+            } else {
+                byHash[h] = Record(infohash: h,
+                                   title: it.title,
+                                   magnet: it.magnet,
+                                   cover: it.poster,
+                                   imgs: imgs.isEmpty ? nil : imgs,
+                                   quality: q,
+                                   studio: MagnetParse.studio(it.title),
+                                   date: it.date,
+                                   size: it.size,
+                                   page: it.page,
+                                   cast: it.cast.isEmpty ? nil : it.cast,
+                                   status: 0,
+                                   fileID: "",
+                                   wanted: false,
+                                   submittedAt: 0,
+                                   note: "")
+            }
+        }
+
+        let merged = Array(byHash.values)
+        let collapsed = Self.collapse(merged)
+        lastAlias = collapsed.alias
+        records = collapsed.kept.sorted(by: Self.newer)
+        save()
+    }
+
+    private static func qualityNorm(_ s: String) -> String {
+        let t = s.uppercased()
+        if t.contains("2160") || t.contains("4K") { return "4K" }
+        if t.contains("1080") { return "1080P" }
+        if t.contains("720") { return "720P" }
+        if t.contains("480") { return "480P" }
+        return ""
+    }
+
+    /// 本地索引里搜：不等网页、断网也能搜。
+    ///
+    /// 返回命中的记录（新的在前）。`allTokens` 为真时要求每个词都出现，
+    /// 否则按命中词数排序 —— 用户打「blacked blake」这种半截词也能找得到。
+    static func localHits(_ raw: String, in list: [Record], limit: Int = 400) -> [Record] {
+        let q = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else { return [] }
+        let tokens = q.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init).filter { $0.count >= 2 }
+        let needles = tokens.isEmpty ? [q] : tokens
+
+        var scored: [(Record, Int)] = []
+        for r in list {
+            var hay = r.title.lowercased() + " " + r.date + " " + r.size.lowercased()
+            hay += " " + Self.studioName(r).lowercased()
+            hay += " " + (r.cast ?? []).joined(separator: " ").lowercased()
+            var hit = 0
+            for n in needles where hay.contains(n) { hit += 1 }
+            guard hit > 0 else { continue }
+            // 整串命中（搜番号、整句片名）优先
+            let bonus = hay.contains(q) ? 100 : 0
+            scored.append((r, hit + bonus))
+        }
+        guard !scored.isEmpty else { return [] }
+        let full = scored.filter { $0.1 >= needles.count }
+        let pool = full.isEmpty ? scored : full
+        return pool.sorted { a, b in
+            if a.1 != b.1 { return a.1 > b.1 }
+            return Self.newer(a.0, b.0)
+        }.prefix(limit).map { $0.0 }
+    }
+
     /// 在站上搜一批。
     ///
     /// 分两条路：
@@ -1188,6 +1334,27 @@ final class XxxClub: ObservableObject {
     ///   搜一个人只出来一部是她的，剩下全是别人的）。
     /// - 厂牌 / 片名片段 → 走原来的关键词搜索，原样给。
     func search(_ raw: String) async {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !running else { return }
+
+        // 先搜本地索引：服务器已经抓好的那份，秒出，不看站上脸色。
+        // 以前这里一上来就现场开网页抓，站一挡（502 / 人机验证）就是「什么都搜不到」。
+        let local = Self.localHits(q, in: records)
+        if !local.isEmpty {
+            clearSearchState()
+            searchKeyword = q
+            searchHashes = local.map { $0.infohash }
+            searchFiltered = 0
+            lastNote = "索引里搜到 \(local.count) 部（离线也能搜）"
+                + (local.count >= 400 ? "，先给最近的 400 部" : "")
+                + "；索引里没有的再点「站上再搜」"
+            return
+        }
+        await searchSite(q)
+    }
+
+    /// 只去站上搜（本地索引没有时才走；界面上也能手动点）。
+    func searchSite(_ raw: String) async {
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !running else { return }
         running = true
@@ -1449,6 +1616,10 @@ final class XxxClub: ObservableObject {
 
     var overview: String {
         if !phase.isEmpty { return phase }
+        if feedLoading { return "取片单索引…" }
+        if !feedNote.isEmpty {
+            return feedNote + " · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+        }
         let last = Self.lastFeed
         guard last > 0 else { return "还没抓过片单" }
         let f = DateFormatter()

@@ -29,12 +29,15 @@ enum SiteConfig {
 
     /// 内置配置的版本。改这里任何一个默认值就加一档 ——
     /// 设置页「关于」那一行会跟着变，一眼看出手上这份是哪一代。
-    static let builtinVersion = "2026.11.24.1"
+    static let builtinVersion = "2026.11.25.1"
 
     static let catalog: [Item] = [
         Item(key: "xxxclub.hosts", title: "片墙 · XXXClub",
              note: "主站 + 备用后缀，按顺序试，第一个能出片的就是这次的源",
              values: ["https://xxxclub.to"]),
+        Item(key: "xxxclub.feed", title: "片墙 · 离线索引",
+             note: "服务器每天抓好的片单，客户端只读这一份（搜片、看墙都不再看站上脸色）",
+             values: ["https://magnet-vault.web.zaka.live/nv-xxxclub.json"]),
         Item(key: "missav.hosts", title: "MissAV 破解源",
              note: "按顺序试，第一个能打开的就是这次的源",
              values: ["https://missav.ws", "https://missav.live", "https://missav.ai"]),

@@ -31,6 +31,8 @@ struct XxxClubView: View {
     @State private var showDiag = false
     /// 人机验证页（站要你确认「是人类」时用）
     @State private var showVerify = false
+    /// 图集（长按卡片看这一部的全套截图）
+    @State private var gallery: XxxClub.Record? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,6 +49,9 @@ struct XxxClubView: View {
         }
         .sheet(isPresented: $showDiag) {
             diagSheet
+        }
+        .sheet(item: $gallery) { r in
+            XxxClubGallery(record: r) { gallery = nil }
         }
         .sheet(isPresented: $showVerify) {
             SiteVerifyView(base: XxxClub.verifyBase) { ok in
@@ -87,6 +92,9 @@ struct XxxClubView: View {
             club.refreshLocalDone()
         }
         // 有没下完的条目就每 15 秒问一次 115；下完了这条 task 自己停
+        // 进页面先拿服务器那份片单索引：有缓存先上屏，超过 6 小时顺手更新。
+        // 这一步不看站上脸色 —— 站挂了、被挡了，索引照样能搜。
+        .task { await club.refreshFeedIfStale() }
         .task(id: club.pendingCount) {
             guard club.pendingCount > 0 else { return }
             while !Task.isCancelled {
@@ -170,9 +178,9 @@ struct XxxClubView: View {
                 }
 
                 Button {
-                    Task { await club.feed(more: false) }
+                    Task { await club.refreshFeed(force: true) }
                 } label: {
-                    Text(club.running ? "抓取中…" : "更新片单")
+                    Text(club.feedLoading ? "更新中…" : "更新片单")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(Theme.gold)
                         .padding(.horizontal, 11)
@@ -691,6 +699,27 @@ struct XxxClubView: View {
             .buttonStyle(.plain)
             .disabled(club.running || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
+            // 索引里搜到的是「本地的这份片单」；没在里面的，再点一下去站上找。
+            if club.searching, club.lastNote.hasPrefix("索引里搜到") {
+                Button {
+                    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !q.isEmpty else { return }
+                    Task { await club.searchSite(q) }
+                } label: {
+                    Text("站上再搜")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.dim)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(club.running)
+            }
+
             if club.searching {
                 Button {
                     query = ""
@@ -939,6 +968,16 @@ struct XxxClubView: View {
                                       guard store.hideEverywhere(item) > 0 else { return }
                                       ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
                                   })
+                            .contextMenu {
+                                if let r = club.record(for: item) {
+                                    Button {
+                                        gallery = r
+                                    } label: {
+                                        Label("看图集（\(XxxClub.pictures(of: r).count) 张）",
+                                              systemImage: "photo.on.rectangle.angled")
+                                    }
+                                }
+                            }
                     }
                 }
                 .padding(.horizontal, 26)
@@ -1008,5 +1047,84 @@ struct XxxClubView: View {
             return r.magnet
         }
         return ""
+    }
+}
+
+// MARK: - 图集
+
+/// 一部片的整套图：封面 + 详情页那几张截图。
+///
+/// 以前的片墙一条只存一张封面，所以「点开永远是那张图」。
+/// 索引里现在带的是详情页的全套截图，这里整张铺开看。
+struct XxxClubGallery: View {
+    let record: XxxClub.Record
+    var close: () -> Void
+
+    private var pics: [String] { XxxClub.pictures(of: record) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Theme.text)
+                        .lineLimit(2)
+                    Text("\(pics.count) 张 · \(record.studio.isEmpty ? "XXXClub" : record.studio)"
+                         + (record.date.isEmpty ? "" : " · \(record.date)"))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim)
+                }
+                Spacer(minLength: 0)
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(Theme.dim)
+                        .padding(9)
+                        .background(Circle().fill(Color.white.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                VStack(spacing: 14) {
+                    ForEach(Array(pics.enumerated()), id: \.offset) { i, url in
+                        VStack(alignment: .leading, spacing: 5) {
+                            AsyncImage(url: URL(string: url)) { phase in
+                                switch phase {
+                                case .success(let img):
+                                    img.resizable().scaledToFit()
+                                case .failure(_):
+                                    ZStack {
+                                        Color.white.opacity(0.05)
+                                        Text("这张没取到")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(Theme.dim)
+                                    }
+                                    .frame(height: 180)
+                                default:
+                                    ZStack {
+                                        Color.white.opacity(0.04)
+                                        ProgressView().scaleEffect(0.8).tint(Theme.gold)
+                                    }
+                                    .frame(height: 220)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            Text(i == 0 ? "封面" : "截图 \(i)")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Theme.dim.opacity(0.8))
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 26)
+            }
+        }
+        .background(Theme.bg.ignoresSafeArea())
     }
 }

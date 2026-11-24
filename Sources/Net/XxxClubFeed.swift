@@ -1,0 +1,104 @@
+import Foundation
+
+/// 片墙的「离线索引」：服务器每天抓好的那份片单。
+///
+/// 为什么要有这一层：以前片墙和搜索都是**在手机里现场打开网页抓**。
+/// 站点一回 502、或者撞上人机验证，页面就是空的 —— 表现出来就是
+/// 「搜什么都说没搜到」「墙上永远是那两个旧的」。
+///
+/// 现在改成：抓取在服务器上做，客户端只读这一份 JSON（几 MB，走系统缓存），
+/// 搜索直接在这份索引里做，断网也能搜、也不用等网页慢慢渲染。
+/// 现场抓仍然保留，作为「索引里没有这部片」时的兜底。
+struct XxxClubFeedItem: Decodable {
+    let infohash: String
+    let title: String
+    let magnet: String
+    let poster: String
+    let shots: [String]
+    let quality: String
+    let size: String
+    let date: String
+    let cast: [String]
+    let page: String
+
+    enum CodingKeys: String, CodingKey {
+        case infohash, title, magnet, poster, shots, quality, size, date, cast, page
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        infohash = (try? c.decode(String.self, forKey: .infohash)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        magnet = (try? c.decode(String.self, forKey: .magnet)) ?? ""
+        poster = (try? c.decode(String.self, forKey: .poster)) ?? ""
+        shots = (try? c.decode([String].self, forKey: .shots)) ?? []
+        quality = (try? c.decode(String.self, forKey: .quality)) ?? ""
+        size = (try? c.decode(String.self, forKey: .size)) ?? ""
+        date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        cast = (try? c.decode([String].self, forKey: .cast)) ?? []
+        page = (try? c.decode(String.self, forKey: .page)) ?? ""
+    }
+}
+
+enum XxxClubFeed {
+
+    /// 索引地址（设置页「站点配置」里能改，留空就用内置那一份）。
+    static var url: URL? {
+        let s = SiteConfig.base("xxxclub.feed")
+        guard !s.isEmpty else { return nil }
+        return URL(string: s)
+    }
+
+    /// 落盘位置：取不到网络时拿上次那份顶上，别让片墙空着。
+    private static var cacheFile: URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        return dir.appendingPathComponent("nv-xxxclub-feed.json")
+    }
+
+    private struct Envelope: Decodable {
+        // 服务器那份是裸数组；以后要是包成 {"items": [...]} 也能认
+        let items: [XxxClubFeedItem]
+
+        init(from decoder: Decoder) throws {
+            if let arr = try? decoder.singleValueContainer().decode([XxxClubFeedItem].self) {
+                items = arr
+                return
+            }
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            items = (try? c.decode([XxxClubFeedItem].self, forKey: .items)) ?? []
+        }
+
+        enum CodingKeys: String, CodingKey { case items }
+    }
+
+    /// 取索引。返回 (条目, 说明)；网络不通但本地有缓存时也给缓存 + 一句实话。
+    static func load(force: Bool = false) async -> (items: [XxxClubFeedItem], note: String) {
+        guard let u = url else { return (cached(), "没配索引地址，先用上次那份") }
+
+        var req = URLRequest(url: u, timeoutInterval: 30)
+        req.cachePolicy = force ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200, !data.isEmpty else {
+                return (cached(), "索引没取到（\(code)），先用上次那份")
+            }
+            let env = try JSONDecoder().decode(Envelope.self, from: data)
+            guard !env.items.isEmpty else { return (cached(), "索引是空的，先用上次那份") }
+            if let f = cacheFile { try? data.write(to: f, options: .atomic) }
+            return (env.items, "索引 \(env.items.count) 部")
+        } catch {
+            let c = cached()
+            return (c, c.isEmpty ? "索引没取到（网络不通），等会儿再试" : "网络不通，先用上次那份（\(c.count) 部）")
+        }
+    }
+
+    private static func cached() -> [XxxClubFeedItem] {
+        guard let f = cacheFile, let d = try? Data(contentsOf: f),
+              let env = try? JSONDecoder().decode(Envelope.self, from: d) else { return [] }
+        return env.items
+    }
+}
