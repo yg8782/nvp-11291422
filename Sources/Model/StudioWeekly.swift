@@ -341,7 +341,7 @@ final class StudioWeekly: ObservableObject {
         let when = f.string(from: Date(timeIntervalSince1970: last))
         let doneCount = records.filter { $0.done }.count
         let wait = records.filter { !$0.done && $0.status >= 0 }.count
-        return "上次检查 \(when) · 已入库 \(doneCount) 部 · 离线中 \(wait) 部"
+        return "Vixen Group · 8 个系列（官网核验）· 上次检查 \(when) · 已入库 \(doneCount) 部 · 离线中 \(wait) 部"
     }
 
     var dueNow: Bool {

@@ -223,6 +223,10 @@ final class AppStore: ObservableObject {
                 self.coverURLNil.removeAll(keepingCapacity: true)
                 // 片墙上下完一条：它就成了能直接播的 115 直链，得并进主库
                 // （「欧美TVB」区），并进来的同时片墙那侧会把对应卡撤掉。
+                self.scheduleRebuild(0.2)
+                self.objectWillChange.send()
+            }
+
         // 官网总账加载完：八个系列的归属、封面、发片日期全按它重算。
         // 不重算的话，冷启动那一眼还是按片名开头猜的旧结果。
         vgSub = NotificationCenter.default.publisher(for: VixenGroupCatalog.readyNote)
