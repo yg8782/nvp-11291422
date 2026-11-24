@@ -1593,6 +1593,8 @@ final class XxxClub: ObservableObject {
             let host = URL(string: base)?.host ?? base
             phase = "看 \(host)…"
             let crawler = MagnetCrawler()
+            // 每一页要真等它加载完，整个过程可能一两分钟：状态行得让人看见在动
+            crawler.onPhase = { [weak self] s in self?.phase = s }
             let lines = await crawler.inspect(base: base, paths: paths, budget: 75)
             if lines.isEmpty {
                 out.append("\(host)：连首页都没打开（超时 / 被挡 / 域名没解析）")

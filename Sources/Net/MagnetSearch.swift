@@ -923,6 +923,7 @@ final class MagnetCrawler {
         defer { close() }
         guard let base = Self.normalizeBase(rawBase) else { return ["地址看不懂：\(rawBase)"] }
         var out: [String] = []
+        say("打开 \(base.host ?? "") 首页…")
         guard await load(base, timeout: step(22)) else {
             if hitChallenge {
                 return ["首页停在人机验证页 · 点顶上「过验证」过一次再来"]
@@ -935,10 +936,12 @@ final class MagnetCrawler {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             _ = await load(base, timeout: step(16))
         }
+        say("读首页…")
         out.append("首页：" + (await snapshot()))
         for path in paths.prefix(2) {
             guard Date() < deadline else { break }
             guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { continue }
+            say("打开列表 \(path)…")
             if await load(url, timeout: step(18)) {
                 out.append("列表 \(path)：" + (await snapshot()))
             } else {
