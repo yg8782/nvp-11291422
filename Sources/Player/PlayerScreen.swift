@@ -2657,6 +2657,18 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 115 亲口说这部文件没了（删掉 / 不存在）。这是最硬的证据——
+    /// 扫盘对账撞不上它（目录里条目还在，只是文件被删了），只能靠播放时问出来。
+    private func isGoneTalk(_ s: String) -> Bool {
+        s.contains("不存在") || s.contains("已删除") || s.contains("已过期") || s.contains("找不到")
+    }
+
+    /// 屏幕上这张卡对应的条目是不是 115 里已经没了
+    private var cloudGone: Bool {
+        guard !freeFirst, !cloudNeedsVerify, let e = cloudError else { return false }
+        return isGoneTalk(e)
+    }
+
     /// 报错文案跟卡片上真有的按钮对得上。
     /// 以前 115 回一句「文件不存在或已删除」也会被接上「点『去 115 验证』走一遍」，
     /// 可那颗按钮只在 cloudNeedsVerify 时才出现——屏幕上让人去点一颗不存在的按钮。
@@ -2664,9 +2676,9 @@ struct PlayerScreen: View {
         let verifyHint = "。这多半是这个号要验证一次，点「去 115 验证」走一遍最直接"
         if cloudNeedsVerify && !freeFirst { return message }
         var t = message.replacingOccurrences(of: verifyHint, with: "")
-        // 文件已经从 115 删掉：验证也变不出文件，把话说清，并指出卡片怎么清
-        if (t.contains("不存在") || t.contains("已删除")), !t.contains("对账") {
-            t += "。片墙这张卡是本机缓存的快照，115 那边删了它不会自己消失；点左上角退出，去 115 片库点「对账」就能把它剔掉"
+        // 文件已经从 115 删掉：验证也变不出文件，把话说清，并给出真正的清法
+        if isGoneTalk(t), !t.contains("对账") {
+            t += "。这张卡是本机片单里的快照，115 那边删了它不会自己消失——点下面那颗「从片库清掉」，一下就没了"
         }
         return t
     }
@@ -2788,6 +2800,27 @@ struct PlayerScreen: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(Capsule().stroke(Theme.gold.opacity(0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if cloudGone {
+                    Button {
+                        // 115 自己说文件不存在：这张卡留着只会每次点进来都撞同一堵墙
+                        var ids = [item.id]
+                        let pick = pending115Pick.isEmpty ? cloudPickcode : pending115Pick
+                        if !pick.isEmpty { ids.append(pick) }
+                        let n = CloudLibrary.shared.remove(ids: ids)
+                        store.refreshCloud()
+                        flash(n > 0 ? "已从片库清掉，网盘文件没动" : "这部不在片库里")
+                        exitToHome()
+                    } label: {
+                        Text("从片库清掉")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Theme.gold.opacity(0.9)))
                     }
                     .buttonStyle(.plain)
                 }
@@ -7192,6 +7225,11 @@ struct PlayerScreen: View {
                     : diag.message
                 // 115 说这个号要验证：卡片上直接摆「去 115 验证」这颗按钮
                 cloudNeedsVerify = diag.needsVerify
+                // 115 亲口说文件没了：记进「已删」名单，清库页能一键剔掉
+                if isGoneTalk(diag.message) {
+                    CloudLibrary.shared.markGone(diagPick)
+                    if !item.id.isEmpty { CloudLibrary.shared.markGone(item.id) }
+                }
                 // 欧美区：要的就是 115 直链这一条路。115 的签名 / 线路偶尔抽一下，
                 // 先清缓存重取一条（顺带重新对一次真文件）；
                 // 重取到了就直接接着播，重取不到就把原因留在屏幕上，不再换别的源。
@@ -7506,6 +7544,10 @@ struct PlayerScreen: View {
         } else {
             cloudError = diag.message
             cloudNeedsVerify = diag.needsVerify
+            if isGoneTalk(diag.message) {
+                CloudLibrary.shared.markGone(pick)
+                if !item.id.isEmpty { CloudLibrary.shared.markGone(item.id) }
+            }
             showDiag = true
             // 旧地址留着只会继续黑屏：清掉，再按区走
             cloudURL = nil

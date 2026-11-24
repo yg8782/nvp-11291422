@@ -106,8 +106,18 @@ final class CloudLibrary {
     private(set) var removed: Set<String> = []
     private let removedKey = "nv.115.removed.v1"
 
+    /// 115 亲口回话说「文件不存在 / 已删除」的 pickcode。
+    ///
+    /// 对账靠的是「上一轮全量扫描的基准」，可实际用下来经常撞不上：
+    /// 目录里的条目还在、只是文件被删了，扫盘照样列得到，对账就永远判「对得上」。
+    /// 播放时 115 自己说「文件不存在」是最硬的证据，记在这儿，清理页能一键剔掉。
+    private(set) var goneIDs: Set<String> = []
+    private let goneKey = "nv.115.gone.v1"
+
     /// 最近一次「全量扫描」在网盘里真看到的 pickcode（对账用）
     private(set) var lastScanIDs: Set<String> = []
+    private let lastScanKey = "nv.115.lastScanIDs.v1"
+    private let lastScanFailKey = "nv.115.lastScanFail.v1"
     /// 上一轮有没有目录没列出来（有就不敢对账：列不出来 ≠ 网盘里没有）
     private(set) var lastScanHadFailure = false
 
@@ -129,7 +139,7 @@ final class CloudLibrary {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: scanStampKey)
     }
 
-    private init() { load(); loadMounts(); loadRemoved() }
+    private init() { load(); loadMounts(); loadRemoved(); loadGone(); loadLastScan() }
 
     var count: Int {
         // 体检隐藏的 + 手动移除的都算出去；两边可能有交集，逐条数一遍才不会多减
@@ -363,6 +373,64 @@ final class CloudLibrary {
         dataRev &+= 1
     }
 
+    private func loadGone() {
+        if let list = UserDefaults.standard.array(forKey: goneKey) as? [String] {
+            goneIDs = Set(list)
+        }
+    }
+
+    private func saveGone() {
+        UserDefaults.standard.set(Array(goneIDs), forKey: goneKey)
+        dataRev &+= 1
+    }
+
+    private func loadLastScan() {
+        if let list = UserDefaults.standard.array(forKey: lastScanKey) as? [String] {
+            lastScanIDs = Set(list)
+        }
+        lastScanHadFailure = UserDefaults.standard.bool(forKey: lastScanFailKey)
+    }
+
+    private func saveLastScan() {
+        // 只留库里真有的那些，别让这份基准无限长
+        let known = Set(nodes.map { $0.id })
+        UserDefaults.standard.set(Array(lastScanIDs.filter { known.contains($0) }), forKey: lastScanKey)
+        UserDefaults.standard.set(lastScanHadFailure, forKey: lastScanFailKey)
+    }
+
+    /// 115 说这部文件没了（播放时问出来的）。记一笔，清理页能一键剔掉。
+    func markGone(_ pickcode: String) {
+        guard !pickcode.isEmpty, !goneIDs.contains(pickcode) else { return }
+        goneIDs.insert(pickcode)
+        saveGone()
+    }
+
+    /// 取流成功了：之前记的「已删」作废（文件又回来了 / 之前是误判）
+    func clearGone(_ pickcode: String) {
+        guard goneIDs.contains(pickcode) else { return }
+        goneIDs.remove(pickcode)
+        saveGone()
+    }
+
+    /// 片库里有多少条是 115 亲口说「没了」的
+    var goneInLibrary: Int {
+        goneIDs.isEmpty ? 0 : nodes.reduce(0) { $0 + (goneIDs.contains($1.id) ? 1 : 0) }
+    }
+
+    /// 把「115 说没了」的那批从片单里剔掉
+    @discardableResult
+    func removeGoneFromLibrary() -> Int {
+        let ids = nodes.reduce(into: [String]()) { acc, n in
+            if goneIDs.contains(n.id) && !removed.contains(n.id) { acc.append(n.id) }
+        }
+        let n = remove(ids: ids)
+        if n > 0 {
+            goneIDs.subtract(ids)
+            saveGone()
+        }
+        return n
+    }
+
     /// 库里现在还剩多少条被移出去的（界面上那行「已移除 N 部」用它）
     var removedInLibrary: Int {
         removed.isEmpty ? 0 : nodes.reduce(0) { $0 + (removed.contains($1.id) ? 1 : 0) }
@@ -430,7 +498,10 @@ final class CloudLibrary {
         let missing = nodes.filter { !removed.contains($0.id) && !lastScanIDs.contains($0.id) }.map { $0.id }
         r.missing = missing.count
         guard !missing.isEmpty else {
-            r.message = "跟网盘对得上，没有要清掉的"
+            // 以前这里只说一句「对得上」，看着像没干活。把两边的数摆出来，
+            // 就能一眼看出是「真对得上」还是「基准压根没更新」
+            r.message = "跟网盘对得上（库里 \(nodes.count) 部 / 上一轮网盘看到 \(lastScanIDs.count) 部），没有要清掉的。"
+                + (goneInLibrary > 0 ? "另外有 \(goneInLibrary) 部 115 亲口说文件没了，在上面那条里清。" : "")
             return r
         }
         let threshold = max(12, nodes.count / 10)
@@ -1226,6 +1297,7 @@ final class CloudLibrary {
         if !quick {
             lastScanIDs = seenIDs
             lastScanHadFailure = hadFailure
+            saveLastScan()
         }
         markScannedNow()
         progressText = (added > 0 ? "新增 \(added) 部 · " : "没有新片 · ")

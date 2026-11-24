@@ -3079,7 +3079,10 @@ struct LibraryCleanupView: View {
     ]
 
     var body: some View {
-        ScrollView {
+        // 让 tick 成为本视图的依赖：恢复 / 清格 / 清理完不重算的话，
+        // 上面那行「已移除 N 部」会一直停在老数字（点了像没反应）
+        let _ = tick
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("清理片库")
@@ -3162,6 +3165,40 @@ struct LibraryCleanupView: View {
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.05)))
+
+                // 115 亲口说「文件没了」的那批
+                //
+                // 这一条是对账之外的硬证据：扫盘时目录里的条目还在、只是文件被删了，
+                // 对账永远判「跟网盘对得上」，卡片就一直挂着（2026-11-24 实测）。
+                // 点开播一次，115 回一句「文件不存在或已删除」，这里就会记上。
+                let goneN = CloudLibrary.shared.goneInLibrary
+                if goneN > 0 {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("115 里已经没了的")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Theme.text)
+                        Text("播放时 115 自己回「文件不存在或已删除」的那批，共 \(goneN) 部。清掉只是从片单里去掉条目，网盘文件本来就不在了，想找回来点「全部恢复」。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Theme.dim.opacity(0.78))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            let n = CloudLibrary.shared.removeGoneFromLibrary()
+                            store.refreshCloud()
+                            tick &+= 1
+                            ToastHub.shared.show(n > 0 ? "已移出 \(n) 部" : "没有要清的")
+                        } label: {
+                            Text("清掉这 \(goneN) 部")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(Theme.gold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.05)))
+                }
 
                 // 对账
                 VStack(alignment: .leading, spacing: 10) {
