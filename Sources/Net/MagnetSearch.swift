@@ -203,6 +203,43 @@ enum MagnetParse {
         return ns.substring(with: m.range(at: 0)).replacingOccurrences(of: "  ", with: " ")
     }
 
+    /// 「1.5 GB」/「700.4MB」→ 字节。认不出来给 0（当作站上没给体积）。
+    static func bytes(_ text: String) -> Int64 {
+        let ns = text as NSString
+        guard let m = sizeRE.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 3,
+              let num = Double(ns.substring(with: m.range(at: 1))), num > 0 else { return 0 }
+        switch ns.substring(with: m.range(at: 2)).lowercased() {
+        case "tb": return Int64(num * 1_099_511_627_776)
+        case "gb", "gib": return Int64(num * 1_073_741_824)
+        case "mb", "mib": return Int64(num * 1_048_576)
+        default: return 0
+        }
+    }
+
+    /// 真 4K 的体积下限。一部真正的 4K 片不可能只有五六百兆——
+    /// 那种是拿 480p 的片子挂了个「4K」标签（站上分类页写着 2160p/UHD 也算不上数）。
+    static let min4KBytes: Int64 = 1_500_000_000
+
+    /// 片名/分类文字里明写着低清。
+    static func saysLowQuality(_ text: String) -> Bool {
+        let h = text.lowercased()
+        for k in ["480p", "480i", "360p", "240p", "xvid", "dvdrip", "sdrip", "hdtv"] where h.contains(k) {
+            return true
+        }
+        return false
+    }
+
+    /// 这条「4K」到底靠不靠得住：名字里写着低清的一律不信；
+    /// 站上给了体积、又明显不够 4K 的也不信；没给体积就先算可信，下载完再用 115 报的真实分辨率核一遍。
+    static func credible4K(_ h: MagnetHit, minBytes: Int64 = min4KBytes) -> Bool {
+        guard h.is4K else { return false }
+        if saysLowQuality(h.title) { return false }
+        let b = bytes(h.sizeText)
+        guard b > 0 else { return true }
+        return b >= minBytes
+    }
+
     /// 站点域名水印（`bitsearch.to` / `hhd800.com` 这类）
     static let domainRE = try! NSRegularExpression(
         pattern: "\\b[a-z0-9][a-z0-9-]{0,20}\\.(to|com|net|org|cc|la|me|sx|info|pw|tv)\\b",
@@ -301,10 +338,16 @@ enum MagnetParse {
     // MARK: - 过滤
 
     /// 要不要这一条。厂牌必须在名单里；画质 4K 优先、1080 兜底（都能关）。
-    static func accept(_ h: MagnetHit, studios: [String], allow4K: Bool, allow1080: Bool) -> Bool {
+    static func accept(_ h: MagnetHit, studios: [String], allow4K: Bool, allow1080: Bool,
+                       minBytes4K: Int64 = 0) -> Bool {
         guard !h.studio.isEmpty else { return false }
         guard studios.contains(h.studio) else { return false }
-        if h.is4K { return allow4K }
+        if h.is4K {
+            guard allow4K else { return false }
+            // 0 = 不设门（别的调用点照旧只看标签）
+            if minBytes4K > 0 { return credible4K(h, minBytes: minBytes4K) }
+            return true
+        }
         if h.quality == "1080P" { return allow1080 }
         return false
     }
@@ -328,6 +371,9 @@ enum MagnetParse {
         if h.is4K { r += 100 }
         else if h.quality == "1080P" { r += 50 }
         r += min(30, h.sizeText.count)
+        // 同一部片有好几个种子时，体积大的通常才是真高清
+        let gb = bytes(h.sizeText) / 1_073_741_824
+        r += Int(min(40, gb * 4))
         return r
     }
 

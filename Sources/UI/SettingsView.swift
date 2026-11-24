@@ -2080,6 +2080,9 @@ private struct StudioWeeklyCard: View {
     @State private var allow1080 = StudioWeekly.allow1080
     @State private var maxPerRun = StudioWeekly.maxPerRun
     @State private var picked = Set(StudioWeekly.studios)
+    @State private var folderName = StudioWeekly.folderName
+    @State private var minMB = StudioWeekly.min4KMB
+    @State private var folderMsg = ""
     @State private var busy = false
     @State private var result = ""
 
@@ -2178,6 +2181,84 @@ private struct StudioWeeklyCard: View {
                         .foregroundColor(Theme.dim.opacity(0.7))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            // 4K 的体积门槛：几百兆的种子就是 480p 挂了张 4K 的皮
+            HStack(spacing: 10) {
+                Text("4K 至少 \(minMB) MB")
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.dim)
+                Button {
+                    minMB = max(300, minMB - 100)
+                    StudioWeekly.min4KMB = minMB
+                } label: {
+                    Text("－").font(.system(size: 14, weight: .bold)).foregroundColor(Theme.gold)
+                }
+                .buttonStyle(.plain)
+                Button {
+                    minMB = min(8000, minMB + 100)
+                    StudioWeekly.min4KMB = minMB
+                } label: {
+                    Text("＋").font(.system(size: 14, weight: .bold)).foregroundColor(Theme.gold)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            Text("站上经常把 480p 的种子挂在「4K / 2160p」分类下面，下载完才发现是糊的。低于这个体积的一律不当 4K 收。")
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.dim.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+
+            // 115 存放文件夹
+            field("115 里存到哪个文件夹（8 大厂新片都往这里丢）", text: Binding(get: { folderName }, set: { v in
+                folderName = v
+                StudioWeekly.folderName = v
+            }), placeholder: StudioWeekly.defaultFolderName)
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        busy = true
+                        folderMsg = "正在 115 里找这个文件夹，没有就建一个…"
+                        folderMsg = await StudioWeekly.shared.prepareFolderNow()
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "找着…" : "建好 / 找出来")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.gold)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7)
+                            .stroke(Theme.gold.opacity(busy ? 0.3 : 0.5), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    folderName = StudioWeekly.defaultFolderName
+                    StudioWeekly.folderName = StudioWeekly.defaultFolderName
+                    folderMsg = "已改回 \(StudioWeekly.defaultFolderName)，跑的时候会自动建。"
+                } label: {
+                    Text("用默认名")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.dim.opacity(0.9))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color.white.opacity(0.15), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            Text("留空就存到网盘根目录。填了名字、网盘里又没有，第一次跑的时候自动建一个；网盘里每部片会是一个以片名命名的子文件夹（115 云下载本来就这么建）。")
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.dim.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            if !folderMsg.isEmpty {
+                Text(folderMsg)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.gold.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             // 间隔
@@ -2314,6 +2395,42 @@ private struct StudioWeeklyCard: View {
                 Button {
                     Task {
                         busy = true
+                        result = "正在网盘里按片名找已入库的片，挪进那个文件夹…（一部一部来，慢一点）"
+                        result = await StudioWeekly.shared.tidyLibrary(max: 40)
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "挪着…" : "老片也挪进去")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    Task {
+                        busy = true
+                        result = "正在拿 115 报的真实分辨率核一遍，一次核 10 条…"
+                        result = await StudioWeekly.shared.verifyQuality(max: 10)
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "核着…" : "核一遍画质")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    Task {
+                        busy = true
                         result = "正在回站上按片名找封面，一次补 8 张…（每次开一个详情页，慢一点）"
                         result = await StudioWeekly.shared.backfillCovers(max: 8)
                         busy = false
@@ -2338,7 +2455,9 @@ private struct StudioWeeklyCard: View {
             }
 
             // 哪几条还没解析出真文件 id：写出来，别让人对着「入库 8 部」猜是哪部播不了
-            let pending = Array(weekly.records.filter { $0.status == 1 && !$0.note.isEmpty }.suffix(3))
+            let pending = Array(weekly.records.filter {
+                !$0.note.isEmpty && ($0.status == 1 || $0.status == 2)
+            }.suffix(3))
             if !pending.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(pending) { r in
@@ -2375,6 +2494,8 @@ private struct StudioWeeklyCard: View {
             allow1080 = StudioWeekly.allow1080
             maxPerRun = StudioWeekly.maxPerRun
             picked = Set(StudioWeekly.studios)
+            folderName = StudioWeekly.folderName
+            minMB = StudioWeekly.min4KMB
         }
     }
 

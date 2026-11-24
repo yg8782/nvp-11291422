@@ -1075,6 +1075,148 @@ final class Cloud115: @unchecked Sendable {
         return pick(root)
     }
 
+    // MARK: - 文件夹
+
+    /// 在网盘的某个目录下按名字找一个文件夹，没有就当场建一个。
+    /// 8 大厂新片要统一丢进「2026欧美TVB4K合集」这种目录里，就靠它。
+    /// 返回的 cid 空 = 没成，`note` 照实说原因（建不出也不影响片本身，调用方会退回原目录）。
+    func folder(named name: String, parent: String = "0") async -> (cid: String, created: Bool, note: String) {
+        let target = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return ("", false, "文件夹名是空的") }
+        if !isLoggedIn { _ = await prepareCloud(wait: 12, reason: "建文件夹") }
+        guard let cookie = savedCookie, !cookie.isEmpty else {
+            return ("", false, "115 还没登录")
+        }
+        // ① 先找：根目录那层不会太多，列一次就够
+        if let hit = await findFolder(parent: parent, name: target) {
+            return (hit, false, "网盘里已经有这个文件夹了")
+        }
+        // ② 没有就建
+        if let made = await createFolder(name: target, parent: parent, cookie: cookie) {
+            return (made, true, "已经在网盘根目录建好了")
+        }
+        // ③ 建完再列一次兜底确认（有的版本只回 state:true，不给 cid）
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        if let hit = await findFolder(parent: parent, name: target) {
+            return (hit, true, "建好了")
+        }
+        return ("", false, "115 没接这个新建请求（可能被风控挡了，过一会儿再试）")
+    }
+
+    /// 在某个目录下按名字找文件夹，返回它的 cid（目录的 pickcode 就是 cid）。
+    private func findFolder(parent: String, name: String) async -> String? {
+        guard let res = try? await listFolder(cid: parent) else { return nil }
+        let want = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for f in res.folders {
+            let have = f.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if have == want { return f.pickcode }
+        }
+        return nil
+    }
+
+    /// 真的去建。两种参数写法都试一遍（115 这套接口在网页版/APP 版上字段名不一样）。
+    private func createFolder(name: String, parent: String, cookie: String) async -> String? {
+        let uid = Cloud115Session.userID(from: cookie) ?? ""
+        var bodies: [[String: String]] = [
+            ["pid": parent, "cname": name, "aid": "1"],
+            ["pid": parent, "file_name": name, "aid": "1"]
+        ]
+        for i in bodies.indices where !uid.isEmpty { bodies[i]["user_id"] = uid }
+
+        for body in bodies {
+            guard let url = URL(string: "https://webapi.115.com/files/add") else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = body.map { k, v in k + "=" + Self.formEsc(v) }.joined(separator: "&").data(using: .utf8)
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("https://115.com/?ct=file&ac=add", forHTTPHeaderField: "Referer")
+            Cloud115.applyBrowserHeaders(&req, cookie: cookie, ua: ua)
+            req.timeoutInterval = 20
+            guard let (data, _) = try? await session.data(for: req) else { continue }
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let c = root["cid"] { let v = "\(c)"; if v != "0", !v.isEmpty { return v } }
+                if let d = root["data"] as? [String: Any], let c = d["cid"] {
+                    let v = "\(c)"; if v != "0", !v.isEmpty { return v }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return nil
+    }
+
+    /// 表单值转义（中文名必须编码，不然 115 建成一串乱码）
+    static func formEsc(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    // MARK: - 挪文件（把已有的片整理进某个目录）
+
+    /// 按关键字搜网盘，返回 (fid, 文件名)。移动文件要用 fid，光有 pickcode 挪不了。
+    func fileIDs(matching keyword: String) async -> [(fid: String, name: String)] {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return [] }
+        if !isLoggedIn { _ = await prepareCloud(wait: 10, reason: "搜网盘") }
+        guard let url = URL(string: "https://webapi.115.com/files/search"),
+              let req = try? request(url, query: [
+                "aid": "1", "cid": "0", "search_value": kw,
+                "offset": "0", "limit": "30",
+                "show_dir": "0", "format": "json", "natsort": "1"
+              ]) else { return [] }
+        guard let (data, _) = try? await session.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        var arr: [[String: Any]] = []
+        if let a = root["data"] as? [[String: Any]] { arr = a }
+        else if let d = root["data"] as? [String: Any] {
+            arr = (d["data"] as? [[String: Any]]) ?? (d["list"] as? [[String: Any]]) ?? []
+        }
+        var out: [(fid: String, name: String)] = []
+        for item in arr {
+            guard let fid = item["fid"] as? String, !fid.isEmpty else { continue }
+            let name = (item["n"] as? String) ?? ""
+            guard !name.isEmpty else { continue }
+            out.append((fid: fid, name: name))
+        }
+        return out
+    }
+
+    /// 把一批文件挪到目标目录。返回挪成功几个 + 一句人话。
+    func move(fids: [String], to cid: String) async -> (ok: Int, note: String) {
+        guard !fids.isEmpty else { return (0, "没有要挪的文件") }
+        guard !cid.isEmpty, cid != "0" else { return (0, "目标目录还不知道是哪个") }
+        guard let cookie = savedCookie, !cookie.isEmpty else { return (0, "115 还没登录") }
+        var ok = 0
+        var note = ""
+        var i = 0
+        while i < fids.count {
+            let batch = Array(fids[i..<min(i + 20, fids.count)])
+            var parts = ["pid=" + Self.formEsc(cid), "aid=1"]
+            for (n, f) in batch.enumerated() { parts.append("fid[" + String(n) + "]=" + Self.formEsc(f)) }
+            guard let url = URL(string: "https://webapi.115.com/files/move") else { break }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = parts.joined(separator: "&").data(using: .utf8)
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("https://115.com/?ct=file", forHTTPHeaderField: "Referer")
+            Cloud115.applyBrowserHeaders(&req, cookie: cookie, ua: ua)
+            req.timeoutInterval = 20
+            if let (data, _) = try? await session.data(for: req),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let st = root["state"] as? Bool, st {
+                    ok += batch.count
+                } else {
+                    note = (root["msg"] as? String) ?? (root["error"] as? String) ?? "115 没接这个移动请求"
+                }
+            } else {
+                note = "115 没回话"
+            }
+            i += 20
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        return (ok, note)
+    }
+
     // MARK: - 全盘搜索
 
     /// 用 115 自己的搜索接口按文件名搜（cid 传 "0" 就是全盘）。

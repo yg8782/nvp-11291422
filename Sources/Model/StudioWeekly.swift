@@ -73,6 +73,9 @@ final class StudioWeekly: ObservableObject {
         static let allow4K = "nv.weekly.allow4k"
         static let allow1080 = "nv.weekly.allow1080"
         static let cid = "nv.weekly.cid"
+        static let folder = "nv.weekly.folder"
+        static let folderCached = "nv.weekly.folderCached"
+        static let min4KMB = "nv.weekly.min4kmb"
         static let maxPerRun = "nv.weekly.max"
         static let lastCheck = "nv.weekly.lastCheck"
         static let records = "nv.weekly.records"
@@ -222,6 +225,42 @@ final class StudioWeekly: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Key.cid) }
     }
 
+    /// 8 大厂新片在 115 里存到哪个文件夹（按名字找，找不到就自动新建）。
+    /// 留空 = 存在网盘根目录。名字一改，之前解析出来的目录 id 就作废，下次跑的时候重新找。
+    static var folderName: String {
+        get {
+            guard let s = UserDefaults.standard.string(forKey: Key.folder) else { return defaultFolderName }
+            return s
+        }
+        set {
+            let v = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(v, forKey: Key.folder)
+            UserDefaults.standard.removeObject(forKey: Key.cid)
+            UserDefaults.standard.removeObject(forKey: Key.folderCached)
+        }
+    }
+
+    /// 当前 cid 对应的那个文件夹名（名字改了就不再认老 cid）
+    static var cachedFolderName: String {
+        get { UserDefaults.standard.string(forKey: Key.folderCached) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: Key.folderCached) }
+    }
+
+    /// 默认的存放文件夹名
+    static let defaultFolderName = "2026欧美TVB4K合集"
+
+    /// 「4K」的体积下限（MB）。低于这个数的一律不当 4K 收——几百兆的种子就是 480p 挂了张 4K 的皮。
+    static var min4KMB: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: Key.min4KMB)
+            return v > 0 ? v : 1500
+        }
+        set { UserDefaults.standard.set(max(300, min(8000, newValue)), forKey: Key.min4KMB) }
+    }
+
+    /// 收 4K 时用的字节门槛
+    static var min4KBytes: Int64 { Int64(min4KMB) * 1_048_576 }
+
     /// 一次最多提交几个任务（一次丢几十个进去容易被风控）
     static var maxPerRun: Int {
         get {
@@ -271,6 +310,9 @@ final class StudioWeekly: ObservableObject {
         if !r.studio.isEmpty { tags.append(r.studio) }
         if !r.quality.isEmpty { tags.append(r.quality) }
         if r.quality == "4K" { tags.append("4K") }
+        // 115 那边报的真实分辨率不是 4K 的，卡片上直接把「低画质」挂出来，
+        // 不要再让一张标着 4K 的卡片点进去发现是 480
+        if r.done, r.quality == "720P" || r.quality == "标清" { tags.append("低画质") }
         let json: [String: Any] = [
             "id": r.fileID,
             "title": r.title,
@@ -365,12 +407,14 @@ final class StudioWeekly: ObservableObject {
             return
         }
 
-        // ③ 提交 115 云下载
+        // ③ 提交 115 云下载（落进「2026欧美TVB4K合集」，没有就当场建一个）
+        phase = "在 115 里找存放文件夹…"
+        let target = await ensureSaveFolder()
         var okCount = 0
         var failNote = ""
         for (i, h) in fresh.enumerated() {
             phase = "提交到 115 云下载 \(i + 1)/\(fresh.count)…"
-            let r = await Cloud115Offline.shared.submit(magnet: h.magnet, cid: Self.saveCid)
+            let r = await Cloud115Offline.shared.submit(magnet: h.magnet, cid: target.cid)
             if r.ok {
                 okCount += 1
                 records.append(Record(infohash: h.infohash, title: h.title,
@@ -398,7 +442,7 @@ final class StudioWeekly: ObservableObject {
         let zeroOnes = VideoItem.studios.filter { (studioStats[$0] ?? 0) == 0 }
         var lines: [String] = []
         if okCount > 0 {
-            lines.append("抓到 \(fresh.count) 部，已提交 \(okCount) 部到 115，下完自动进「欧美TVB」")
+            lines.append("抓到 \(fresh.count) 部，已提交 \(okCount) 部到 115（\(target.note)），下完自动进「欧美TVB」")
         } else {
             lines.append("抓到了但没提交成功：" + (failNote.isEmpty ? "115 那边没接" : failNote))
         }
@@ -409,6 +453,130 @@ final class StudioWeekly: ObservableObject {
         }
         lastNote = lines.joined(separator: "\n")
         save()
+    }
+
+    // MARK: - 115 存放文件夹
+
+    /// 8 大厂新片要落进 115 的哪个文件夹。名字在设置页能改；
+    /// 找不到就在根目录按这个名字建一个，cid 存下来，之后直接用。
+    func ensureSaveFolder() async -> (cid: String, note: String) {
+        let name = Self.folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            return (Self.saveCid.isEmpty ? "0" : Self.saveCid, "115 根目录")
+        }
+        // 已经解析过、而且名字没改过，就直接用（每跑一次都去列目录太慢）
+        let cached = Self.saveCid
+        if !cached.isEmpty, cached != "0", Self.cachedFolderName == name {
+            return (cached, "115 / \(name)")
+        }
+        let r = await Cloud115.shared.folder(named: name)
+        guard !r.cid.isEmpty else {
+            // 建不出来也别把片丢了：退回原来的目录，把原因写在状态里
+            return (Self.saveCid.isEmpty ? "0" : Self.saveCid,
+                    "「\(name)」没建成（\(r.note)），这次先放原目录")
+        }
+        Self.saveCid = r.cid
+        Self.cachedFolderName = name
+        return (r.cid, "115 / \(name)\(r.created ? "（这次新建的）" : "")")
+    }
+
+    /// 设置页那颗「建好 / 找出文件夹」：把结果原样给人看
+    func prepareFolderNow() async -> String {
+        let r = await ensureSaveFolder()
+        let name = Self.folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            return "没填文件夹名，8 大厂新片会直接存进 115 根目录"
+        }
+        if r.cid.isEmpty || r.cid == "0" {
+            return "\(r.note)。检查一下 115 是不是登着，或者换个文件夹名再试"
+        }
+        return "\(r.note)。以后 8 大厂的新片都往这里丢（网盘里每部片会是一个以片名命名的子文件夹，115 云下载本来就这么建）"
+    }
+
+    /// 设置页那颗「把已有的也挪进去」：库里已经下完的 8 大厂片，
+    /// 在网盘里按片名找到、挪进那个合集文件夹。以前下的那些都在根目录散着。
+    /// 找不到 / 挪不动的照实报数，不假装全挪了。
+    func tidyLibrary(max count: Int = 40) async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再整理" }
+        let name = Self.folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return "先在上面把文件夹名填上（比如 \(Self.defaultFolderName)），再点这个" }
+        let target = await ensureSaveFolder()
+        guard !target.cid.isEmpty, target.cid != "0" else {
+            return "\(target.note)。文件夹没拿到，先把 115 登录和文件夹名弄好"
+        }
+        let list = records.filter { $0.done }
+        guard !list.isEmpty else { return "库里还没有下载完成的片" }
+
+        var moved = 0, miss = 0, failed = 0
+        var failNote = ""
+        let batch = Array(list.prefix(max(1, count)))
+        for (n, r) in batch.enumerated() {
+            phase = "整理已入库的片 \(n + 1)/\(batch.count)…"
+            if n > 0 { try? await Task.sleep(nanoseconds: 700_000_000) }
+            let full = r.fname ?? r.title
+            let found = await Cloud115.shared.fileIDs(matching: Self.shortQuery(full))
+            let flatKey = MagnetParse.flatLower(full)
+            var fids: [String] = []
+            for f in found {
+                let flat = MagnetParse.flatLower(f.name)
+                guard flat.count > 8 else { continue }
+                if flat.contains(String(flatKey.prefix(24))) || flatKey.contains(String(flat.prefix(24))) {
+                    fids.append(f.fid)
+                }
+            }
+            if fids.isEmpty { miss += 1; continue }
+            let res = await Cloud115.shared.move(fids: fids, to: target.cid)
+            moved += res.ok
+            if res.ok < fids.count {
+                failed += 1
+                if failNote.isEmpty { failNote = res.note }
+            }
+        }
+        phase = ""
+        var ls = ["整理到「\(name)」：挪进去 \(moved) 个文件"]
+        if miss > 0 { ls.append("\(miss) 部在网盘里没搜到（可能名字对不上，或者已经挪过了）") }
+        if failed > 0 { ls.append("\(failed) 部没挪动：" + (failNote.isEmpty ? "115 没接" : failNote)) }
+        if list.count > batch.count { ls.append("还有 \(list.count - batch.count) 部没整理，再点一次接着来") }
+        lastNote = ls.joined(separator: "\n")
+        return lastNote
+    }
+
+    /// 设置页那颗「核一遍画质」：拿 115 报的真实宽高把库里标着 4K 的片核一遍，
+    /// 实际是 480/720 的当场降级，卡片上挂「低画质」——不再挂着 4K 骗人。
+    func verifyQuality(max count: Int = 10) async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再核" }
+        let targets = records.indices.filter {
+            records[$0].done && records[$0].quality == "4K" && !records[$0].fileID.isEmpty
+        }
+        guard !targets.isEmpty else {
+            return "库里没有挂着 4K 的片，或者都已经核过了（核过的会显示真实分辨率）"
+        }
+        var real4K = 0, down = 0, unknown = 0
+        for (n, i) in targets.prefix(max(1, count)).enumerated() {
+            phase = "核画质 \(n + 1)/\(min(count, targets.count))…"
+            if n > 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
+            guard let m = await Cloud115.shared.videoMeta(pickcode: records[i].fileID), m.height > 0 else {
+                unknown += 1
+                continue
+            }
+            let real = m.res.isEmpty ? "标清" : m.res
+            if real == "4K" {
+                real4K += 1
+            } else {
+                down += 1
+                records[i].quality = real
+                records[i].note = "115 报的是 \(m.width)×\(m.height)（\(real)），不是 4K"
+            }
+            save()
+        }
+        phase = ""
+        NotificationCenter.default.post(name: .nvWeeklyChanged, object: nil)
+        var ls = ["核画质：这次核了 \(min(count, targets.count)) 条，真 4K \(real4K) 条"]
+        if down > 0 { ls.append("\(down) 条实际不是 4K，已按真实分辨率改标签，卡片上会挂「低画质」") }
+        if unknown > 0 { ls.append("\(unknown) 条 115 没给出分辨率，下次再核") }
+        if targets.count > count { ls.append("还有 \(targets.count - count) 条没核，再点一次接着核") }
+        lastNote = ls.joined(separator: "\n")
+        return lastNote
     }
 
     /// 按厂逐个搜。网页内核只有一个，串行抓，慢一点但稳。
@@ -458,7 +626,8 @@ final class StudioWeekly: ObservableObject {
                                                     maxDetail: 6, budget: 50)
                     let good = hits.filter {
                         MagnetParse.accept($0, studios: Self.studios,
-                                            allow4K: Self.allow4K, allow1080: Self.allow1080)
+                                            allow4K: Self.allow4K, allow1080: Self.allow1080,
+                                            minBytes4K: Self.min4KBytes)
                     }
                     // 搜索结果里常混着别家的：只留片名对得上这一家的那几条，
                     // 一条都对不上才原样收（站上片名没写厂牌的时候，别整批丢掉）
@@ -496,7 +665,8 @@ final class StudioWeekly: ObservableObject {
                     let s = h.studio.isEmpty ? MagnetParse.studio(h.title) : h.studio
                     guard still.contains(s) else { continue }
                     guard MagnetParse.accept(h, studios: Self.studios,
-                                             allow4K: Self.allow4K, allow1080: Self.allow1080) else { continue }
+                                             allow4K: Self.allow4K, allow1080: Self.allow1080,
+                                             minBytes4K: Self.min4KBytes) else { continue }
                     // 列表页没写厂牌，但片名认出来了：把认出来的写回去，
                     // 不然这条记录进库还是「无厂牌」，卡片上不会挂这家厂的角标
                     var hit = h
@@ -636,6 +806,17 @@ final class StudioWeekly: ObservableObject {
             records[idx].fname = n
         } else if records[idx].fname == nil, !name.isEmpty {
             records[idx].fname = name
+        }
+        // 下完立刻用 115 报的真实宽高核一遍：站上标着 4K、种子本身是 480p 的，
+        // 以前会一路挂着「4K」进「欧美TVB」，点开才发现糊成一团。
+        if let m = await Cloud115.shared.videoMeta(pickcode: pc), m.height > 0 {
+            let real = m.res.isEmpty ? "标清" : m.res
+            if real == "4K" {
+                records[idx].quality = "4K"
+            } else {
+                records[idx].quality = real
+                records[idx].note = "115 报的是 \(m.width)×\(m.height)（\(real)），不是 4K —— 这个种子本身就是低画质"
+            }
         }
         return true
     }
