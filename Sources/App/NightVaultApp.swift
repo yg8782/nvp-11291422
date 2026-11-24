@@ -16,6 +16,8 @@ struct NightVaultApp: App {
     @State private var externalScope: URL?
 
     init() {
+        // 闪退兜底：崩溃那一刻把信号 / 异常也写进留痕（原来只会停在最后一步，分不清是哪一种死法）
+        NVTrace.installCrashCapture()
         // 「只留本地」的联网闸门先装上：这是个 URLProtocol，装晚了
         // 那些静态会话（封面、图床、115）已经建好，就漏了。
         LocalOnlyMode.bootstrap()

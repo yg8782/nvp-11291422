@@ -136,6 +136,16 @@ final class AppStore: ObservableObject {
     private let histKey = "nv.history"
     private var didLoadOnce = false
 
+    /// 用户「移除」过的片：按番号 / infohash / 片名认，不认 id。
+    ///
+    /// 以前只有 115 那条线记 id，所以同一部片从 MissAV / 周更 / XXXClub 再进来一次，
+    /// 新片榜、最新上架上又是它——删了跟没删一样。现在统一记一份，
+    /// 合并片单的最后一步过一遍，哪条线来的都挡住。
+    private let hiddenKey = "nv.hidden.v1"
+    private var hiddenKeys: Set<String> = []
+    /// 这一轮被名单挡掉的片子数（界面上显示「已隐藏 N 部」用）
+    @Published private(set) var hiddenCardCount = 0
+
     /// 收藏的真正载体：一个 JSON 文件（Documents/nv-favorites.json）。
     ///
     /// 以前存在 UserDefaults 里，两处都很脆：
@@ -258,6 +268,13 @@ final class AppStore: ObservableObject {
 
     /// 远程片单 / 115 自动片库 / 本地视频 合并成一份
     private func rebuild() {
+        // 片单重算本身也在主线程上：一条 3 千多条的重算要是拖到一秒以上，
+        // 用户看到的就是「点一下卡一下」。慢就自己记一笔，下次闪退能直接对上是它。
+        let t0 = CFAbsoluteTimeGetCurrent()
+        defer {
+            let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            if ms >= 800 { NVTrace.note("rebuild-slow \(ms)ms · \(items.count) 条") }
+        }
         // 周更抓进来的那批，如果 115 库扫描也扫到了同一个文件（同一个 pickcode），
         // 以 115 库那条为基础，但把「欧美TVB / 厂牌 / 4K」这些标补上——
         // 否则它在厂区里就成了普通 115 片，用户根本找不到。
@@ -336,6 +353,17 @@ final class AppStore: ObservableObject {
         for it in cloudItems where it.tags.contains(VideoItem.kakaTag) {
             if present.insert(it.id).inserted { merged.append(it) }
         }
+
+        // 最后一道闸：用户移除过的片，不管是从 115、MissAV、周更还是 XXXClub 进来的，
+        // 到这一步一律挡掉——所以「新片榜删了没用」「新片上架删了没用」到这里才真正生效。
+        if hiddenKeys.isEmpty {
+            hiddenCardCount = 0
+        } else {
+            let before = merged.count
+            merged.removeAll { isHiddenEverywhere($0) }
+            hiddenCardCount = before - merged.count
+        }
+
         let sameContent = (merged.count == items.count
                            && merged.first?.id == items.first?.id
                            && merged.last?.id == items.last?.id)
@@ -451,6 +479,49 @@ final class AppStore: ObservableObject {
     /// 115 片单变了（比如启动时把包内清单铺上、或同步完）之后，
     /// 不用重新联网取片单，直接把手上这份重建一次就行。
     func refreshCloud() {
+        rebuild()
+    }
+
+    // MARK: - 移除（全来源统一）
+
+    /// 一条片子在移除名单里用什么身份。
+    ///
+    /// 三路都记，认得出哪个用哪个：
+    ///  · `c:` 番号 —— 日本片最硬的身份，换个源、换个发布组都还是同一个番号
+    ///  · `h:` infohash —— 磁力站那批（XXXClub 点开下的）没有番号时的身份
+    ///  · `t:` 片名词表 —— 欧美片没番号，按片名主体认；短于 10 个字符的不记，免得误伤
+    static func hideKeys(for item: VideoItem) -> [String] {
+        var keys: [String] = []
+        let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if code.count >= 4 { keys.append("c:" + code) }
+        if item.id.hasPrefix("xc:") {
+            keys.append("h:" + item.id.dropFirst(3).lowercased())
+        }
+        let t = CoverStore.titleTokens(item.title).joined(separator: " ")
+        if t.count >= 10 { keys.append("t:" + t) }
+        return keys
+    }
+
+    private func isHiddenEverywhere(_ item: VideoItem) -> Bool {
+        Self.hideKeys(for: item).contains { hiddenKeys.contains($0) }
+    }
+
+    /// 从片墙移除：记住了就哪条线都别再冒出来。返回 1 表示记下了。
+    @discardableResult
+    func hideEverywhere(_ item: VideoItem) -> Int {
+        let keys = Self.hideKeys(for: item)
+        guard !keys.isEmpty else { return 0 }
+        for k in keys { hiddenKeys.insert(k) }
+        UserDefaults.standard.set(Array(hiddenKeys), forKey: hiddenKey)
+        rebuild()
+        return 1
+    }
+
+    /// 一键把移除名单清空（藏在「已隐藏 N 部 · 恢复」那条上）
+    func restoreHidden() {
+        guard !hiddenKeys.isEmpty else { return }
+        hiddenKeys.removeAll()
+        UserDefaults.standard.removeObject(forKey: hiddenKey)
         rebuild()
     }
 
@@ -1579,6 +1650,8 @@ final class AppStore: ObservableObject {
 
     private func loadPrefs() {
         loadFavoriteStore()
+        // 用户移除过的片（全来源统一名单）
+        hiddenKeys = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
         // 老版本存下的收藏没有快照：片墙那批下次进收藏页时按 infohash 现找回来
         if let data = UserDefaults.standard.data(forKey: histKey),
            let map = try? JSONDecoder().decode([String: WatchRecord].self, from: data) {

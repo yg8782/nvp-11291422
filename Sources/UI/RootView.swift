@@ -63,6 +63,9 @@ struct RootView: View {
                     if store.section == .favorite && store.favMissingCount > 0 {
                         favoriteFixBar
                     }
+                    if store.section == .home && store.hiddenCardCount > 0 {
+                        hiddenBar
+                    }
                     content
                 }
             }
@@ -456,6 +459,34 @@ struct RootView: View {
             }
             .buttonStyle(.plain)
             .disabled(store.favFixing)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
+    }
+
+    /// 「已隐藏 N 部」那一条。
+    /// 移除改成全来源统一之后，一部片从哪条线来都不会再冒头；
+    /// 但必须留一条回头路——不然手滑一下、移错了，就永远找不回来。
+    private var hiddenBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(0.85))
+            Text("已隐藏 \(store.hiddenCardCount) 部（新片榜、最新上架、各专区都不再出现）")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Button {
+                store.restoreHidden()
+                ToastHub.shared.show("已恢复全部")
+            } label: {
+                Text("全部恢复")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 6)
@@ -951,12 +982,10 @@ struct RootView: View {
                                               openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
-                                          canRemove: item.source == "115",
+                                          canRemove: item.source != "local",
                                           onRemove: {
-                                              let n = CloudLibrary.shared.remove(ids: [item.id])
-                                              guard n > 0 else { return }
-                                              store.refreshCloud()
-                                              ToastHub.shared.show("已从库里移除（网盘文件没动，115 库 → 清理 里能恢复）")
+                                              guard store.hideEverywhere(item) > 0 else { return }
+                                              ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
                                           })
                             }
                         } else {
@@ -974,12 +1003,10 @@ struct RootView: View {
                                               openDetail(item)
                                           },
                                           onFav: { store.toggleFavorite(item) },
-                                          canRemove: item.source == "115",
+                                          canRemove: item.source != "local",
                                           onRemove: {
-                                              let n = CloudLibrary.shared.remove(ids: [item.id])
-                                              guard n > 0 else { return }
-                                              store.refreshCloud()
-                                              ToastHub.shared.show("已从库里移除（网盘文件没动，115 库 → 清理 里能恢复）")
+                                              guard store.hideEverywhere(item) > 0 else { return }
+                                              ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
                                           })
                             }
 

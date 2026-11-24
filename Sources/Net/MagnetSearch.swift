@@ -1063,6 +1063,10 @@ final class MagnetCrawler {
 
         var out: [MagnetHit] = []
         var seen = Set<String>()
+        /// 详情页这一趟的账：试了几条、几条真没磁力。
+        /// 抓空的时候，这几个数一比就知道是「站改结构、详情页没磁力」还是「详情页压根没打开」。
+        var detailTried = 0
+        var detailNoMag = 0
 
         for path in paths {
             guard Date() < deadline else { break }
@@ -1099,9 +1103,14 @@ final class MagnetCrawler {
             say("这页 \(entries.count) 条，取前 \(need) 条的磁力…")
             for e in entries.prefix(need) {
                 guard Date() < deadline else { break }
-                if let h = await detailHit(entry: e, base: base), !seen.contains(h.infohash) {
-                    seen.insert(h.infohash)
-                    out.append(h)
+                detailTried += 1
+                if let h = await detailHit(entry: e, base: base) {
+                    if !seen.contains(h.infohash) {
+                        seen.insert(h.infohash)
+                        out.append(h)
+                    }
+                } else {
+                    detailNoMag += 1
                 }
                 try? await Task.sleep(nanoseconds: 350_000_000)
             }
@@ -1138,6 +1147,9 @@ final class MagnetCrawler {
             }
         }
 
+        if detailTried > 0 {
+            pageNotes.append("详情页取磁力：试了 \(detailTried) 条 · 取到 \(out.count) 条 · 没磁力 \(detailNoMag) 条")
+        }
         say("")
         return out
     }
@@ -1362,21 +1374,65 @@ final class MagnetCrawler {
     /// 开一条详情页，把磁力取出来。详情页里的「Category : 2160p/UHD/4K」用来补画质。
     private func detailHit(entry: ListEntry, base: URL) async -> MagnetHit? {
         guard let u = URL(string: entry.href, relativeTo: base)?.absoluteURL else { return nil }
-        guard await load(u, timeout: step(10)) else { return nil }
+        guard await load(u, timeout: step(14)) else { return nil }
 
         let magJS = """
         (function(){
+          var MAG='magnet:?xt=urn:btih:';
+          function ok(h){ return h && h.indexOf('urn:btih:')>0; }
+          function fromHash(h){ return (h && /^[A-Za-z0-9]{32,40}$/.test(h)) ? (MAG+h) : ''; }
           var as=document.querySelectorAll('a[href^="magnet:"]');
-          for(var i=0;i<as.length;i++){
-            var h=as[i].getAttribute('href')||'';
-            if(h.indexOf('urn:btih:')>0) return h;
+          for(var i=0;i<as.length;i++){ var h=as[i].getAttribute('href')||''; if(ok(h)) return h; }
+          // 站改版后常见的几种藏法：data-* 属性、隐藏 input、文本框
+          var attrs=['data-magnet','data-magneturi','data-clipboard-text','data-clipboard','data-hash','data-infohash'];
+          var els=document.querySelectorAll('[data-magnet],[data-magneturi],[data-clipboard-text],[data-clipboard],[data-hash],[data-infohash]');
+          for(var j=0;j<els.length;j++){
+            for(var k=0;k<attrs.length;k++){
+              var v=els[j].getAttribute(attrs[k])||'';
+              if(ok(v)) return v;
+              var b1=fromHash(v.trim()); if(b1) return b1;
+            }
+          }
+          var ins=document.querySelectorAll('input[value],textarea');
+          for(var n=0;n<ins.length;n++){
+            var v2=ins[n].value||ins[n].textContent||'';
+            if(ok(v2)) return v2.trim();
+            var b2=fromHash(v2.trim()); if(b2) return b2;
           }
           var b=document.body?document.body.innerHTML:'';
           var m=b.match(/magnet:\\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\\s<>]*/);
-          return m?m[0]:'';
+          if(m) return m[0];
+          var hh=b.match(/urn:btih:([A-Za-z0-9]{32,40})/);
+          if(hh) return MAG+hh[1];
+          return '';
         })()
         """
-        guard let mag = await jsString(magJS, timeout: 10), !mag.isEmpty else { return nil }
+        var mag = await jsString(magJS, timeout: 10) ?? ""
+
+        // 有的站把磁力藏在一个「Magnet / 磁力」按钮后面：点一下，再看一次。
+        // 不点这一下的话，详情页明明有磁力，抓回来也是空的（体检上就写着「磁力 0」）。
+        if mag.isEmpty {
+            let clickJS = """
+            (function(){
+              var all=document.querySelectorAll('a,button,span,div');
+              for(var i=0;i<all.length && i<600;i++){
+                var t=(all[i].textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();
+                if(t==='magnet'||t==='磁力'||t==='磁力链接'||t==='download magnet'){
+                  try{ all[i].click(); }catch(e){}
+                  return '1';
+                }
+              }
+              var m=document.querySelector('[data-magnet],[data-clipboard-text]');
+              if(m){ try{ m.click(); }catch(e){} return '1'; }
+              return '';
+            })()
+            """
+            if (await jsString(clickJS, timeout: 6) ?? "") == "1" {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                mag = await jsString(magJS, timeout: 10) ?? ""
+            }
+        }
+        guard !mag.isEmpty else { return nil }
         guard var hit = MagnetParse.hit(link: mag, text: entry.title, page: u.absoluteString) else { return nil }
 
         let catJS = """

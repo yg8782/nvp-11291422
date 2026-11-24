@@ -34,7 +34,7 @@ enum SiteConfig {
     static let catalog: [Item] = [
         Item(key: "xxxclub.hosts", title: "片墙 · XXXClub",
              note: "主站 + 备用后缀，按顺序试，第一个能出片的就是这次的源",
-             values: ["https://xxxclub.to", "https://xxxclub.cc"]),
+             values: ["https://xxxclub.to"]),
         Item(key: "missav.hosts", title: "MissAV 破解源",
              note: "按顺序试，第一个能打开的就是这次的源",
              values: ["https://missav.ws", "https://missav.live", "https://missav.ai"]),

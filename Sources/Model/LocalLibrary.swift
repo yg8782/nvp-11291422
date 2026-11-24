@@ -22,7 +22,23 @@ final class LocalLibrary: ObservableObject {
     /// 试过就记下，失败也别无限重试（不然每次刷新都重新截一遍）
     private var thumbTried = Set<String>()
 
+    /// 扫盘专用队列：翻目录 + 读书属性全在这儿做，绝不占主线程。
+    private let scanQueue = DispatchQueue(label: "nv.local.scan", qos: .utility)
+    /// 扫描是不是已经排上了（同一次启动里可能被叫十几次，只排一趟）
+    private var scanQueued = false
+    /// 扫描进行中又有人叫刷新：跑完再来一遍，但只补一遍
+    private var rescanWanted = false
+
+    /// 一次扫描的产物：片单 + 还缺缩略图的那几条（缺哪条在后台就算好，别回主线程再挨个问磁盘）
+    private struct ScanResult {
+        let items: [VideoItem]
+        let needThumb: [(id: String, video: URL, dest: URL)]
+    }
+
     private init() {
+        // 启动时不能同步扫盘：Documents 里躺着几百 G 片子的时候，
+        // 这一下能把主线程按住好几秒（留痕里「卡在 launch」就是这么来的）。
+        // 改成后台扫，扫完再铺上屏。
         refresh()
     }
 
@@ -45,11 +61,48 @@ final class LocalLibrary: ObservableObject {
 
     // MARK: - 扫描
 
+    /// 重新扫一遍本地库。
+    ///
+    /// 两条铁律（v329 修的就是这个）：
+    /// 1. 翻目录、建条目全放后台队列，主线程一根手指都不碰；
+    /// 2. 扫描期间再叫 refresh 只记一笔「跑完再来一次」，绝不再排一长串。
+    ///
+    /// 以前每补完一张缩略图就调一次 refresh，一次就是全盘重扫：
+    /// 补十张图 = 十次全盘翻目录，主线程被按着一卡一卡的——
+    /// 留痕里那些「卡在 launch / 卡在 detail-open」正是它。
     func refresh() {
-        guard !scanning else { return }
-        scanning = true
-        defer { scanning = false }
+        if Thread.isMainThread {
+            beginScanIfIdle()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.beginScanIfIdle() }
+        }
+    }
 
+    private func beginScanIfIdle() {
+        guard !scanQueued, !scanning else {
+            rescanWanted = true
+            return
+        }
+        scanQueued = true
+        scanning = true
+        scanQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.scanDiskNow()
+            DispatchQueue.main.async {
+                self.items = result.items
+                self.scanQueued = false
+                self.scanning = false
+                self.startMissingThumbs(result.needThumb)
+                if self.rescanWanted {
+                    self.rescanWanted = false
+                    self.beginScanIfIdle()
+                }
+            }
+        }
+    }
+
+    /// 真正的扫盘（只在后台队列里跑）。
+    private func scanDiskNow() -> ScanResult {
         var found: [URL] = []
         // 整个 Documents 全翻一遍（含所有子文件夹）。
         //
@@ -72,36 +125,42 @@ final class LocalLibrary: ObservableObject {
             }
         }
 
+        // 缩略图目录只取一次（这个 getter 会顺手建目录，逐条调等于逐条建）
+        let tdir = thumbsDir
         var seen = Set<String>()
         var out: [VideoItem] = []
+        var need: [(id: String, video: URL, dest: URL)] = []
         for u in found {
-            guard let it = VideoItem(local: u, thumb: thumbPath(for: u).path) else { continue }
+            let dest = tdir.appendingPathComponent(Self.stableKey(u.path) + ".jpg")
+            guard let it = VideoItem(local: u, thumb: dest.path) else { continue }
             guard seen.insert(it.id).inserted else { continue }
             out.append(it)
+            if !fm.fileExists(atPath: dest.path) {
+                need.append((id: it.id, video: u, dest: dest))
+            }
         }
         out.sort { $0.date > $1.date }
-        items = out
+        return ScanResult(items: out, needThumb: need)
+    }
 
-        // 缺封面的后台补，补完再刷一次
-        let need = out.filter { !fm.fileExists(atPath: $0.coverPath) }
-        for it in need {
-            guard !thumbPending.contains(it.id), !thumbTried.contains(it.id) else { continue }
-            thumbPending.insert(it.id)
-            thumbTried.insert(it.id)
-            let url = URL(fileURLWithPath: it.playPath)
-            let dest = URL(fileURLWithPath: it.coverPath)
+    /// 缺封面的排后台补。补好一张只换这一条的图，**不再回头全盘重扫**。
+    private func startMissingThumbs(_ need: [(id: String, video: URL, dest: URL)]) {
+        for n in need {
+            guard !thumbPending.contains(n.id), !thumbTried.contains(n.id) else { continue }
+            thumbPending.insert(n.id)
+            thumbTried.insert(n.id)
             thumbQueue.async { [weak self] in
-                Self.makeThumb(video: url, to: dest)
+                Self.makeThumb(video: n.video, to: n.dest)
                 DispatchQueue.main.async {
-                    self?.thumbPending.remove(it.id)
-                    self?.refresh()
+                    guard let self else { return }
+                    self.thumbPending.remove(n.id)
+                    guard let i = self.items.firstIndex(where: { $0.id == n.id }) else { return }
+                    if self.items[i].coverPath != n.dest.path {
+                        self.items[i] = self.items[i].withCoverPath(n.dest.path)
+                    }
                 }
             }
         }
-    }
-
-    private func thumbPath(for video: URL) -> URL {
-        thumbsDir.appendingPathComponent(Self.stableKey(video.path) + ".jpg")
     }
 
     /// 清理面板把缩略图删了之后叫一次：把「试过了」的记录清空，重新截一遍。

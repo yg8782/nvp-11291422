@@ -488,6 +488,23 @@ struct WatchRecord: Codable, Hashable {
 // MARK: - 本地视频
 
 extension VideoItem {
+    /// `yyyy-MM-dd` 那一个日期串。
+    ///
+    /// 以前每条本地片都现造一个 DateFormatter —— 一千条就是一千个，
+    /// 建一个就得几百微秒，全砸在启动那几秒上。现在共用一个，加把锁就够。
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    private static let dayLock = NSLock()
+
+    static func dayString(_ d: Date) -> String {
+        dayLock.lock()
+        defer { dayLock.unlock() }
+        return dayFormatter.string(from: d)
+    }
+
     /// 本地文件（Files 导入 / Filza 拷进来的）转成片单条目
     init?(local url: URL, thumb: String? = nil) {
         let base = url.deletingPathExtension().lastPathComponent
@@ -510,8 +527,6 @@ extension VideoItem {
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let mdate = (attrs?[.modificationDate] as? Date) ?? Date()
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
 
         var tags = ["本地"]
         if !res.isEmpty { tags.append(res) }
@@ -521,7 +536,7 @@ extension VideoItem {
         self.fileName = url.lastPathComponent
         self.code = ""
         self.coverPath = thumb ?? ""
-        self.date = df.string(from: mdate)
+        self.date = Self.dayString(mdate)
         self.tags = tags
         self.res = res
         self.playPath = url.path

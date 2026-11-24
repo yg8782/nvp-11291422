@@ -197,6 +197,48 @@ enum NVTrace {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { beat() }
     }
 
+    // MARK: - 崩溃现场
+
+    /// 装一层崩溃兜底：闪退时把「哪个信号 / 什么异常 + 最后一步」也写进留痕。
+    ///
+    /// 为什么需要：19:12 那次停在 player-body 就没了，文件里连 main-hang 都没有——
+    /// 说明进程是被一下收掉的，不是主线程卡死。这一层能把「SIGSEGV 还是 SIGABRT」
+    /// 以及最后落在哪一步留下来，下次就不用再猜。
+    private static var crashPath = ""
+
+    static func installCrashCapture() {
+        guard crashPath.isEmpty, let url = fileURL else { return }
+        crashPath = url.path
+        if !FileManager.default.fileExists(atPath: crashPath) {
+            FileManager.default.createFile(atPath: crashPath, contents: nil)
+        }
+        NSSetUncaughtExceptionHandler { ex in
+            crashWrite("crash-exception \(ex.name.rawValue) · \(ex.reason ?? "")")
+        }
+        for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP] {
+            signal(sig) { s in
+                crashWrite("crash-signal \(s)")
+            }
+        }
+    }
+
+    /// 信号里只做最原始的一件事：拼一行、写进文件、关掉。
+    /// 不用 Foundation，不碰队列 —— 崩溃那一刻这些都可能已经不可用了。
+    private static func crashWrite(_ text: String) {
+        guard !crashPath.isEmpty else { return }
+        hangLock.lock()
+        let step = lastStepName
+        hangLock.unlock()
+        let line = "\(text) · 最后一步 \(step.isEmpty ? "未知" : step)\n"
+        let fd = open(crashPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        guard fd >= 0 else { return }
+        line.withCString { p in
+            _ = write(fd, p, strlen(p))
+        }
+        fsync(fd)
+        close(fd)
+    }
+
     // MARK: - 启动检查 / 正常退出
 
     /// 启动时调一次：上次没有「活着退出」的标记，就是被系统收掉的。
