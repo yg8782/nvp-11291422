@@ -1018,6 +1018,7 @@ final class MPVPlayerController: UIViewController {
                     // 真出画面了：起播这一关过了，下一部不用再背「省内存起步」这份保守
                     PlayGuard.arm(false)
                     PlayGuard.armSafe(false)
+                    PlayGuard.leavePlayer()
                     // 画质增强已下线：画面出来之后不再补挂任何滤镜
                 }
             } else if self.loadStartedAt > 0 {

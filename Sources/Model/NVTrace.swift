@@ -9,8 +9,17 @@ import Darwin
 /// 等真出了画面（first-frame）再解除，别一直背着这份保守。
 enum PlayGuard {
     private static let key = "nv.play.slim"
+    /// 「上一次进过播放页、没好好出来」的标记。
+    /// 333 那次死点已经推进到 west-pick-done，而名单里只有 player-* 这几个词，
+    /// 判定成「不是死在起播」，省内存档压根没开——所以这一版不再靠字面匹配。
+    private static let enteredKey = "nv.play.entered"
 
     static var slim: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    /// 进播放页就立旗；正常退出/出画面再收旗。
+    static func enterPlayer() { UserDefaults.standard.set(true, forKey: enteredKey) }
+    static func leavePlayer() { UserDefaults.standard.set(false, forKey: enteredKey) }
+    static var diedInPlayer: Bool { UserDefaults.standard.bool(forKey: enteredKey) }
 
     static func arm(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: key)
@@ -30,9 +39,12 @@ enum PlayGuard {
     /// 上一次异常退出停在起播这一段吗？
     static func evaluate(lastLine line: String, crashLine: String = "") {
         let steps = ["play-tap", "play-present", "player-build", "player-body",
-                     "player-appear", "mpv-surface", "kernel-build-queued",
-                     "kernel-build-start", "kernel-build-done"]
-        let inPlayer = steps.contains { line.contains($0) }
+                     "player-veil", "player-appear", "player-alive", "mpv-surface",
+                     "west-pick-start", "west-pick-done", "west-cloud-done",
+                     "kernel-build-queued", "kernel-build-start", "kernel-build-done"]
+        // 标记优先：进过播放页还没好好出来 = 就是死在起播这一段。
+        // 字面匹配留着兜底（标记之前的老记录没有旗）。
+        let inPlayer = diedInPlayer || steps.contains(where: { line.contains($0) })
         arm(inPlayer)
         // 信号打死 + 死在这一段 → 这一轮直接走安全起播
         let signalled = crashLine.contains("crash-signal") || crashLine.contains("crash-exception")
@@ -89,7 +101,7 @@ enum NVTrace {
     /// 记一笔。step 用短词，extra 放片名这种一眼能认出来的东西。
     /// 同步落盘（见文件头注释），主线程代价一两毫秒。
     static func mark(_ step: String, _ extra: String = "") {
-        let line = "\(stamp.string(from: Date()))  \(step)\(extra.isEmpty ? "" : " · \(extra)")  · mem \(footprintMB())M"
+        let line = "\(stamp.string(from: Date()))  \(step)\(extra.isEmpty ? "" : " · \(extra)")  · mem \(footprintMB())M\(availSuffix())"
         setLastStep(step)
         UserDefaults.standard.set(line, forKey: K.last)
         write(line)
@@ -109,7 +121,20 @@ enum NVTrace {
 
     /// 后台线程/看门狗线程用：不经主线程，直接写。
     static func note(_ text: String) {
-        write("\(stamp.string(from: Date()))  \(text)  · mem \(footprintMB())M")
+        write("\(stamp.string(from: Date()))  \(text)  · mem \(footprintMB())M\(availSuffix())")
+    }
+
+    /// 系统还肯给这个进程多少（os_proc_available_memory）。
+    /// 和 phys_footprint 一起看才准：占的绝对值小、额度也快见底，
+    /// 那就是被内存收掉的，不是代码卡死。
+    static func availableMB() -> Int {
+        let n = os_proc_available_memory()
+        return n > 0 ? Int(n / 1024 / 1024) : -1
+    }
+
+    private static func availSuffix() -> String {
+        let a = availableMB()
+        return a > 0 ? " · 余量 \(a)M" : ""
     }
 
     private static func write(_ line: String) {
@@ -165,6 +190,8 @@ enum NVTrace {
     // MARK: - 主线程看门狗
 
     private static let hangLock = NSLock()
+    private static let lifeSync = NSLock()
+    private static var lifeTick = 0
     private static var lastBeat = Date()
     private static var lastStepName = ""
     private static var hangReported = 0
@@ -193,6 +220,16 @@ enum NVTrace {
                 let age = Date().timeIntervalSince(lastBeat)
                 let step = lastStepName
                 hangLock.unlock()
+                // 在播放页里：每秒留一格心跳。进程是被系统瞬间收掉的时候，
+                // 崩溃处理来不及跑，只有这几格能证明「最后活着到哪一秒、当时占了多少」。
+                if PlayGuard.diedInPlayer {
+                    lifeSync.lock(); lifeTick += 1; let tick = lifeTick; lifeSync.unlock()
+                    if tick % 2 == 0 {
+                        note("player-alive · 播放页还活着（最后一步 \(step.isEmpty ? "刚进页" : step)）")
+                    }
+                } else {
+                    lifeSync.lock(); lifeTick = 0; lifeSync.unlock()
+                }
                 if age >= 1.5 && age <= 20 {
                     let secs = Int(age)
                     // 每多卡一秒记一笔，别把整个文件刷满

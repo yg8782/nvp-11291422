@@ -1313,10 +1313,18 @@ struct PlayerLaunch: View {
                     PlayGuard.arm(true)
                     NVTrace.mark("play-mem-high", "起播前已占 \(mem)M，这一次走省内存档")
                 }
+                // 绝对占用不高、系统给的额度却快没了（老机型上常见）：
+                // 一样按省内存档起步，别等它被收掉才发现。
+                let avail = NVTrace.availableMB()
+                if avail > 0, avail < 420, !PlayGuard.slim {
+                    PlayGuard.arm(true)
+                    NVTrace.mark("play-mem-low", "起播前只剩 \(avail)M 余量，这一次走省内存档")
+                }
                 stage = 1
             }
             work = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
+            let stageDelay: Double = PlayGuard.slim ? 0.75 : 0.45
+            DispatchQueue.main.asyncAfter(deadline: .now() + stageDelay, execute: w)
         }
         .onDisappear {
             work?.cancel()
@@ -3507,14 +3515,31 @@ struct PlayerScreen: View {
         }
         .onAppear {
             NVTrace.mark("player-appear", westZone ? "欧美区" : item.sourceValue)
+            // 进了播放页就先立旗：下次启动判定「上次是不是死在起播这一段」看它，
+            // 不再指望最后一行里刚好有个 player-* 的字样。
+            PlayGuard.enterPlayer()
             // 转场落定再把整棵播放页建起来：这一帧只背一个黑底，
             // 别让第一帧同时去建控制条、面板、手势层和封面。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                if !uiReady { uiReady = true }
+            // 省内存档（上次死在起播 / 起播前就占得满）再往后多让一拍。
+            let slimNow = PlayGuard.slim
+            let buildDelay: Double = slimNow ? 0.95 : 0.35
+            let controlsDelay: Double = slimNow ? 1.9 : 0.8
+            DispatchQueue.main.asyncAfter(deadline: .now() + buildDelay) {
+                guard !uiReady else { return }
+                ImageStore.shared.trimMemory()
+                NVTrace.mark("ui-build-start", slimNow ? "省内存档·晚建整棵树" : "常规建整棵树")
+                uiReady = true
+                // 这一帧是同步建树的：能走到下一轮 runloop，说明这棵树建完了
+                DispatchQueue.main.async {
+                    NVTrace.mark("ui-build-done", controlsVisible ? "含控制条" : "先只画面层")
+                }
             }
             // 控制条比整棵树再晚一点亮：先把画面层稳稳送上去，再挂那两百多行。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                if !controlsVisible { showControls() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + controlsDelay) {
+                if !controlsVisible {
+                    NVTrace.mark("controls-build", "挂控制条")
+                    showControls()
+                }
             }
             // 只留本地开着：远程片一律不起播，别让它一头撞上去转圈。
             // 本地片不受影响（下面那条 isLocalItem 分支本来就是零网络）。
@@ -3569,8 +3594,14 @@ struct PlayerScreen: View {
                 // 比中了、日期和厂牌都对得上，就换成那份现成的中字版播。
                 // 11-24：这一路以前跟取流同一秒起跑，两条网络流 + 两次全库比对挤在起播
                 // 那一帧上；现在错开 1.2 秒，先让主路把直链取回来。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    Task { @MainActor in await startSehuaContentCompare() }
+                // 334：留痕证明死点是「播放页建出来之后 2～3 秒」——正好压在这条比对上，
+                // 再往后让开，省内存档让得更远。
+                let sehuaDelay: Double = PlayGuard.slim ? 4.6 : 2.6
+                DispatchQueue.main.asyncAfter(deadline: .now() + sehuaDelay) {
+                    Task { @MainActor in
+                        NVTrace.mark("sehua-start", "起播后 \(Int(sehuaDelay))s 才去比对")
+                        await startSehuaContentCompare()
+                    }
                 }
                 scheduleHide()
                 startWatchdog()
@@ -3581,7 +3612,13 @@ struct PlayerScreen: View {
             // 纯英文名的 115 条目（知名女优 / MELISSA / MILFY 那几类）就是欧美片，
             // 一样在后台比一遍同片中字版：比中了换，比不中当没发生，这条播放路不动。
             if compareZone {
-                Task { @MainActor in await startSehuaContentCompare() }
+                let d: Double = PlayGuard.slim ? 4.6 : 2.6
+                DispatchQueue.main.asyncAfter(deadline: .now() + d) {
+                    Task { @MainActor in
+                        NVTrace.mark("sehua-start", "起播后 \(Int(d))s 才去比对")
+                        await startSehuaContentCompare()
+                    }
+                }
             }
             // 115 库（日本区 / 破解区 / 4K 区这些非欧美条目）：按你的要求交给
             // 115 自己的网页播放器播（浏览器播方式）。它接不住（还没转码 / 分片断 /
@@ -8405,6 +8442,8 @@ struct PlayerScreen: View {
     /// 就靠后面那一下把自己这层关掉。
     private func exitToHome() {
         saveProgress()
+        // 用户自己按返回走的：这不是「死在起播」，把旗收掉，别让下一次起播白背省内存档
+        PlayGuard.leavePlayer()
         NotificationCenter.default.post(name: .nvBackToHome, object: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             dismiss()
