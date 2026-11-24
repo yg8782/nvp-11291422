@@ -561,14 +561,15 @@ final class StudioWeekly: ObservableObject {
 
     /// 老的那层子文件夹：视频挪走以后只剩说明 txt / 样图，整层删掉。
     /// 只要里面还识别得出视频，或者东西太多（像是用户自己整理的目录），一律不碰。
-    private func cleanLeftoverFolder(_ cid: String, keep: String) async -> Int {
+    private func cleanLeftoverFolder(_ cid: String, keep: String, parent: String = "0") async -> Int {
         guard !cid.isEmpty, cid != "0", cid != keep else { return 0 }
         let items = await Cloud115.shared.rawItems(cid: cid, maxPages: 2)
         guard !items.isEmpty, items.count <= 20 else { return 0 }
         guard !items.contains(where: { !$0.isFolder && Cloud115.isVideoName($0.name) }) else { return 0 }
         guard !items.contains(where: { $0.isFolder }) else { return 0 }
-        // 老的那批片子当年是丢进网盘根目录的，所以这层文件夹的父目录就是根（"0"）
-        let d = await Cloud115.shared.deleteItems(fids: [cid], parent: "0")
+        // 父目录要传对：老的那批在根上（"0"），合集里拍平出来的空壳在合集里。
+        // 以前一律写 "0"，撞上合集里的空壳就可能删不掉。
+        let d = await Cloud115.shared.deleteItems(fids: [cid], parent: parent)
         return d.ok > 0 ? 1 : 0
     }
 
@@ -587,6 +588,126 @@ final class StudioWeekly: ObservableObject {
         if !r.note.isEmpty { ls.append("还有没弄干净的：" + r.note) }
         if r.videos == 0 && r.removedFolders == 0 && r.removedFiles == 0 {
             ls = ["「\(Self.folderName)」里本来就是干净的：没有多余文件夹，也没有说明文件"]
+        }
+        lastNote = ls.joined(separator: "\n")
+        return lastNote
+    }
+
+    /// 设置页那颗「散片收进合集」：把落在网盘别处（根目录、老的空壳文件夹里）的
+    /// 8 大厂片揪回「2026欧美TVB4K合集」。
+    ///
+    /// 为什么需要它：115 云下载和移动偶尔会把文件落到网盘根目录（或者旧版本挪错地方），
+    /// 于是你打开合集是空的，片却躺在根上。这个按钮就是「按名字认片 → 挪回来 → 核一遍」。
+    func gatherStrays(max count: Int = 30) async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再整理" }
+        let target = await ensureSaveFolder()
+        guard !target.cid.isEmpty, target.cid != "0" else {
+            return "\(target.note)。文件夹没拿到，先把 115 登录和文件夹名弄好"
+        }
+        let goal = max(1, count)
+        var cands: [(fid: String, name: String, parent: String)] = []
+        var seen = Set<String>()
+        func add(_ fid: String, _ name: String, _ parent: String) {
+            guard !fid.isEmpty, !seen.contains(fid) else { return }
+            guard parent != target.cid, Cloud115.isVideoName(name) else { return }
+            guard Self.looksLikeOurs(name) else { return }
+            seen.insert(fid)
+            cands.append((fid, name, parent))
+        }
+
+        // ① 根目录上散着的视频
+        phase = "看网盘根目录上散着的片…"
+        let root = await Cloud115.shared.rawItems(cid: "0", maxPages: 3)
+        for it in root where !it.isFolder { add(it.fid, it.name, "0") }
+
+        // ② 根上那些「一部片一个文件夹」的壳里套着的视频
+        if cands.count < goal {
+            for f in root where f.isFolder {
+                guard cands.count < goal else { break }
+                let inside = await Cloud115.shared.rawItems(cid: f.fid, maxPages: 1)
+                for v in inside where !v.isFolder { add(v.fid, v.name, f.fid) }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+
+        // ③ 还差得多就把 8 家名字挨个搜一遍（散得更深的也能捞到）
+        if cands.count < goal {
+            for studio in VideoItem.studios {
+                guard cands.count < goal else { break }
+                phase = "按厂名搜网盘：\(studio)…"
+                let hits = await Cloud115.shared.fileIDs(matching: studio)
+                for h in hits { add(h.fid, h.name, h.parent) }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+
+        guard !cands.isEmpty else {
+            phase = ""
+            lastNote = "网盘里没找到散在外面的 8 大厂片：根目录、根上的子文件夹、按厂名搜都翻过了。"
+                + "要是你在 115 里另建过同名文件夹，去设置里点「对一下合集」看看是不是用错了那个。"
+            return lastNote
+        }
+
+        let batch = Array(cands.prefix(goal))
+        phase = "往「\(Self.folderName)」里收回 \(batch.count) 个文件…"
+        _ = await Cloud115.shared.move(fids: batch.map { $0.fid }, to: target.cid)
+        let check = await Cloud115.shared.ensureLanded(names: batch.map { $0.name }, in: target.cid)
+
+        // 挪空的壳文件夹清掉（只删确认里面没视频的，父目录按它真实所在那层传）
+        var cleaned = 0
+        phase = "清掉被搬空的壳文件夹…"
+        for p in Set(batch.map { $0.parent }) where p != "0" && p != target.cid {
+            cleaned += await cleanLeftoverFolder(p, keep: target.cid, parent: "0")
+        }
+        phase = ""
+
+        var ls: [String] = []
+        if check.landed > 0 { ls.append("收回 \(check.landed) 个文件到「\(Self.folderName)」") }
+        if !check.missing.isEmpty {
+            let one = String(check.missing[0].prefix(26))
+            ls.append("\(check.missing.count) 个没挪动（\(one)…）：115 没接，过一会儿再点一次")
+        }
+        if cleaned > 0 { ls.append("顺手清掉 \(cleaned) 个被搬空的文件夹") }
+        if cands.count > batch.count { ls.append("还有 \(cands.count - batch.count) 个在外头，再点一次接着收") }
+        if ls.isEmpty { ls = ["这次一个也没挪动，115 全挡回来了，过一会儿再试"] }
+        lastNote = ls.joined(separator: "\n")
+        return lastNote
+    }
+
+    /// 只收 8 大厂的片：别把你自己网盘里别的片子也一起搬进合集
+    static func looksLikeOurs(_ name: String) -> Bool {
+        if VideoItem.studios.contains(MagnetParse.studio(name)) { return true }
+        let low = name.lowercased()
+        return VideoItem.studios.contains { low.contains($0.lowercased().replacingOccurrences(of: " ", with: "")) }
+    }
+
+    /// 设置页那颗「对一下合集」：把合集文件夹现在的真实状态念出来。
+    /// 最有用的是最后那行——网盘里有几个同名文件夹，我到底在往哪个里放。
+    func diagnoseSaveFolder() async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再查" }
+        let name = Self.folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return "文件夹名是空的，现在会直接存到网盘根目录" }
+        let target = await ensureSaveFolder()
+        guard !target.cid.isEmpty, target.cid != "0" else {
+            return "\(target.note)。文件夹没拿到，先把 115 登录和文件夹名弄好"
+        }
+        phase = "点一遍合集的现状…"
+        let items = await Cloud115.shared.rawItems(cid: target.cid, maxPages: 2)
+        let vids = items.filter { !$0.isFolder && Cloud115.isVideoName($0.name) }
+        let folders = items.filter { $0.isFolder }
+        let junk = items.count - vids.count - folders.count
+        let dups = await Cloud115.shared.sameNameFolders(named: name)
+        phase = ""
+
+        var ls = ["「\(name)」里现在：\(vids.count) 个视频、\(folders.count) 个子文件夹、\(max(0, junk)) 个说明/样图"]
+        if let big = vids.max(by: { $0.name.count < $1.name.count }) {
+            ls.append("最近一条：\(String(big.name.prefix(44)))")
+        }
+        if dups.count > 1 {
+            ls.append("网盘里有 \(dups.count) 个叫这个名字的文件夹，我往存了东西多那个里放（\(target.note)）。你在 115 里打开的如果是另一个空的，就点「散片收进合集」再核一次")
+        }
+        if vids.isEmpty && folders.isEmpty {
+            ls.append("这个是空的。点「散片收进合集」把躺在别处的片收回来")
         }
         lastNote = ls.joined(separator: "\n")
         return lastNote

@@ -2431,6 +2431,41 @@ private struct StudioWeeklyCard: View {
                 Button {
                     Task {
                         busy = true
+                        result = "正在网盘里找散在外面的 8 大厂片，收回合集…（根目录、子文件夹、按厂名搜三轮）"
+                        result = await StudioWeekly.shared.gatherStrays(max: 30)
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "收着…" : "散片收进合集")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.gold)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().stroke(Theme.gold.opacity(busy ? 0.3 : 0.6), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    Task {
+                        busy = true
+                        result = await StudioWeekly.shared.diagnoseSaveFolder()
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "看着…" : "对一下合集")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    Task {
+                        busy = true
                         result = "正在拿 115 报的真实分辨率核一遍，一次核 10 条…"
                         result = await StudioWeekly.shared.verifyQuality(max: 10)
                         busy = false

@@ -1088,8 +1088,18 @@ final class Cloud115: @unchecked Sendable {
             return ("", false, "115 还没登录")
         }
         // ① 先找：根目录那层不会太多，列一次就够
-        if let hit = await findFolder(parent: parent, name: target) {
-            return (hit, false, "网盘里已经有这个文件夹了")
+        let hits = await findFolders(parent: parent, name: target)
+        if !hits.isEmpty {
+            // 115 允许同名文件夹。以前撞上第二个同名空壳就会出大事：
+            // 片被挪进 A，你在网盘里打开的是 B（空的），看着像「片全没了」。
+            // 所以同名有多个时，挑里面东西最多的那个。
+            if hits.count == 1 { return (hits[0], false, "网盘里已经有这个文件夹了") }
+            var best = hits[0], bestCount = -1
+            for c in hits {
+                let n = await rawItems(cid: c, maxPages: 1).count
+                if n > bestCount { bestCount = n; best = c }
+            }
+            return (best, false, "网盘里有 \(hits.count) 个同名文件夹，用的是存了 \(max(0, bestCount)) 项的那个")
         }
         // ② 没有就建
         if let made = await createFolder(name: target, parent: parent, cookie: cookie) {
@@ -1097,21 +1107,27 @@ final class Cloud115: @unchecked Sendable {
         }
         // ③ 建完再列一次兜底确认（有的版本只回 state:true，不给 cid）
         try? await Task.sleep(nanoseconds: 1_200_000_000)
-        if let hit = await findFolder(parent: parent, name: target) {
+        if let hit = await findFolders(parent: parent, name: target).first {
             return (hit, true, "建好了")
         }
         return ("", false, "115 没接这个新建请求（可能被风控挡了，过一会儿再试）")
     }
 
-    /// 在某个目录下按名字找文件夹，返回它的 cid（目录的 pickcode 就是 cid）。
-    private func findFolder(parent: String, name: String) async -> String? {
-        guard let res = try? await listFolder(cid: parent) else { return nil }
+    /// 网盘根上叫这个名字的文件夹有几个（同名文件夹排查用）
+    func sameNameFolders(named name: String) async -> [String] {
+        await findFolders(parent: "0", name: name)
+    }
+
+    /// 在某个目录下按名字找文件夹，返回所有同名文件夹的 cid（目录的 pickcode 就是 cid）。
+    private func findFolders(parent: String, name: String) async -> [String] {
+        guard let res = try? await listFolder(cid: parent) else { return [] }
         let want = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var out: [String] = []
         for f in res.folders {
             let have = f.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if have == want { return f.pickcode }
+            if have == want, !f.pickcode.isEmpty { out.append(f.pickcode) }
         }
-        return nil
+        return out
     }
 
     /// 真的去建。两种参数写法都试一遍（115 这套接口在网页版/APP 版上字段名不一样）。
@@ -1216,6 +1232,55 @@ final class Cloud115: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
         return (ok, note)
+    }
+
+    /// 文件名比对用的规整：小写、只留字母数字。
+    static func landKey(_ name: String) -> String {
+        name.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// 拿去 115 搜索的关键词：整条片名太长，取前 20 个字足够定位。
+    static func searchKey(_ name: String) -> String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count <= 20 ? t : String(t.prefix(20))
+    }
+
+    /// 目录里所有视频的文件名（规整过，用来核「到底挪进去没有」）
+    func videoNameSet(cid: String) async -> Set<String> {
+        let items = await rawItems(cid: cid, maxPages: 3)
+        return Set(items.filter { !$0.isFolder && Cloud115.isVideoName($0.name) }
+                        .map { Self.landKey($0.name) })
+    }
+
+    /// 挪完必须核一遍：这些文件名真的出现在目标目录里了吗？
+    ///
+    /// 只信 115 的 `state:true` 会出事——它偶尔回「成功」，文件却没落在 pid 指定的目录
+    /// （跑到网盘根上去了）。结果就是：源文件夹里视频没了 → 我们把空壳删了 →
+    /// 你打开合集是空的，片其实躺在根目录。所以这里按名字核，没到位的全盘搜回来再挪一次。
+    func ensureLanded(names: [String], in cid: String) async -> (landed: Int, missing: [String]) {
+        let wanted = names.filter { !$0.isEmpty }
+        guard !wanted.isEmpty, !cid.isEmpty, cid != "0" else { return (0, wanted) }
+        var have = await videoNameSet(cid: cid)
+        var missing = wanted.filter { !have.contains(Self.landKey($0)) }
+        var landed = wanted.count - missing.count
+        guard !missing.isEmpty else { return (landed, []) }
+
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        for name in missing.prefix(3) {
+            let key = Self.landKey(name)
+            let found = await fileIDs(matching: Self.searchKey(name))
+            var fids = found.filter { Self.landKey($0.name) == key }.map { $0.fid }
+            if fids.isEmpty {
+                fids = found.filter { Self.landKey($0.name).contains(String(key.prefix(18))) }.map { $0.fid }
+            }
+            guard !fids.isEmpty else { continue }
+            _ = await move(fids: fids, to: cid)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        have = await videoNameSet(cid: cid)
+        missing = missing.filter { !have.contains(Self.landKey($0)) }
+        landed = wanted.count - missing.count
+        return (landed, missing)
     }
 
     /// 删一批东西（文件或文件夹都行）。115 删文件夹是连里面的东西一起删的，
@@ -1328,13 +1393,19 @@ final class Cloud115: @unchecked Sendable {
             let inside = await rawItems(cid: f.fid)
             // 里面还套着文件夹的不碰：那种结构看不准，宁可留着让人自己看一眼
             if inside.contains(where: { $0.isFolder }) { continue }
-            let vids = inside.filter { !$0.isFolder && Self.isVideoName($0.name) }.map { $0.fid }
+            let vids = inside.filter { !$0.isFolder && Self.isVideoName($0.name) }
             if !vids.isEmpty {
-                let r = await move(fids: vids, to: cid)
-                videos += r.ok
-                if r.ok < vids.count {
-                    if note.isEmpty { note = r.note }
-                    continue   // 没挪干净就别删文件夹，不然片就没了
+                _ = await move(fids: vids.map { $0.fid }, to: cid)
+                // 挪完当场核：真有这些视频出现在目标目录里才算数。
+                // 115 偶尔回「成功」却把文件丢到别处，信回执就会把带片的文件夹删掉。
+                let check = await ensureLanded(names: vids.map { $0.name }, in: cid)
+                videos += check.landed
+                if !check.missing.isEmpty {
+                    if note.isEmpty {
+                        let one = String(check.missing[0].prefix(26))
+                        note = "有 \(check.missing.count) 个视频没进到目标文件夹（\(one)…），这层先不删，片不会被带走"
+                    }
+                    continue   // 没到位就别删文件夹
                 }
             }
             // 挪完再核一遍：里面只要还剩视频，这个文件夹就不删
