@@ -127,6 +127,7 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/115-jp.json
       - path: Resources/free-115.json
+      - path: Resources/vixen-group.json
       - path: Resources/fonts
         type: folder
     preBuildScripts:

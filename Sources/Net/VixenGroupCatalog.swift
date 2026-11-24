@@ -50,6 +50,8 @@ final class VixenGroupCatalog {
     private(set) var ready = false
     private(set) var sceneCount = 0
     private(set) var updated = ""
+    /// 这份数据打哪来：「内置」/「联网更新」
+    private(set) var source = ""
 
     private struct Entry {
         let scene: VGScene
@@ -67,8 +69,18 @@ final class VixenGroupCatalog {
     private var loading = false
 
     private init() {
-        if let (scenes, upd) = Self.loadCache() {
-            install(scenes, updated: upd)
+        // ① 包里自带那份（`Resources/vixen-group.json`）—— 永远都在。
+        //    用户的要求：官网的数据、封面、发片日期全部写进客户端，
+        //    这样以后忘了跑脚本、或者服务器那份地址换了，客户端照样认得这八个系列。
+        if let url = Bundle.main.url(forResource: "vixen-group", withExtension: "json"),
+           let d = try? Data(contentsOf: url),
+           let env = try? JSONDecoder().decode(Envelope.self, from: d),
+           !env.scenes.isEmpty {
+            install(env.scenes, updated: env.updated ?? "", source: "内置")
+        }
+        // ② 本机缓存要是比内置的新（以前联网更新过），就用缓存那份
+        if let (scenes, upd) = Self.loadCache(), upd > updated {
+            install(scenes, updated: upd, source: "联网更新")
         }
     }
 
@@ -129,14 +141,16 @@ final class VixenGroupCatalog {
             let env = try JSONDecoder().decode(Envelope.self, from: data)
             guard !env.scenes.isEmpty else { return }
             if let f = Self.cacheFile { try? data.write(to: f, options: .atomic) }
-            install(env.scenes, updated: env.updated ?? "")
+            // 服务器那份不比手上新就别覆盖（内置那份日期相同也算一样）
+            guard (env.updated ?? "") >= self.updated || self.sceneCount == 0 else { return }
+            install(env.scenes, updated: env.updated ?? "", source: "联网更新")
             NotificationCenter.default.post(name: Self.readyNote, object: nil)
         } catch {
             // 网络不通就用缓存那份，别把已经有的一屏清空
         }
     }
 
-    private func install(_ scenes: [VGScene], updated: String) {
+    private func install(_ scenes: [VGScene], updated: String, source: String) {
         var list: [Entry] = []
         list.reserveCapacity(scenes.count)
         var bs: [String: [Entry]] = [:]
@@ -163,8 +177,16 @@ final class VixenGroupCatalog {
         cache.removeAll(keepingCapacity: true)
         sceneCount = list.count
         self.updated = updated
+        self.source = source
         ready = !list.isEmpty
         lock.unlock()
+    }
+
+    /// 给设置页「关于」看的一句话：多少场、哪来的、更新到哪天
+    var summary: String {
+        guard sceneCount > 0 else { return "还没加载" }
+        let src = source.isEmpty ? "内置" : source
+        return "\(sceneCount) 场 · \(src) · \(updated)"
     }
 
     /// 按 id 取官方场景（有的记录只存了 id）

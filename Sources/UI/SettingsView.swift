@@ -1183,6 +1183,7 @@ struct SettingsView: View {
                         section("关于") {
                             statRow("夜匣客户端", appVersion)
                             statRow("站点配置", SiteConfig.badge)
+                            statRow("Vixen Group 总账", VixenGroupCatalog.shared.summary)
                             statRow("解码内核", "libmpv · Metal")
                             statRow("播放手势", "亮度 · 音量 · 拖进度")
                             statRow("欧美区封面", coverBorrowText)
