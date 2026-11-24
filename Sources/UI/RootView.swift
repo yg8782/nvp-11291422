@@ -13,6 +13,8 @@ struct RootView: View {
     /// 边滚边补就是一路卡。现在这一信号只在卡片自己那一格里生效（见 CardCover）。
     @State private var selected: VideoItem?
     @State private var showSettings = false
+    /// 磁力库：片单库每天抓的那批「无码高清」帖子，独立一页
+    @State private var showMagnets = false
     /// 主屏封面大小（设置里能改）。用 @State 存一份：KernelSettings 不是可观察对象，
     /// 设置页里改完关掉，这里读一次新值才会重新算列数、重排一次网格。
     @State private var coverLevel = KernelSettings.coverSize.rawValue
@@ -100,6 +102,9 @@ struct RootView: View {
             // 「一整页控件首次布局」撞在同一帧里，主线程容易直接堵死（表现就是闪退）。
             SettingsCover()
                 .environmentObject(store)
+        }
+        .fullScreenCover(isPresented: $showMagnets) {
+            MagnetLibraryView()
         }
         .alert("本地视频", isPresented: Binding(
             get: { importMsg != nil },
@@ -564,6 +569,10 @@ struct RootView: View {
                             store.category = cat
                             store.studio = ""
                         }
+                    }
+                    // 磁力库：不在片库里，点开是一整页（封面 / 介绍图 / 磁力）
+                    CategoryChip(title: "磁力库", selected: false) {
+                        showMagnets = true
                     }
                 }
                 .padding(.horizontal, 26)
