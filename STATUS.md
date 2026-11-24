@@ -1,7 +1,42 @@
 # 夜匣 · 当前状态（2026-11-24）
 
 ## 当前版本
-- 4.290.0(336) — 修「点右上角『打开』没反应」
+- 4.291.0(337) — 按 .ips 定位到「主线程栈溢出在视图类型实例化」，树拆五块 + 轻量播放页保底
+
+## 337 改了什么（这一轮是被 .ips 直接指到病灶的）
+
+用户给的 `NightVault-2026-11-24-211948.ips`（**4.288.0 / 334**，死机瞬间 21:19:46.846，
+和留痕里 `ui-build-start · 常规建整棵树` 同一毫秒）：
+
+```
+exception: EXC_BAD_ACCESS / SIGSEGV · KERN_PROTECTION_FAILURE at 0x16b27bf00
+vmRegionInfo: 故障地址落在 STACK GUARD（16b278000-16b27c000），下面就是 thread 0 的 1008K 栈
+thread 0（com.apple.main-thread）triggered，栈从顶到底吃满，sp 已经掉进 guard 页
+栈顶几十帧：swift::Demangle::TypeDecoder::decodeMangledType ⇄ decodeGenericArgs
+底层三帧：PlayerScreen.playContent.getter → closure #1 in PlayerScreen.body.getter → AG::Graph::update
+```
+
+**结论（不用再猜）**：不是 Jetsam、不是 0x8badf00d、不是 EXC_BAD_ACCESS 空指针 ——
+是**主线程栈溢出**。栈被 Swift 运行时的「类型名递归解析」吃穿的，而那一层层挂在
+`playContent` 上：播放页是一个 ZStack 里塞十几个 if 攒出来的**一个巨大视图类型**，
+运行时为了把这个具体类型造出来（`__swift_instantiateConcreteTypeFromMangledName`）
+要递归解析它的名字，1M 栈不够 → 撞 guard 页 → 进程被信号打掉。
+所以 mpv-surface / kernel-build 一次都没出现，main 心跳却一直在回拍 —— 全都对得上。
+
+### 337 动的两处
+1. **把树拆成五块**：`l0StageLayer / l0ChromeLayer / l0WebLayer / l0PanelLayer / l0ToastLayer`，
+   每块各自擦成 `AnyView` 并铺满父层；顶层只剩五个 AnyView。谁都不再是一个人扛几千层的大类型。
+   新增打点：`ui-chunk-1..5`，下次一眼看出死在第几块。
+2. **轻量播放页（保底）**：`NVLiteUI`（`nv.ui.lite`）。上一次是**被信号打死且停在造视图那一段**
+   （player-build / player-body / ui-build-start / ui-l0 / ui-build-done / player-alive）
+   → 这一轮起播先只挂「画面 + 底部细进度 + 返回键 + 一颗『载入完整控制条』」。
+   用户手动升完整版，**撑过 8 秒**才收旗（`ui-full-survived`）；撑不住旗就留着，下次还是轻量版，
+   不会再「点一次闪一次」。
+
+### 还没验的
+- 本机没有 Xcode，337 只过了云端编译；轻量版与拆块的布局要真机看一眼（尤其常驻返回键和底部条的位置）。
+
+## 336 的成果（没白做，留着）
 
 ## 335 的成果（没白做，留着）
 - 假心跳 `player-alive` 已修（改用内存标记，重启即归零）

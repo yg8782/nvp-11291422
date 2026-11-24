@@ -51,12 +51,50 @@ enum PlayGuard {
         // 信号打死 + 死在这一段 → 这一轮直接走安全起播
         let signalled = crashLine.contains("crash-signal") || crashLine.contains("crash-exception")
         UserDefaults.standard.set(inPlayer && signalled, forKey: safeKey)
+        // 337：同一份现场也用来判断「要不要先上轻量播放页」
+        NVLiteUI.evaluate(lastLine: line, crashLine: crashLine)
     }
 
     /// 出画面了就解除，别一直背着这份保守。
     static func armSafe(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: safeKey)
     }
+}
+
+/// 「轻量播放页」开关（337）。
+///
+/// 为什么要有它：310 那份 .ips 写得很清楚 —— EXC_BAD_ACCESS / KERN_PROTECTION_FAILURE
+/// 落在主线程 STACK GUARD 上，线程 0 的栈从头到尾吃满 1M；
+/// 栈顶那几十帧全是 Swift 运行时的类型名解析（decodeMangledType ⇄ decodeGenericArgs），
+/// 底下挂着 PlayerScreen.playContent。也就是说：死点是「把这一页那一个巨大的视图类型
+/// 在运行时造出来」这一下，跟取流、解码、内存、卡死都没关系。
+///
+/// 所以除了把树拆小（playContent 现在切成五块、各自擦成 AnyView），还要留一条保底：
+/// 上一次就是死在这一段，这一轮先只挂最小的一层，让片先能看；
+/// 完整控制条由用户手动升上去，升上去能撑过 8 秒才把旗收掉。
+/// 撑不住 → 旗留着 → 下次进来还是轻量版，不会再出现「点一次闪一次」的死循环。
+enum NVLiteUI {
+    private static let key = "nv.ui.lite"
+
+    /// 死在这一段才点亮。这些都是「播放页在造视图」的步骤，
+    /// 取流那几条（cloud-fetch / west-pick / kernel-build）故意不算。
+    private static let buildSteps = ["player-build", "player-body", "ui-build-start",
+                                     "ui-l0", "l0-branch", "ui-build-done", "player-alive"]
+
+    static var on: Bool { UserDefaults.standard.bool(forKey: key) }
+    static func arm(_ on: Bool) { UserDefaults.standard.set(on, forKey: key) }
+
+    /// 启动自检里调：上一次是被信号打死、而且停在造视图那一段 → 这一轮走轻量。
+    static func evaluate(lastLine: String, crashLine: String) {
+        let signalled = crashLine.contains("crash-signal") || crashLine.contains("crash-exception")
+        guard signalled else { return }
+        if buildSteps.contains(where: { lastLine.contains($0) }) {
+            arm(true)
+        }
+    }
+
+    /// 完整版撑过 8 秒：这一套是好的，把旗收掉。
+    static func survivedFull() { arm(false) }
 }
 
 /// 崩溃留痕（耐久版）。

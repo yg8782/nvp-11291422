@@ -1355,6 +1355,10 @@ struct PlayerScreen: View {
     /// 334 的留痕把死点锁在 ui-build-start 之后、ui-build-done 之前的那一下，
     /// 也就是「整棵树一次性建完」这一下；先把手势层这一坨摘出去，看它是不是凶手。
     @State private var layerB = false
+    /// 337：轻量播放页。上一次是被信号打死在「建树」那一段（.ips 里是主线程栈溢出），
+    /// 这一轮就先只挂画面 + 细进度 + 返回键，完整控制条用那颗键手动升上去。
+    /// 开关存在 NVLiteUI 里，跨进程有效；完整版撑过 8 秒才会被收掉。
+    @State private var liteUI: Bool = NVLiteUI.on
     /// 起播那几秒左上角显示构建号：出问题时截个图，一眼就知道装的是哪一版。
     /// 以前连着几轮都在拿旧版的截图推新代码，白折腾。
     @State private var showBuildTag = true
@@ -3088,401 +3092,25 @@ struct PlayerScreen: View {
                                  resolvedURL == nil
                                    ? (isCloudItem ? "取地址中（115）" : "取地址中（别的路）")
                                    : "地址到手，直接建画面")
+        let _ = NVTrace.markOnce("l0-lite-flag", liteUI ? "ui-lite" : "ui-full")
+
+        // 337：以前这一整页是一个 ZStack 里塞十几个 if，编译器给它拼出来的那一个类型
+        // 极深；运行时为了把这个类型「造」出来（instantiateConcreteTypeFromMangledName）
+        // 要递归解析它的名字，直接把主线程 1M 栈吃穿 —— 310 那份 .ips 写的就是这个：
+        // EXC_BAD_ACCESS / KERN_PROTECTION_FAILURE 落在 STACK GUARD，主线程栈溢出。
+        // 所以这版把树切成五块，每块自己擦成 AnyView，顶层只剩五个 AnyView，
+        // 谁都不许再是一个人扛几千层的大类型。
         let treeView = ZStack {
             Color.black.ignoresSafeArea()
 
-            // 没画面时整屏可点：点空白处就把控制条拉回来。
-            // 以前这种情况下画面层和手势层都没建，控制条一收，屏幕上就只剩一张报错卡，
-            // 点哪儿都没反应，只能杀进程才出得来（2026-11-24 实测）。
-            if blankStage {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { showControls() }
-                    .ignoresSafeArea()
-            }
-
-            // ⚠️ 同一时刻只许一条线路在跑：网页播放器（115 浏览器播 / missav 站内播）
-            // 一旦露脸，原生内核这一层直接不渲染 —— 视图一撤，内核就地 shutdown，
-            // 流断开、带宽归零。以前只是把网页叠在上面，底下内核还在接着拉，
-            // 结果同一部片两条线一起跑：双份带宽、还可能双份声音。
-            if let resolvedURL, !show115Web, !showWebFallback {
-                let _ = NVTrace.markOnce("surface-branch", "surface-branch",
-                                         resolvedURL.isFileURL ? "本地片" : "网络流")
-                MPVSurface(url: resolvedURL,
-                           startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
-                           subtitleCandidates: localSubCandidates,
-                           engine: engine,
-                           extraHeaders: liveHeaders,
-                           mode: engine.decodeMode,
-                           captureEmbeddedSub: false,
-                           // 4K 原档：缓存先按省内存档起步，把内存留给解码
-                           lightCache: QualityRank.claim(item.title + " " + item.code) >= 4
-                                      || PlayGuard.slim)
-                    .id("\(sessionID)-\(engine.decodeMode.rawValue)")
-                    .ignoresSafeArea()
-                    // 内核那块画面只负责出图像，不接触摸：触摸全交给上面的手势层。
-                    // 不加这一条时，UIKit 那层会把落在画面上的点击吃掉，
-                    // 表现就是「点了/划了没反应、下方的进度条怎么都出不来」。
-                    .allowsHitTesting(false)
-
-                // 335：手势层这一步以后建（见 .onAppear 里的 ui-l1）。
-                // 它是这一页里最重的一块：双击、单击、上下滑、左右滑、边缘返回全挂在一起，
-                // 一次性跟画面层同时建，就是 334 留痕里「ui-build-start 之后一秒无声」的那一下。
-                if layerB {
-                    PlaybackGestureLayer(engine: engine,
-                                         onSingleTap: { toggleControls() },
-                                         onGestureEnded: { showControls() },
-                                         onEdgeSwipeBack: {
-                                             exitToHome()
-                                         })
-                        .ignoresSafeArea()
-                        .onAppear { NVTrace.markOnce("l1-built", "gesture-built") }
-                }
-
-
-                // 跳转反馈：拖完松手，这里写「跳到 12:34」+ 缓冲百分比，
-                // 到位置了自己消失。以前松手后屏幕一动不动，看着就像拖不动。
-                if engine.state.seeking {
-                    seekHUD
-                }
-
-                // 起播几秒的构建号角标：截图发过来就能确认装的是哪一版，
-                // 不用再靠文案去猜（之前连着两轮都在拿旧版的图推新代码）。
-                if showBuildTag {
-                    Text("夜匣 " + PlayerScreen.buildTag)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.62))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.black.opacity(0.5)))
-                        .padding(.top, 10)
-                        .padding(.leading, 16)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-
-                // 字幕这条路在干嘛，屏幕上常显一行。
-                // 以前找字幕、认厂牌全靠面板里那一行小字，面板一收起屏幕上
-                // 就什么都没有——不出字也看不出卡在哪步（2026-11-22 实测：播到 53 秒
-                // 一条字幕都没有、一个提示也没有）。
-                if let stage = liveStage {
-                    Text(stage)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.black.opacity(0.55)))
-                        .padding(.top, 34)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-            } else if show115Web || showWebFallback {
-                // 网页播放器正在占屏幕：下面那几层（115 / missav 页面）自己会画，
-                // 这里什么都不铺，免得再叠一张「正在换源」的空状态盖到网页上。
-                EmptyView()
-            } else if (renewable || isMissAV) && liveURL == nil && liveError == nil {
-                EmptyStateView(icon: "arrow.triangle.2.circlepath",
-                               title: isMissAV ? "正在从 missav 取播放地址" : "正在换最新播放地址",
-                               detail: isMissAV
-                                 ? "回 missav 的片源页取这一条现用的清单，几秒就好；拿不到就换它的另一个域名。"
-                                 : "现去片源站换一条新签发的流，几秒就好。")
-                    .task { await renewStream() }
-            } else if (renewable || isMissAV) && liveError != nil {
-                liveErrorCard
-            } else if let embedURL {
-                if embedResolved == nil, embedResolving || !embedTried {
-                    EmptyStateView(icon: "wand.and.stars",
-                                   title: "正在解原站播放地址",
-                                   detail: "从原站页里挖真正的高清直链，几秒就好；挖不到就退回网页播。")
-                        .task { await resolveEmbed() }
-                } else {
-                    ZStack(alignment: .bottomLeading) {
-                        WebEmbedView(url: mirrorURL ?? embedURL, subtitleCuesJSON: webSubCues)
-                            .ignoresSafeArea()
-                        embedPill
-                    }
-                    // 网页兜底一露面就去把原站那几台托管站捞出来，
-                    // 「换服务器播」那颗按钮当场能用，不用等用户先点一次解链失败
-                    .task {
-                        if embedMirrors.isEmpty {
-                            embedMirrors = await EmbedResolver.shared.playServers(page: embedURL.absoluteString)
-                        }
-                    }
-                }
-            } else if isCloudItem {
-                if let cloudError {
-                    cloudErrorCard(cloudError)
-                } else {
-                    EmptyStateView(icon: freeFirst ? "play.rectangle.on.rectangle" : "icloud",
-                                   title: freeFirst ? "正在找免登录源" : "正在从 115 取播放地址",
-                                   detail: freeZone
-                                     ? "先在公开源里找同一部，找到就播，不用登 115。"
-                                     : "取到了就自动开播。")
-                        .task {
-                            if cloudURL == nil, !show115Web { await resolveCloud() }
-                        }
-                }
-            } else if chainBusy || chainStep > 0 {
-                EmptyStateView(icon: chainDone ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath",
-                               title: chainDone ? "这几家都没找到能播的" : "正在 115 → missav → 全网 找这部",
-                               detail: chainNote.isEmpty
-                                 ? "站上这条源放不了：先按同一个番号去你 115 库里找，再去 missav，最后去全网免账号站抓（只认 1080 / 4K）。"
-                                 : chainNote,
-                               secondaryTitle: chainDone ? fallbackActionTitle : nil,
-                               secondaryAction: chainDone ? { fallbackActionTap() } : nil,
-                               actionTitle: chainDone ? "再找一次" : nil,
-                               action: chainDone ? { Task { await runFallbackChain(force: true) } } : nil)
-                    .task {
-                        if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
-                    }
+            if liteUI {
+                liteStage()
             } else {
-                EmptyStateView(icon: "exclamationmark.triangle",
-                               title: "这部没有可播的源",
-                               detail: liveError ?? (westDirectOnly
-                                    ? "欧美区只走 115 直链，正在取这条片的直链…"
-                                    : "站上没给它配直链，正在自动按 115 → missav → 全网 找。"),
-                               secondaryTitle: fallbackActionTitle,
-                               secondaryAction: { fallbackActionTap() })
-                    .task {
-                        if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
-                    }
-            }
-
-            if controlsVisible {
-                controls
-                    .transition(.opacity)
-            }
-
-            // 没画面 + 控制条已经收起：左上角常驻一个返回键。
-            // 这一条是这次「停在报错页、点什么都不动、也退不出来」的直接补丁：
-            // 报错卡上的按钮各管各的（有的还会静默落空），但至少得有一条永远走得通的路。
-            if blankStage, !controlsVisible {
-                VStack {
-                    HStack {
-                        Button {
-                            exitToHome()
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 52, height: 52)
-                                .background(Circle().fill(Color.black.opacity(0.62)))
-                                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
-                                .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        Spacer(minLength: 0)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 14)
-                .padding(.leading, 18)
-                .transition(.opacity)
-            }
-
-            // 控制条收起来以后，底部照样留一条进度：随时看得到放到哪一秒，
-            // 点一下或者从底部往上划，完整控制条立刻出来。
-            // （以前全靠单击画面唤出，画面层一吃触摸就彻底找不着进度条了）
-            if !controlsVisible, resolvedURL != nil, engine.state.failed == nil {
-                miniBar
-                    .opacity(miniBarVisible ? 1 : 0)
-                    .allowsHitTesting(miniBarVisible)
-                    .transition(.opacity)
-            }
-
-            if engine.state.buffering {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.4)
-                    .allowsHitTesting(false)
-            }
-
-            if let msg = engine.state.failed {
-                failureCard(msg)
-            }
-
-            if show115Web {
-                ZStack(alignment: .topLeading) {
-                    Cloud115HLSView(pickcode: web115Pick.isEmpty ? item.id : web115Pick,
-                                    title: item.title, subtitleSRT: web115Sub,
-                                    startAt: web115StartAt,
-                                    reloadToken: web115ReloadToken,
-                                    guest: web115Guest,
-                                    onFail: { reason in handle115WebFail(reason) },
-                                    onDiag: { note in
-                                        self.web115DiagNote = note
-                                        if self.web115DiagLog.last != note {
-                                            self.web115DiagLog.append(note)
-                                            if self.web115DiagLog.count > 4 {
-                                                self.web115DiagLog.removeFirst()
-                                            }
-                                        }
-                                    },
-                                    tip: "",
-                                    onProgress: { t, d in
-                                        if d > 1 { self.web115Dur = d }
-                                        // 正在拖的时候别让每秒回报把手指顶回原位
-                                        if !self.web115Scrubbing { self.web115Cur = t }
-                                    },
-                                    altSrc: web115Alt,
-                                    seekToken: web115SeekToken,
-                                    seekTo: web115SeekTo,
-                                    playPauseToken: web115PlayToken,
-                                    onTap: { toggleWeb115Bar() },
-                                    onPaused: { p in
-                                        let wasPaused = self.web115Paused
-                                        self.web115Paused = p
-                                        if p {
-                                            self.showWeb115Bar()
-                                        } else if wasPaused {
-                                            // 从暂停回到播放：控制条开始重新倒计时
-                                            self.scheduleWeb115Hide()
-                                        }
-                                    },
-                                    // 铺满 / 拉伸都走同一条 CSS（cover：等比例放大、溢出裁掉）。
-                                    // 网页这条路没法分辨「铺满」和「拉伸」的细节差别，视觉上就是满屏。
-                                    fillCrop: engine.stretchFill || engine.fillScreen,
-                                    fillTopPct: engine.cropTopPct,
-                                    fillBottomPct: engine.cropBottomPct,
-                                    fillLRPct: engine.cropLRPct,
-                                    fillZoomPct: engine.extraZoomPct,
-                                    onState: { rs, w, h, kind in
-                                        self.web115ReadyState = rs
-                                        self.web115VideoWidth = w
-                                        var s = "readyState \(rs)"
-                                        if w > 0 { s += " · \(w)x\(h)" }
-                                        if !kind.isEmpty { s += " · 放的是\(kind)" }
-                                        self.web115PageState = s
-                                    })
-                        .ignoresSafeArea()
-                    // 网页播时画面归网页管，我们的控制条点不出来，
-                    // 这两个键直接叠在网页上，不然一进网页播就只剩画面、连字幕都开不了
-                    HStack(spacing: 10) {
-                        Button {
-                            exitToHome()
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 25, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 58, height: 58)
-                                .background(Circle().fill(Color.black.opacity(0.6)))
-                                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
-                                .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer(minLength: 0)
-
-                        Button {
-                            showSubPanel = true
-                        } label: {
-                            Image(systemName: "captions.bubble")
-                                .font(.system(size: 19, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 52, height: 52)
-                                .background(Circle().fill(Color.black.opacity(0.6)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.top, 16)
-                    .padding(.horizontal, 20)
-
-                }
-            }
-
-            if showWebFallback, let page = missavWebPageURL {
-                ZStack(alignment: .topLeading) {
-                    WebEmbedView(url: page,
-                                 alternates: missavAlternates(page),
-                                 subtitleCuesJSON: webSubCues,
-                                 onDead: { why in handleWebPageDead(why) })
-                        .ignoresSafeArea()
-                        // 交给 missav 网站播时也别裸看：按番号去中文字幕站拿一条，
-                        // 挂在网页上层，跟着画面进度走
-                        .onAppear { loadMissavWebSubtitle() }
-                    Button {
-                        exitToHome()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 25, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 58, height: 58)
-                            .background(Circle().fill(Color.black.opacity(0.6)))
-                            .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 14)
-                    .padding(.leading, 18)
-                }
-            }
-
-            // 115 网页播时，网页把下面的控制层整个盖住了。
-            // 所以只留这一条叠在网页之上：展开时能暂停、能拖；收起后只留一条细线。
-            if show115Web, !showSubPanel, !showDiagPanel {
-                if web115BarVisible {
-                    webControls
-                        .transition(.opacity)
-                } else {
-                    // 网页这条路的时长是页面里那条 video 自己报的：4K 片子元数据
-                    // 常常要好几秒才读到。以前这里要求 web115Dur > 1 才画这条细线，
-                    // 于是「控制条已经收了、时长还没读到」的那几秒里屏幕上一条进度都没有；
-                    // 等时长真读到了，淡出计时早跑完，它也不会自己回来 —— 看着就是「没进度条」。
-                    // 现在这条细线永远占着位置：时长没读到先显示 --:--，读到了当场补上。
-                    // 而且它自己能点：点一下就把完整控制条拉出来，不用猜画面哪块能点。
-                    web115ThinBar
-                        .opacity(web115ThinVisible ? 1 : 0)
-                        .transition(.opacity)
-                        .allowsHitTesting(web115ThinVisible)
-                }
-            }
-
-            if showDiagPanel {
-                diagPanel
-            }
-
-            if showSubPanel {
-                subtitlePanel
-            }
-
-            // 音轨面板：控制条上那颗「音轨」点开的就是它
-            if showAudioPanel {
-                audioPanel
-            }
-
-            // 画质面板：115 给了几档就列几档，另加一条原档
-            if showQualityPanel {
-                qualityPanel
-            }
-
-            if !shtBarText.isEmpty, !showSubPanel {
-                VStack {
-                    sehuaBar
-                        .padding(.horizontal, 16)
-                        .padding(.top, 60)
-                    Spacer(minLength: 0)
-                }
-                .transition(.opacity)
-            }
-
-            if let toast {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(Capsule().fill(Theme.gold))
-                        .padding(.bottom, 120)
-                    Spacer().frame(height: 0)
-                }
-                .transition(.opacity)
+                l0StageLayer()
+                l0ChromeLayer()
+                l0WebLayer()
+                l0PanelLayer()
+                l0ToastLayer()
             }
         }
 
@@ -3491,6 +3119,509 @@ struct PlayerScreen: View {
         // 有这一笔、没有 ui-build-done = 树建出来了，死在摆上屏/布局那一步。
         let _ = NVTrace.markOnce("l0-end", "ui-l0-end")
         return treeView
+            .task {
+                // 完整版撑过 8 秒才认为「这一套过关」，把上一次留下的轻量旗收掉。
+                // 撑不住（闪退）这行永远走不到，旗就留着，下次进来还是轻量版。
+                guard !liteUI else { return }
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                NVLiteUI.survivedFull()
+                NVTrace.markOnce("full-survived", "ui-full-survived", "完整控制条撑过 8 秒")
+            }
+    }
+
+    // MARK: - 337 分块（每块的类型各自擦掉，见 playContent 上面的说明）
+
+    /// 第 1 块：原生画面层 + 各种占位/报错分支。
+    private func l0StageLayer() -> AnyView {
+        AnyView(ZStack {
+            let _ = NVTrace.markOnce("chunk-stage", "ui-chunk-1")
+    // 没画面时整屏可点：点空白处就把控制条拉回来。
+    // 以前这种情况下画面层和手势层都没建，控制条一收，屏幕上就只剩一张报错卡，
+    // 点哪儿都没反应，只能杀进程才出得来（2026-11-24 实测）。
+    if blankStage {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture { showControls() }
+            .ignoresSafeArea()
+    }
+
+    // ⚠️ 同一时刻只许一条线路在跑：网页播放器（115 浏览器播 / missav 站内播）
+    // 一旦露脸，原生内核这一层直接不渲染 —— 视图一撤，内核就地 shutdown，
+    // 流断开、带宽归零。以前只是把网页叠在上面，底下内核还在接着拉，
+    // 结果同一部片两条线一起跑：双份带宽、还可能双份声音。
+    if let resolvedURL, !show115Web, !showWebFallback {
+        let _ = NVTrace.markOnce("surface-branch", "surface-branch",
+                                 resolvedURL.isFileURL ? "本地片" : "网络流")
+        MPVSurface(url: resolvedURL,
+                   startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
+                   subtitleCandidates: localSubCandidates,
+                   engine: engine,
+                   extraHeaders: liveHeaders,
+                   mode: engine.decodeMode,
+                   captureEmbeddedSub: false,
+                   // 4K 原档：缓存先按省内存档起步，把内存留给解码
+                   lightCache: QualityRank.claim(item.title + " " + item.code) >= 4
+                              || PlayGuard.slim)
+            .id("\(sessionID)-\(engine.decodeMode.rawValue)")
+            .ignoresSafeArea()
+            // 内核那块画面只负责出图像，不接触摸：触摸全交给上面的手势层。
+            // 不加这一条时，UIKit 那层会把落在画面上的点击吃掉，
+            // 表现就是「点了/划了没反应、下方的进度条怎么都出不来」。
+            .allowsHitTesting(false)
+
+        // 335：手势层这一步以后建（见 .onAppear 里的 ui-l1）。
+        // 它是这一页里最重的一块：双击、单击、上下滑、左右滑、边缘返回全挂在一起，
+        // 一次性跟画面层同时建，就是 334 留痕里「ui-build-start 之后一秒无声」的那一下。
+        if layerB {
+            PlaybackGestureLayer(engine: engine,
+                                 onSingleTap: { toggleControls() },
+                                 onGestureEnded: { showControls() },
+                                 onEdgeSwipeBack: {
+                                     exitToHome()
+                                 })
+                .ignoresSafeArea()
+                .onAppear { NVTrace.markOnce("l1-built", "gesture-built") }
+        }
+
+
+        // 跳转反馈：拖完松手，这里写「跳到 12:34」+ 缓冲百分比，
+        // 到位置了自己消失。以前松手后屏幕一动不动，看着就像拖不动。
+        if engine.state.seeking {
+            seekHUD
+        }
+
+        // 起播几秒的构建号角标：截图发过来就能确认装的是哪一版，
+        // 不用再靠文案去猜（之前连着两轮都在拿旧版的图推新代码）。
+        if showBuildTag {
+            Text("夜匣 " + PlayerScreen.buildTag)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.62))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.black.opacity(0.5)))
+                .padding(.top, 10)
+                .padding(.leading, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+
+        // 字幕这条路在干嘛，屏幕上常显一行。
+        // 以前找字幕、认厂牌全靠面板里那一行小字，面板一收起屏幕上
+        // 就什么都没有——不出字也看不出卡在哪步（2026-11-22 实测：播到 53 秒
+        // 一条字幕都没有、一个提示也没有）。
+        if let stage = liveStage {
+            Text(stage)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white.opacity(0.9))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.black.opacity(0.55)))
+                .padding(.top, 34)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    } else if show115Web || showWebFallback {
+        // 网页播放器正在占屏幕：下面那几层（115 / missav 页面）自己会画，
+        // 这里什么都不铺，免得再叠一张「正在换源」的空状态盖到网页上。
+        EmptyView()
+    } else if (renewable || isMissAV) && liveURL == nil && liveError == nil {
+        EmptyStateView(icon: "arrow.triangle.2.circlepath",
+                       title: isMissAV ? "正在从 missav 取播放地址" : "正在换最新播放地址",
+                       detail: isMissAV
+                         ? "回 missav 的片源页取这一条现用的清单，几秒就好；拿不到就换它的另一个域名。"
+                         : "现去片源站换一条新签发的流，几秒就好。")
+            .task { await renewStream() }
+    } else if (renewable || isMissAV) && liveError != nil {
+        liveErrorCard
+    } else if let embedURL {
+        if embedResolved == nil, embedResolving || !embedTried {
+            EmptyStateView(icon: "wand.and.stars",
+                           title: "正在解原站播放地址",
+                           detail: "从原站页里挖真正的高清直链，几秒就好；挖不到就退回网页播。")
+                .task { await resolveEmbed() }
+        } else {
+            ZStack(alignment: .bottomLeading) {
+                WebEmbedView(url: mirrorURL ?? embedURL, subtitleCuesJSON: webSubCues)
+                    .ignoresSafeArea()
+                embedPill
+            }
+            // 网页兜底一露面就去把原站那几台托管站捞出来，
+            // 「换服务器播」那颗按钮当场能用，不用等用户先点一次解链失败
+            .task {
+                if embedMirrors.isEmpty {
+                    embedMirrors = await EmbedResolver.shared.playServers(page: embedURL.absoluteString)
+                }
+            }
+        }
+    } else if isCloudItem {
+        if let cloudError {
+            cloudErrorCard(cloudError)
+        } else {
+            EmptyStateView(icon: freeFirst ? "play.rectangle.on.rectangle" : "icloud",
+                           title: freeFirst ? "正在找免登录源" : "正在从 115 取播放地址",
+                           detail: freeZone
+                             ? "先在公开源里找同一部，找到就播，不用登 115。"
+                             : "取到了就自动开播。")
+                .task {
+                    if cloudURL == nil, !show115Web { await resolveCloud() }
+                }
+        }
+    } else if chainBusy || chainStep > 0 {
+        EmptyStateView(icon: chainDone ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath",
+                       title: chainDone ? "这几家都没找到能播的" : "正在 115 → missav → 全网 找这部",
+                       detail: chainNote.isEmpty
+                         ? "站上这条源放不了：先按同一个番号去你 115 库里找，再去 missav，最后去全网免账号站抓（只认 1080 / 4K）。"
+                         : chainNote,
+                       secondaryTitle: chainDone ? fallbackActionTitle : nil,
+                       secondaryAction: chainDone ? { fallbackActionTap() } : nil,
+                       actionTitle: chainDone ? "再找一次" : nil,
+                       action: chainDone ? { Task { await runFallbackChain(force: true) } } : nil)
+            .task {
+                if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
+            }
+    } else {
+        EmptyStateView(icon: "exclamationmark.triangle",
+                       title: "这部没有可播的源",
+                       detail: liveError ?? (westDirectOnly
+                            ? "欧美区只走 115 直链，正在取这条片的直链…"
+                            : "站上没给它配直链，正在自动按 115 → missav → 全网 找。"),
+                       secondaryTitle: fallbackActionTitle,
+                       secondaryAction: { fallbackActionTap() })
+            .task {
+                if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
+            }
+    }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 第 2 块：控制条 / 常驻返回键 / 底部细进度 / 缓冲圈 / 失败卡。
+    private func l0ChromeLayer() -> AnyView {
+        AnyView(ZStack {
+            let _ = NVTrace.markOnce("chunk-chrome", "ui-chunk-2")
+    if controlsVisible {
+        controls
+            .transition(.opacity)
+    }
+
+    // 没画面 + 控制条已经收起：左上角常驻一个返回键。
+    // 这一条是这次「停在报错页、点什么都不动、也退不出来」的直接补丁：
+    // 报错卡上的按钮各管各的（有的还会静默落空），但至少得有一条永远走得通的路。
+    if blankStage, !controlsVisible {
+        VStack {
+            HStack {
+                Button {
+                    exitToHome()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 52, height: 52)
+                        .background(Circle().fill(Color.black.opacity(0.62)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 14)
+        .padding(.leading, 18)
+        .transition(.opacity)
+    }
+
+    // 控制条收起来以后，底部照样留一条进度：随时看得到放到哪一秒，
+    // 点一下或者从底部往上划，完整控制条立刻出来。
+    // （以前全靠单击画面唤出，画面层一吃触摸就彻底找不着进度条了）
+    if !controlsVisible, resolvedURL != nil, engine.state.failed == nil {
+        miniBar
+            .opacity(miniBarVisible ? 1 : 0)
+            .allowsHitTesting(miniBarVisible)
+            .transition(.opacity)
+    }
+
+    if engine.state.buffering {
+        ProgressView()
+            .tint(.white)
+            .scaleEffect(1.4)
+            .allowsHitTesting(false)
+    }
+
+    if let msg = engine.state.failed {
+        failureCard(msg)
+    }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 第 3 块：网页播放这两条路（115 浏览器播、missav 站内播）。
+    private func l0WebLayer() -> AnyView {
+        AnyView(ZStack {
+            let _ = NVTrace.markOnce("chunk-web", "ui-chunk-3")
+    if show115Web {
+        ZStack(alignment: .topLeading) {
+            Cloud115HLSView(pickcode: web115Pick.isEmpty ? item.id : web115Pick,
+                            title: item.title, subtitleSRT: web115Sub,
+                            startAt: web115StartAt,
+                            reloadToken: web115ReloadToken,
+                            guest: web115Guest,
+                            onFail: { reason in handle115WebFail(reason) },
+                            onDiag: { note in
+                                self.web115DiagNote = note
+                                if self.web115DiagLog.last != note {
+                                    self.web115DiagLog.append(note)
+                                    if self.web115DiagLog.count > 4 {
+                                        self.web115DiagLog.removeFirst()
+                                    }
+                                }
+                            },
+                            tip: "",
+                            onProgress: { t, d in
+                                if d > 1 { self.web115Dur = d }
+                                // 正在拖的时候别让每秒回报把手指顶回原位
+                                if !self.web115Scrubbing { self.web115Cur = t }
+                            },
+                            altSrc: web115Alt,
+                            seekToken: web115SeekToken,
+                            seekTo: web115SeekTo,
+                            playPauseToken: web115PlayToken,
+                            onTap: { toggleWeb115Bar() },
+                            onPaused: { p in
+                                let wasPaused = self.web115Paused
+                                self.web115Paused = p
+                                if p {
+                                    self.showWeb115Bar()
+                                } else if wasPaused {
+                                    // 从暂停回到播放：控制条开始重新倒计时
+                                    self.scheduleWeb115Hide()
+                                }
+                            },
+                            // 铺满 / 拉伸都走同一条 CSS（cover：等比例放大、溢出裁掉）。
+                            // 网页这条路没法分辨「铺满」和「拉伸」的细节差别，视觉上就是满屏。
+                            fillCrop: engine.stretchFill || engine.fillScreen,
+                            fillTopPct: engine.cropTopPct,
+                            fillBottomPct: engine.cropBottomPct,
+                            fillLRPct: engine.cropLRPct,
+                            fillZoomPct: engine.extraZoomPct,
+                            onState: { rs, w, h, kind in
+                                self.web115ReadyState = rs
+                                self.web115VideoWidth = w
+                                var s = "readyState \(rs)"
+                                if w > 0 { s += " · \(w)x\(h)" }
+                                if !kind.isEmpty { s += " · 放的是\(kind)" }
+                                self.web115PageState = s
+                            })
+                .ignoresSafeArea()
+            // 网页播时画面归网页管，我们的控制条点不出来，
+            // 这两个键直接叠在网页上，不然一进网页播就只剩画面、连字幕都开不了
+            HStack(spacing: 10) {
+                Button {
+                    exitToHome()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 25, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 58, height: 58)
+                        .background(Circle().fill(Color.black.opacity(0.6)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+
+                Button {
+                    showSubPanel = true
+                } label: {
+                    Image(systemName: "captions.bubble")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 52, height: 52)
+                        .background(Circle().fill(Color.black.opacity(0.6)))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 16)
+            .padding(.horizontal, 20)
+
+        }
+    }
+
+    if showWebFallback, let page = missavWebPageURL {
+        ZStack(alignment: .topLeading) {
+            WebEmbedView(url: page,
+                         alternates: missavAlternates(page),
+                         subtitleCuesJSON: webSubCues,
+                         onDead: { why in handleWebPageDead(why) })
+                .ignoresSafeArea()
+                // 交给 missav 网站播时也别裸看：按番号去中文字幕站拿一条，
+                // 挂在网页上层，跟着画面进度走
+                .onAppear { loadMissavWebSubtitle() }
+            Button {
+                exitToHome()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 25, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 58, height: 58)
+                    .background(Circle().fill(Color.black.opacity(0.6)))
+                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 14)
+            .padding(.leading, 18)
+        }
+    }
+
+    // 115 网页播时，网页把下面的控制层整个盖住了。
+    // 所以只留这一条叠在网页之上：展开时能暂停、能拖；收起后只留一条细线。
+    if show115Web, !showSubPanel, !showDiagPanel {
+        if web115BarVisible {
+            webControls
+                .transition(.opacity)
+        } else {
+            // 网页这条路的时长是页面里那条 video 自己报的：4K 片子元数据
+            // 常常要好几秒才读到。以前这里要求 web115Dur > 1 才画这条细线，
+            // 于是「控制条已经收了、时长还没读到」的那几秒里屏幕上一条进度都没有；
+            // 等时长真读到了，淡出计时早跑完，它也不会自己回来 —— 看着就是「没进度条」。
+            // 现在这条细线永远占着位置：时长没读到先显示 --:--，读到了当场补上。
+            // 而且它自己能点：点一下就把完整控制条拉出来，不用猜画面哪块能点。
+            web115ThinBar
+                .opacity(web115ThinVisible ? 1 : 0)
+                .transition(.opacity)
+                .allowsHitTesting(web115ThinVisible)
+        }
+    }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 第 4 块：诊断 / 字幕 / 音轨 / 画质面板 + 色花堂那条横条。
+    private func l0PanelLayer() -> AnyView {
+        AnyView(ZStack {
+            let _ = NVTrace.markOnce("chunk-panel", "ui-chunk-4")
+    if showDiagPanel {
+        diagPanel
+    }
+
+    if showSubPanel {
+        subtitlePanel
+    }
+
+    // 音轨面板：控制条上那颗「音轨」点开的就是它
+    if showAudioPanel {
+        audioPanel
+    }
+
+    // 画质面板：115 给了几档就列几档，另加一条原档
+    if showQualityPanel {
+        qualityPanel
+    }
+
+    if !shtBarText.isEmpty, !showSubPanel {
+        VStack {
+            sehuaBar
+                .padding(.horizontal, 16)
+                .padding(.top, 60)
+            Spacer(minLength: 0)
+        }
+        .transition(.opacity)
+    }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 第 5 块：toast。
+    private func l0ToastLayer() -> AnyView {
+        AnyView(ZStack {
+            let _ = NVTrace.markOnce("chunk-toast", "ui-chunk-5")
+    if let toast {
+        VStack {
+            Spacer()
+            Text(toast)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.black)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Capsule().fill(Theme.gold))
+                .padding(.bottom, 120)
+            Spacer().frame(height: 0)
+        }
+        .transition(.opacity)
+    }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 轻量播放页（337 保底）：只有画面 + 底部细进度 + 返回键 + 一颗「载入完整控制条」。
+    /// 上一次是被信号打死在建树那一段，这一轮就先上这一套 —— 先让片能看，
+    /// 完整控制条从那颗键手动升上去，升上去还撑不过 8 秒，下次进来还是这一套。
+    private func liteStage() -> AnyView {
+        AnyView(ZStack {
+            if let resolvedURL, !show115Web, !showWebFallback {
+                MPVSurface(url: resolvedURL,
+                           startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
+                           subtitleCandidates: localSubCandidates,
+                           engine: engine,
+                           extraHeaders: liveHeaders,
+                           mode: engine.decodeMode,
+                           captureEmbeddedSub: false,
+                           lightCache: true)
+                    .id("\(sessionID)-\(engine.decodeMode.rawValue)")
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+
+            if let msg = engine.state.failed {
+                failureCard(msg)
+            }
+
+            VStack {
+                HStack {
+                    Button {
+                        exitToHome()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 52, height: 52)
+                            .background(Circle().fill(Color.black.opacity(0.62)))
+                            .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 14)
+            .padding(.leading, 18)
+
+            VStack {
+                Spacer(minLength: 0)
+                miniBar
+                    .allowsHitTesting(false)
+                HStack {
+                    Button {
+                        NVTrace.mark("lite-escalate", "手动升完整控制条")
+                        liteUI = false
+                    } label: {
+                        Text("轻量模式 · 载入完整控制条")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(Theme.gold.opacity(0.92)))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 14)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity))
     }
 
     var body: some View {
