@@ -368,12 +368,17 @@ enum MagnetParse {
 
     private static func rank(_ h: MagnetHit) -> Int {
         var r = 0
-        if h.is4K { r += 100 }
+        // 标着 4K、体积却不像 4K 的（几百兆的 90 分钟片），别让它挤掉真的好种子：
+        // 只给 60 分，排在「真 4K」后面，也排在体积正常的 1080 后面看体积说话。
+        if h.is4K && credible4K(h) { r += 100 }
+        else if h.is4K { r += 60 }
         else if h.quality == "1080P" { r += 50 }
         r += min(30, h.sizeText.count)
         // 同一部片有好几个种子时，体积大的通常才是真高清
         let gb = bytes(h.sizeText) / 1_073_741_824
         r += Int(min(40, gb * 4))
+        // 同片同画质时，明显更小的那个就是转码/压缩版，往下压
+        if gb > 0 && gb < 2 { r -= 10 }
         return r
     }
 

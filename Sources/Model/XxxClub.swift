@@ -1029,11 +1029,20 @@ final class XxxClub: ObservableObject {
 
     /// 两个种子留谁：能播的 > 正在离线的 > 还没动的 > 判过失败的；同档再看画质、体积。
     /// 末位用 hash 比大小兜底，保证同一批数据来回算结果一致，不会跳来跳去。
+    /// 「标着 4K 但体积不像 4K」的一律不算数：612MB 的 90 分钟片子就是 480p。
+    /// 体积没给的（站上不写）按标签信它，下完再拿 115 报的宽高核。
+    static func real4K(_ r: Record) -> Bool {
+        guard r.quality == "4K" else { return false }
+        if MagnetParse.saysLowQuality(r.title) { return false }
+        let b = MagnetParse.bytes(r.size)
+        return b == 0 || b >= StudioWeekly.min4KBytes
+    }
+
     static func better(_ a: Record, _ b: Record) -> Bool {
         let sa = statusRank(a), sb = statusRank(b)
         if sa != sb { return sa > sb }
-        let qa = a.quality == "4K" ? 1 : 0
-        let qb = b.quality == "4K" ? 1 : 0
+        let qa = real4K(a) ? 1 : 0
+        let qb = real4K(b) ? 1 : 0
         if qa != qb { return qa > qb }
         let va = gigaBytes(a.size), vb = gigaBytes(b.size)
         if abs(va - vb) > 0.01 { return va > vb }
@@ -1872,6 +1881,17 @@ final class XxxClub: ObservableObject {
             records[idx].fname = n
         } else if (records[idx].fname ?? "").isEmpty {
             records[idx].fname = name
+        }
+        // 下完拿 115 报的真实宽高核一遍：站上标着 4K、种子本身是 480p 的，
+        // 以前会一路挂着「4K」标签，点开才发现糊成一团。
+        if let m = await Cloud115.shared.videoMeta(pickcode: pc), m.height > 0 {
+            let real = m.res.isEmpty ? "标清" : m.res
+            if real == "4K" {
+                records[idx].quality = "4K"
+            } else {
+                records[idx].quality = real
+                records[idx].note = "115 报的是 \(m.width)×\(m.height)（\(real)），不是 4K —— 站上这条种子本身就是低画质"
+            }
         }
         return true
     }
