@@ -255,9 +255,16 @@ final class XxxClub: ObservableObject {
         rebuildCards()
     }
 
-    /// 只落盘、不重算卡片（初始化里用，那时卡片刚建过一遍）
+    /// 只落盘、不重算卡片（初始化里用，那时卡片刚建过一遍）。
+    ///
+    /// 只存「有状态的」那几条（提交过 / 在离线 / 可播 / 点过想看的）。
+    /// 片单本身有服务器那份索引兜底，没必要把两千多条目录塞进偏好设置 ——
+    /// 两千多条 ≈ 1.7MB，每次都整份重写，老 iPad 上会卡一下。
     private func persist() {
-        if let d = try? JSONEncoder().encode(records) {
+        let keep = records.filter {
+            $0.status != 0 || $0.wanted || !$0.fileID.isEmpty || $0.submittedAt > 0
+        }
+        if let d = try? JSONEncoder().encode(keep) {
             UserDefaults.standard.set(d, forKey: Key.records)
         }
     }
@@ -1225,6 +1232,16 @@ final class XxxClub: ObservableObject {
 
     /// 进页面顺手调一次：有缓存先上屏，超过 6 小时就后台更新。
     func refreshFeedIfStale() async {
+        // 先把上次落盘那份读上来：磁盘里只存「有状态的几条」，
+        // 目录本身在这里补回来，不然进页面会先看到一面空墙。
+        if records.count < 80 {
+            let c = XxxClubFeed.cachedItems()
+            if !c.isEmpty {
+                ingest(c)
+                feedCount = c.count
+                feedNote = "索引 \(c.count) 部（上次那份）"
+            }
+        }
         if Date().timeIntervalSince1970 - Self.feedAt < 6 * 3600 { return }
         await refreshFeed(force: false)
     }

@@ -99,6 +99,9 @@ enum XxxClubFeed {
         }
     }
 
+    /// 上次落盘那份（进页面先上屏用，不等网络）。
+    static func cachedItems() -> [XxxClubFeedItem] { cached() }
+
     private static func cached() -> [XxxClubFeedItem] {
         guard let f = cacheFile, let d = try? Data(contentsOf: f),
               let env = try? JSONDecoder().decode(Envelope.self, from: d) else { return [] }
