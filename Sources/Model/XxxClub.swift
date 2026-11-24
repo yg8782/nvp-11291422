@@ -1463,12 +1463,30 @@ final class XxxClub: ObservableObject {
         // 每个候选域名这趟都留下了什么：抓空时原样报给用户，不再只给一句「站点没给片」
         var notes: [String] = []
 
-        for base in MagnetSites.list(from: StudioWeekly.siteRaw) {
+        // 先探一下哪个域名这一刻能连上：能连的排前面，省得为一个连不上的域名白等几分钟。
+        let bases = await MagnetSites.reachableFirst(MagnetSites.list(from: StudioWeekly.siteRaw))
+        // 自动过验证这件事，一趟抓片只做一次，免得卡在验证上死循环
+        var didAutoVerify = false
+        for base in bases {
             let host = URL(string: base)?.host ?? base
-            let crawler = MagnetCrawler()
+            var crawler = MagnetCrawler()
             crawler.onPhase = { [weak self] s in self?.phase = s }
             hits = await crawler.browse(base: base, paths: paths,
                                         maxDetail: Self.perRun, budget: 175)
+            // 撞上要真点一下的验证页：直接把验证页摆出来，过完自动接着抓这一站
+            if hits.isEmpty, crawler.hitChallenge, SiteChallenge.autoVerify, !didAutoVerify {
+                didAutoVerify = true
+                let before = SiteChallenge.shared.verifiedAt
+                SiteChallenge.shared.requestVerify()
+                phase = "等你在验证页上点一下…"
+                if await Self.waitVerified(since: before, timeout: 180) {
+                    phase = "验证过了，接着抓…"
+                    crawler = MagnetCrawler()
+                    crawler.onPhase = { [weak self] s in self?.phase = s }
+                    hits = await crawler.browse(base: base, paths: paths,
+                                                maxDetail: Self.perRun, budget: 175)
+                }
+            }
             if !hits.isEmpty {
                 usedHost = host
                 break
@@ -1569,6 +1587,16 @@ final class XxxClub: ObservableObject {
                 lastNote = "抓到 \(hits.count) 部，新增 \(added) 部"
             }
         }
+    }
+
+    /// 等用户在验证页上过完（`verifiedAt` 变了就算过完）。超时就当没等到。
+    private static func waitVerified(since: Double, timeout: Double) async -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if SiteChallenge.shared.verifiedAt > since { return true }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return SiteChallenge.shared.verifiedAt > since
     }
 
     /// 站点体检：不抓片，只把每个候选域名的首页和两个列表页各打开一次，看它们给什么。

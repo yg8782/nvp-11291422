@@ -20,6 +20,8 @@ struct SiteVerifyView: View {
     @State private var reloadToken = 0
     @State private var hint = "等它自己跳过去；要你点「确认」就点一下"
     @State private var passed = false
+    /// 撞上验证时要不要自动弹出来（默认开）
+    @State private var autoPop = SiteChallenge.autoVerify
 
     private var host: String { SiteChallenge.base(base) }
 
@@ -68,6 +70,17 @@ struct SiteVerifyView: View {
 
                 SiteVerifyWeb(initial: startURL, reloadToken: reloadToken)
                     .background(Color.white)
+
+                // 以后所有站都用这一套：撞上验证就自动弹这一页，过完自动接着抓
+                Toggle(isOn: $autoPop) {
+                    Text("撞上验证时自动弹出来（不用再去点顶栏）")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim)
+                }
+                .toggleStyle(SwitchToggleStyle(tint: Theme.gold))
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .onChange(of: autoPop) { v in SiteChallenge.autoVerify = v }
 
                 HStack(spacing: 12) {
                     Button {

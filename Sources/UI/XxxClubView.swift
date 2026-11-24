@@ -53,6 +53,10 @@ struct XxxClubView: View {
                 if ok { ToastHub.shared.show("验证过了，接着抓片") }
             }
         }
+        // 抓取那边一撞上验证页，就把这一页自动摆出来（不用再自己去点顶栏那颗按钮）
+        .onChange(of: gate.verifyRequest) { _ in
+            if !showVerify { showVerify = true }
+        }
         .alert("没下成", isPresented: Binding(
             get: { failure != nil },
             set: { if !$0 { failure = nil } }

@@ -34,6 +34,29 @@ final class SiteChallenge: ObservableObject {
     /// 这次抓取撞上挑战页了 —— 界面据此把「过验证」摆得明显一点
     @Published var challengeSeen = false
 
+    /// 抓取那边要求「现在就把验证页摆出来」：每要求一次 +1，界面据此弹一次。
+    ///
+    /// 以前只把顶栏那颗按钮点亮，得用户自己看见、自己点；现在撞上就直接弹，
+    /// 过完自动接着抓，不用回头再点一次「更新片单」。
+    @Published var verifyRequest = 0
+
+    func requestVerify() {
+        markChallenge()
+        verifyRequest += 1
+    }
+
+    private static let autoKey = "nv.site.autoVerify"
+
+    /// 撞上验证页要不要自动弹出来（默认开）。关掉就退回「只亮顶栏那颗按钮」。
+    static var autoVerify: Bool {
+        get {
+            let d = UserDefaults.standard
+            if d.object(forKey: autoKey) == nil { return true }
+            return d.bool(forKey: autoKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: autoKey) }
+    }
+
     /// 伪装成「这一页在前台、看得见」。挑战页会读这几个值，
     /// 读出来是 hidden 就直接摆一张图给你，连脚本都不跑。
     private static let stealthJS = """

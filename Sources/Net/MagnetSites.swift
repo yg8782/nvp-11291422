@@ -19,6 +19,36 @@ enum MagnetSites {
     /// 地址列表。按顺序试，第一个能出片的就是这次的源。
     static var mirrors: [String] { SiteConfig.values("xxxclub.hosts") }
 
+    /// 按「这一刻哪个域名真能连上」排个序，能连的先试。
+    ///
+    /// 为什么要这一步：被网络层面挡掉（或者已经不解析）的域名，硬抓要白等好几分钟
+    /// 才轮到下一个。先并发探一遍（每个就几秒、只取 1KB），把能连的排前面，
+    /// 一次抓片的等待就短得多，也不用为了某一个域名去挂梯子。
+    ///
+    /// 判据来自 `SiteConfig.probeOne`：通/慢 → 最前；被挡（403 挑战页）→ 次之，
+    /// 这种在 App 里能靠过验证解决；站有问题（5xx）/ 不通 / 超时 → 排到最后。
+    static func reachableFirst(_ bases: [String]) async -> [String] {
+        let list = bases
+        guard list.count > 1 else { return list }
+        var rank = [Int](repeating: 8, count: list.count)
+        await withTaskGroup(of: (Int, Int).self) { group in
+            for (i, b) in list.enumerated() {
+                group.addTask {
+                    let (state, _, _) = await SiteConfig.probeOne(b)
+                    switch state {
+                    case "通", "慢":  return (i, 1)
+                    case "被挡":      return (i, 2)
+                    case "站有问题":  return (i, 4)
+                    default:          return (i, 8)
+                    }
+                }
+            }
+            for await (i, r) in group { rank[i] = r }
+        }
+        let pairs = zip(list, rank).map { (base: $0.0, rank: $0.1) }
+        return pairs.sorted { a, b in a.rank == b.rank ? false : a.rank < b.rank }.map { $0.base }
+    }
+
     /// 站上 4K 分类在页面上的写法（只用于显示；URL 里那一段是编号 4，
     /// 在 MagnetCrawler 的搜索模板里，那种改了要动代码，不放进可改配置里装作能改）。
     static let uhdCategory = "2160p/UHD/4K"

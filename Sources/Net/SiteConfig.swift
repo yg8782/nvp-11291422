@@ -465,7 +465,7 @@ enum SiteConfig {
         return last
     }
 
-    private static func probeOne(_ raw: String) async -> (String, String, Int) {
+    static func probeOne(_ raw: String) async -> (String, String, Int) {
         let t0 = Date()
         guard let u = URL(string: raw) else { return ("地址不合法", raw, 0) }
 
