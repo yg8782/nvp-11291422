@@ -1185,26 +1185,7 @@ struct SettingsView: View {
                         }
 
                         section("崩溃留痕") {
-                            Text(NVTrace.lastLine)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(Theme.text.opacity(0.9))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("点卡片、开详情、起播这几步都会各记一笔。上一回要是被系统直接收掉，这里就写着停在哪一步；点下面复制，发我就能对。")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(Theme.dim.opacity(0.85))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 14) {
-                                smallButton("复制留痕") {
-                                    copyToPasteboard(NVTrace.report(), "留痕已复制")
-                                }
-                                Spacer(minLength: 0)
-                                if !copiedNote.isEmpty {
-                                    Text(copiedNote)
-                                        .font(.system(size: 11))
-                                        .foregroundColor(Theme.gold.opacity(0.85))
-                                }
-                            }
+                            NVTraceCard()
                         }
 
                         Color.clear.frame(height: 30)
@@ -1469,6 +1450,45 @@ struct SettingsView: View {
 
 /// 设置页里的「成人语言库」卡片。
 /// 设置页用的封面统计快照（两秒一取，避免补图时整页跟着重算）
+/// 崩溃留痕卡片。单独成一个视图，不塞进设置页主 body：
+/// 主 body 里的表达式已经很长了，再往里加几层 HStack / Text，
+/// 编译器就会在类型推断上打转（上一版就是这么超时的）。
+private struct NVTraceCard: View {
+    @State private var copied = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(NVTrace.lastLine)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Theme.text.opacity(0.9))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("点卡片、开详情、起播各记一笔。上一回要是被系统直接收掉，这里就写着停在哪一步；复制发我就能对。")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 14) {
+                Button {
+                    UIPasteboard.general.string = NVTrace.report()
+                    copied = "已复制"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { copied = "" }
+                } label: {
+                    Text("复制留痕")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.gold.opacity(0.92))
+                }
+                .buttonStyle(.plain)
+                if !copied.isEmpty {
+                    Text(copied)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.gold.opacity(0.85))
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
 struct CoverSnapshot: Equatable {
     var installed: Int = 0
     var tryCount: Int = 0
