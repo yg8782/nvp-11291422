@@ -436,23 +436,41 @@ final class JavZimaCrawler {
 
     private func load(_ url: URL, timeout: Double) async -> Bool {
         let w = ensureWeb()
-        w.stopLoading()
+        if w.isLoading { w.stopLoading() }
         w.load(URLRequest(url: url, timeoutInterval: timeout))
         let end = Date().addingTimeInterval(timeout)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return false }
-            guard let s = await jsString("document.readyState + '|' + (document.title || '')", timeout: 5) else { continue }
-            if s.hasPrefix("complete") {
-                // 人机校验/跳转中转页：等它自己过
-                if s.contains("Just a moment") || s.contains("请稍候") || s.contains("Attention Required") {
-                    continue
-                }
-                return true
+            guard let s = await jsString(Self.pageStateJS, timeout: 5) else { continue }
+            let f = s.components(separatedBy: "\u{1}")
+            guard f.count >= 3, f[0].lowercased() == "complete" else { continue }
+            // about:blank（容器刚建出来就是它）不算：它本来就是 complete，
+            // 以前只看 readyState，于是空白页被当成「加载完成」，读出来全是空的。
+            let href = f[1]
+            let title = f[2]
+            guard href.lowercased().hasPrefix("http") else { continue }
+            // 同站、或者这一页已经有标题：都说明真渲染到东西了
+            let sameHost = SiteChallenge.base(URL(string: href)?.host ?? "")
+                == SiteChallenge.base(url.host ?? "")
+            guard sameHost || !title.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            // 人机校验/跳转中转页：等它自己过
+            if title.contains("Just a moment") || title.contains("请稍候") || title.contains("Attention Required") {
+                continue
             }
+            return true
         }
         return false
     }
+
+    /// 这一页此刻：加载到哪一步、实际停在哪个地址、标题是什么（U+0001 分隔）
+    private static let pageStateJS = """
+    (function(){
+      var h='';try{h=String(location.href||'')}catch(e){}
+      var t='';try{t=String(document.title||'')}catch(e){}
+      return String(document.readyState||'') + '\\u0001' + h + '\\u0001' + t;
+    })()
+    """
 
     private func jsString(_ js: String, timeout: Double = 20) async -> String? {
         let w = ensureWeb()

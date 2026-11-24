@@ -458,11 +458,42 @@ private final class CrawlNavWatcher: NSObject, WKNavigationDelegate {
     var status: Int?
     var failure: String?
     var finalURL: String?
+    /// 页面最后真的停在哪个地址（didFinish 那一刻）
+    private(set) var documentURL: String?
 
-    func reset() {
+    /// 这一趟是哪个导航。换页时 stopLoading 会把上一趟掐掉，内核回一个 -999，
+    /// 那个回调属于上一趟，不能记到这一页头上（以前就是这么串的：
+    /// 报告里每一行都「没连上（-999）」，其实是上一页被自己停掉）。
+    private var current: WKNavigation?
+    private var expectHost = ""
+    /// 这一趟加载完了
+    private(set) var finished = false
+    /// 这一趟真的开始渲染了（内核报 didCommit）。
+    /// 只有它变成 true，页面上读到的东西才是「这一页」的，不是上一页的。
+    private(set) var committed = false
+    /// 这一趟是真失败（被取消不算）
+    private(set) var hardFailed = false
+    private var failureWasCancel = false
+
+    /// 开始一趟新的导航，之后只认这一趟的回调。
+    func arm(_ navigation: WKNavigation?, host: String?) {
+        current = navigation
+        expectHost = SiteChallenge.base(host ?? "")
         status = nil
         failure = nil
         finalURL = nil
+        documentURL = nil
+        finished = false
+        committed = false
+        hardFailed = false
+        failureWasCancel = false
+    }
+
+    /// 页面已经读到内容了，把「被取消」这种假失败擦掉，别写进报告。
+    func clearCancel() {
+        guard failureWasCancel else { return }
+        failure = nil
+        failureWasCancel = false
     }
 
     func webView(_ webView: WKWebView,
@@ -475,13 +506,42 @@ private final class CrawlNavWatcher: NSObject, WKNavigationDelegate {
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // 这一页开始出内容了。换页时上一趟的 didCommit 早发生过了，
+        // 这里按导航身份认，只认这一趟。
+        if navigation === current { committed = true }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        documentURL = webView.url?.absoluteString
+        if navigation === current {
+            finished = true
+            return
+        }
+        // 站点自己又跳了一层（JS 重定向 / meta refresh），内核会换一个新的导航对象。
+        // 只要还停在这个站上，就照样算这一趟加载完了。
+        if let d = documentURL, !expectHost.isEmpty,
+           SiteChallenge.base(URL(string: d)?.host ?? "") == expectHost {
+            finished = true
+        }
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
-        failure = (error as NSError).localizedDescription
+        note(error, navigation)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        failure = (error as NSError).localizedDescription
+        note(error, navigation)
+    }
+
+    private func note(_ error: Error, _ navigation: WKNavigation?) {
+        guard navigation === current else { return }
+        let e = error as NSError
+        failure = e.localizedDescription
+        // -999 ＝ 被我们自己停掉；102 ＝ 被站点自己的跳转打断。都不算这一页打不开。
+        failureWasCancel = (e.code == NSURLErrorCancelled || e.code == 102)
+        if !failureWasCancel { hardFailed = true }
     }
 }
 
@@ -495,6 +555,8 @@ final class MagnetCrawler {
     private var web: WKWebView?
     private let nav = CrawlNavWatcher()
     private var deadline = Date()
+    /// 这一趟 load 要去的是哪个站（体检报告里用来判断「被领到别处去了」）
+    private var navHost: String?
     private(set) var note = ""
     /// 这一趟每打开一个页面，页面本身到底长什么样（标题、有没有条目、是不是错误页）。
     ///
@@ -793,7 +855,7 @@ final class MagnetCrawler {
     ///
     /// 只读页面自己写的东西，不猜：错误页会写着「error code: 520」，
     /// Cloudflare 挑战页写着「Just a moment」，停了域名的页会写「domain ... for sale」。
-    private func snapshot() async -> String {
+    private func snapshot(withLead: Bool = true) async -> String {
         let js = """
         (function(){
           var t=(document.title||'').replace(/\\s+/g,' ').trim();
@@ -801,39 +863,48 @@ final class MagnetCrawler {
           var n=document.querySelectorAll('a[href*="/torrents/details/"]').length;
           var m=document.querySelectorAll('a[href^="magnet:"]').length;
           var g=document.querySelectorAll('a[href*="details"],a[href*="torrent"],a[href*="/t/"],a[href$=".html"]').length;
-          return JSON.stringify([t,b.slice(0,150),n,m,g]);
+          var h='';try{h=String(location.href||'')}catch(e){}
+          return JSON.stringify([t,b.slice(0,150),n,m,g,h]);
         })()
         """
         guard let raw = await jsString(js, timeout: 8),
               let d = raw.data(using: .utf8),
               let a = (try? JSONSerialization.jsonObject(with: d)) as? [Any] else {
-            return "页面读不出内容"
+            return withLead ? "页面读不出内容" : ""
         }
         let title = (a.count > 0 ? (a[0] as? String) ?? "" : "")
         let body = (a.count > 1 ? (a[1] as? String) ?? "" : "")
         let links = (a.count > 2 ? ((a[2] as? NSNumber)?.intValue ?? 0) : 0)
         let mags = (a.count > 3 ? ((a[3] as? NSNumber)?.intValue ?? 0) : 0)
         let loose = (a.count > 4 ? ((a[4] as? NSNumber)?.intValue ?? 0) : 0)
+        let href = (a.count > 5 ? (a[5] as? String) ?? "" : "")
         var s = ""
         // 先报状态码：站挂了自己回 5xx 的时候，页面是空的，只有这一行说得清是谁的问题。
-        if let st = nav.status {
-            s += "HTTP \(st)"
-            if st >= 500 {
-                s += " · 源站故障（站点自己挂了，不是你的网络、也不是被挡）"
-            } else if st == 403 || st == 429 {
-                s += " · 被挡（机房 IP / 地区限制，换网络再试）"
+        if withLead {
+            if let st = nav.status {
+                s += "HTTP \(st)"
+                if st >= 500 {
+                    s += " · 源站故障（站点自己挂了，不是你的网络、也不是被挡）"
+                } else if st == 403 || st == 429 {
+                    s += " · 被挡（机房 IP / 地区限制，换网络再试）"
+                }
+                s += " · "
+            } else if let f = nav.failure, !f.isEmpty {
+                s += "没连上（\(String(f.prefix(34)))） · "
             }
-            s += " · "
-        } else if let f = nav.failure, !f.isEmpty {
-            s += "没连上（\(String(f.prefix(34)))） · "
         }
         s += "标题「\(title.isEmpty ? "(空)" : String(title.prefix(40)))」· 详情链接 \(links) 条 · 磁力 \(mags) · 疑似条目 \(loose)"
+        // 实际停的地址和要的不一样（被领到别的站/别的页面），照实写出来
+        if withLead, !href.isEmpty, let h = URL(string: href)?.host, let want = navHost,
+           SiteChallenge.base(h) != SiteChallenge.base(want) {
+            s += " · 实际停在「\(SiteChallenge.base(h))」"
+        }
         let low = body.lowercased()
         if let r = body.range(of: "error code", options: .caseInsensitive) {
             s += " · 页面写着「\(String(body[r.lowerBound...]).prefix(22))」"
         } else if low.contains("just a moment") || body.contains("请稍候")
                     || low.contains("checking your browser") || low.contains("cf-chl") {
-            s += " · 卡在验证页（Cloudflare）"
+            s += " · 卡在验证页，点顶上「过验证」过一次再来"
         } else if links == 0, mags == 0, !body.isEmpty {
             s += " · 页面正文「\(String(body.prefix(40)))」"
         } else if links == 0, mags == 0, (nav.status ?? 200) >= 400 {
@@ -871,7 +942,16 @@ final class MagnetCrawler {
             if await load(url, timeout: step(18)) {
                 out.append("列表 \(path)：" + (await snapshot()))
             } else {
-                out.append("列表 \(path)：没打开（超时 / 被挡）")
+                // 没打开也别只留一句「没打开」：能读到什么就读什么出来
+                var line = "列表 \(path)：没打开"
+                if hitChallenge {
+                    line += " · 停在人机验证页，点顶上「过验证」过一次再来"
+                } else if let f = nav.failure, !f.isEmpty {
+                    line += "（\(String(f.prefix(30)))）"
+                }
+                let extra = await snapshot(withLead: false)
+                if !extra.isEmpty { line += " · " + extra }
+                out.append(line)
             }
         }
         return out
@@ -907,8 +987,16 @@ final class MagnetCrawler {
             guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { continue }
             say("翻列表：\(path)…")
             let opened = await load(url, timeout: step(18))
-            pageNotes.append("列表 \(path)：\(opened ? "" : "没打开 · ")")
-            pageNotes[pageNotes.count - 1] += await snapshot()
+            var line = "列表 \(path)："
+            if !opened {
+                if hitChallenge {
+                    line += "停在人机验证页 · "
+                } else if let f = nav.failure, !f.isEmpty {
+                    line += "没打开（\(String(f.prefix(30)))）· "
+                }
+            }
+            line += await snapshot(withLead: opened)
+            pageNotes.append(line)
             guard opened else { continue }
 
             // 一：列表页直接给磁力
@@ -1275,29 +1363,64 @@ final class MagnetCrawler {
 
     private func load(_ url: URL, timeout: Double) async -> Bool {
         let w = ensureWeb()
-        w.stopLoading()
-        nav.reset()
-        w.load(URLRequest(url: url, timeoutInterval: timeout))
+        if w.isLoading { w.stopLoading() }
+        navHost = url.host
+        nav.arm(w.load(URLRequest(url: url, timeoutInterval: timeout)), host: url.host)
+        let began = Date()
         var end = Date().addingTimeInterval(timeout)
         var extended = false
         while Date() < end {
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             if Task.isCancelled { return false }
-            guard let s = await jsString("document.readyState + '|' + (document.title || '')", timeout: 5) else { continue }
-            if s.hasPrefix("complete") {
-                if Self.isChallenge(s) {
-                    // 撞上人机验证：多半在自动算，再多给一轮时间。
-                    noteChallenge()
-                    if !extended {
-                        extended = true
-                        end = Date().addingTimeInterval(14)
-                    }
+            if nav.hardFailed { return false }
+            guard let raw = await jsString(Self.stateJS, timeout: 5) else { continue }
+            let f = raw.components(separatedBy: "\u{1}")
+            guard f.count >= 3 else { continue }
+            let ready = f[0].lowercased()
+            let href = f[1]
+            let title = f[2]
+            // 还停在 about:blank（网页容器刚建出来那一刻就是它）：
+            // 这一趟根本没提交，接着等 —— 以前这里被当成「加载完成」，
+            // 结果整页读出来是空的，报告写「标题（空）」。
+            guard href.lowercased().hasPrefix("http") else { continue }
+            // 还停在上一页（或跳去了别的站）：也不能当成这一页。
+            guard Self.sameSite(href, url) || nav.finished else { continue }
+            // 这一趟导航还没提交，页面上读到的是上一页的东西 —— 接着等
+            guard nav.committed || nav.finished else { continue }
+            // 有的站会拖着脚本迟迟不落 complete：等过一阵，内核已经报「加载完」就先信它
+            let lateEnough = Date().timeIntervalSince(began) > timeout * 0.7
+            guard ready == "complete" || (lateEnough && nav.finished) else { continue }
+            if Self.isChallenge(title) {
+                // 撞上人机验证：多半在自动算，再多给一轮时间。
+                noteChallenge()
+                if !extended {
+                    extended = true
+                    end = Date().addingTimeInterval(14)
                     continue
                 }
-                return true
             }
+            nav.clearCancel()
+            return true
         }
         return false
+    }
+
+    /// 这一页此刻的状态：加载到哪一步、实际停在哪个地址、标题是什么。
+    /// 分隔符用 U+0001：标题里可能有竖线、破折号这些，拿常见的符号当分隔符会串行。
+    private static let stateJS = """
+    (function(){
+      var h='';try{h=String(location.href||'')}catch(e){}
+      var t='';try{t=String(document.title||'')}catch(e){}
+      return String(document.readyState||'') + '\\u0001' + h + '\\u0001' + t;
+    })()
+    """
+
+    /// 两个地址是不是同一个站（忽略 www.、大小写、端口）。
+    static func sameSite(_ href: String, _ url: URL) -> Bool {
+        let a = SiteChallenge.base(URL(string: href)?.host ?? "")
+        let b = SiteChallenge.base(url.host ?? "")
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        return a == b
     }
 
     private func noteChallenge() {
