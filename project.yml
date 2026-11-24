@@ -41,6 +41,7 @@ targets:
       - path: Sources/Model/CloudPlayDoctor.swift
       - path: Sources/Model/CredentialVault.swift
       - path: Sources/Model/LocalLibrary.swift
+      - path: Sources/Model/MagnetLibrary.swift
       - path: Sources/Model/LocalVault.swift
       - path: Sources/Model/LocalOnlyMode.swift
       - path: Sources/Model/VaultSecurity.swift
@@ -118,6 +119,8 @@ targets:
       - path: Sources/UI/KakaLibraryView.swift
       - path: Sources/UI/LocalVaultView.swift
       - path: Sources/UI/XxxClubView.swift
+      - path: Sources/UI/MagnetLibraryView.swift
+      - path: Sources/UI/MagnetDetailView.swift
       - path: Sources/UI/SiteVerifyView.swift
       - path: Resources/Assets.xcassets
       - path: Resources/115-jp.json
