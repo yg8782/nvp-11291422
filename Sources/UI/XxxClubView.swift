@@ -834,7 +834,7 @@ struct XxxClubView: View {
         let counts = club.studioCounts()
         let total = counts.reduce(0) { $0 + $1.count }
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
+            HStack(spacing: 10) {
                 studioChip("全部", total, on: club.boardStudio.isEmpty) {
                     club.boardStudio = ""
                 }
@@ -845,26 +845,33 @@ struct XxxClubView: View {
                 }
             }
             .padding(.horizontal, 1)
+            .padding(.vertical, 2)
         }
     }
 
     private func studioChip(_ name: String, _ count: Int, on: Bool,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text(name)
-                    .font(.system(size: 11.5, weight: on ? .semibold : .regular))
+                    .font(.system(size: 15, weight: on ? .semibold : .regular))
+                    .lineLimit(1)
                 Text("\(count)")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
                     .foregroundColor(on ? Theme.gold : Theme.dim.opacity(count == 0 ? 0.5 : 0.8))
             }
             .foregroundColor(on ? Theme.gold : Theme.text.opacity(count == 0 ? 0.45 : 0.8))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            // 手指点得到的尺寸：横向 16、纵向 11，整颗高 ≈ 44（老 iPad 上原来只有 26 高，
+            // 用户反馈「图标太小，手点不到」）。整块都要吃点击，不能只有字那一小块。
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(on ? Theme.gold.opacity(0.14) : Color.white.opacity(0.05))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(on ? Theme.gold.opacity(0.45) : Color.white.opacity(0.07), lineWidth: 1))
             )
         }
@@ -1070,8 +1077,13 @@ struct XxxClubGallery: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(Theme.text)
                         .lineLimit(2)
-                    Text("\(pics.count) 张 · \(record.studio.isEmpty ? "XXXClub" : record.studio)"
-                         + (record.date.isEmpty ? "" : " · \(record.date)"))
+                    // 日期分两个说清楚：片名 / 站上标题里那串 "26 11 24" 是**站上收录的日子**，
+                    // 不是片子哪年出的。以前只显示一个日期，用户就会觉得「写着 11 月，
+                    // 点开怎么是 23 年的」。现在「发行」和「站上收录」各占一个位置，
+                    // 差多少年一眼就看得出来。
+                    Text("\(pics.count) 张 · \(XxxClub.studioName(record).isEmpty ? "XXXClub" : XxxClub.studioName(record))"
+                         + (record.date.isEmpty ? "" : " · 发行 \(record.date)")
+                         + ((record.addedAt ?? "").isEmpty ? "" : " · 站上收录 \(record.addedAt!)"))
                         .font(.system(size: 11.5))
                         .foregroundColor(Theme.dim)
                 }

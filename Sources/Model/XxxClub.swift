@@ -179,18 +179,23 @@ final class XxxClub: ObservableObject {
 
     /// 这条记录属于哪家厂。
     ///
-    /// 抓下来时写的 `studio` 可能是空串（列表页没给厂牌），也可能写法不标准；
-    /// 而片名里几乎一定写着厂牌。只认 `r.studio` 的结果是：
-    /// 8 家厂的新片抓进来 8 部，被「只看 8 大厂」这道筛掉 5 部，
-    /// 片墙上只剩认得出厂牌的那一家 —— 看着就像「别的厂根本没新片」。
-    /// 所以这里统一：先看 `studio`，认不出就从片名 / 真名里认。
+    /// 站上的种子名是 `厂牌 YY MM DD 片名 XXX 2160p`，厂牌永远在第一段。
+    /// 以前是「整串 contains」，演员名和片名里的普通词全被当成厂牌：
+    /// `LegalPorno … Kate Vixen`（演员叫 Kate Vixen）进了 Vixen，
+    /// `GlowingDesire … Harder Faster Deeper` 进了 Deeper，
+    /// `LoveHerFeet … Lick My Wifey Feet` 进了 Wifey —— 用户点开图标，
+    /// 看到的自然不是这家的片。
+    ///
+    /// 现在只认开头那一段（详见 `MagnetParse.studioLeading`）。
+    /// 开头没写厂牌的，只有在 `r.studio` 本身就是 8 大厂、且标题开头不是别家时才认。
     static func studioName(_ r: Record) -> String {
+        if let v = MagnetParse.studioLeading(r.title) { return v }
         let raw = r.studio.trimmingCharacters(in: .whitespaces)
-        if bigStudios.contains(raw) { return raw }
-        var hay = r.title
-        if let f = r.fname, !f.isEmpty { hay += " " + f }
-        let parsed = MagnetParse.studio(hay)
-        if !parsed.isEmpty { return parsed }
+        guard bigStudios.contains(raw) else { return "" }
+        // 标题开头明明白白是别家（LegalPorno / XVideosRED…），就不认这个字段
+        let head = r.title.split(whereSeparator: { " ._-—–·[]()【】".contains($0) })
+            .prefix(2).joined(separator: "").lowercased()
+        if MagnetParse.foreignStudios.contains(where: { head.hasPrefix($0) }) { return "" }
         return raw
     }
 
@@ -594,10 +599,16 @@ final class XxxClub: ObservableObject {
         for r in records {
             guard byHash[r.infohash] == nil else { continue }
             if let item = Self.matchLocal(r) {
+                // 撤卡要准：能对上的全记下来（localDoneHashes 靠它把墙上的卡撤掉）
                 byHash[r.infohash] = item
+                // 顶栏那条「N 部已下载完成 · 已收进『欧美TVB』区」只数 8 大厂 4K。
+                // 那个区本来就是照这个口径收的；以前把杂牌和 1080 也数进来，
+                // 608 这个数字里一大半不是那片区的片 —— 看着就像专区里混进了别家。
+                let st = Self.studioName(r)
+                guard Self.isBigStudio(st), Self.is4K(r) else { continue }
                 out.append(XxxClubLocalDone(infohash: r.infohash,
                                      title: r.title,
-                                     studio: r.studio.isEmpty ? item.studio : r.studio,
+                                     studio: st,
                                      date: r.date.isEmpty ? item.date : r.date,
                                      cover: r.cover.isEmpty ? item.coverPath : r.cover,
                                      item: item))
@@ -638,7 +649,13 @@ final class XxxClub: ObservableObject {
     /// XXXClub 挂着、别处看不到，等于白下。并进主库之后，片墙这侧
     /// 会把它撤下来，改由「本地已下载完成」那条提示交代去处。
     var playableItems: [VideoItem] {
-        records.compactMap { Self.card($0) }
+        // 只并 8 大厂 4K。
+        // 以前是「能对上的全并」——杂牌片和 1080 版本也被塞进「欧美TVB」区，
+        // 那个区本来是 8 大厂 4K 的地盘，混进来看着就不对。
+        records.compactMap { r in
+            guard Self.isBigStudio(Self.studioName(r)), Self.is4K(r) else { return nil }
+            return Self.card(r)
+        }
     }
 
     /// 分桶用的厂牌名：记录上有就用记录的，空着从片名里认，都认不出归到一堆。
@@ -655,6 +672,28 @@ final class XxxClub: ObservableObject {
     /// · 桶内顺序不动，所以老片不会跑到新片前面
     static func spreadStudios(_ pairs: [(studio: String, card: VideoItem)]) -> [VideoItem] {
         guard pairs.count > 1 else { return pairs.map { $0.card } }
+        // 用户口径是「按发行日期从新到旧」。
+        // 以前这里是全局轮转，只保证「不连着出同一家」，日期是被牺牲掉的：
+        // 11-20 的 Vixen 会排到 11-24 的 Blacked 前面，一屏看下去日期是跳的
+        // —— 那就是「没按官网排」。
+        // 现在按天切开（入参已按发行日期倒序，天序天然就是从新到旧），
+        // 每天内部才做厂牌轮转，免得同一天被一家刷满。
+        var days: [String] = []
+        var byDay: [String: [(studio: String, card: VideoItem)]] = [:]
+        for p in pairs {
+            let d = p.card.date
+            if byDay[d] == nil { days.append(d) }
+            byDay[d, default: []].append(p)
+        }
+        var out: [VideoItem] = []
+        out.reserveCapacity(pairs.count)
+        for d in days { out.append(contentsOf: rotateByStudio(byDay[d] ?? [])) }
+        return out
+    }
+
+    /// 同一天里的片按厂牌轮转：8 家各取一条，不会一家刷满一屏。
+    private static func rotateByStudio(_ pairs: [(studio: String, card: VideoItem)]) -> [VideoItem] {
+        guard pairs.count > 1 else { return pairs.map { $0.card } }
         var buckets: [String: [VideoItem]] = [:]
         var order: [String] = []
         for p in pairs {
@@ -669,19 +708,15 @@ final class XxxClub: ObservableObject {
         var last = ""
         while out.count < pairs.count {
             var pick: String?
-            var pickDate = ""
             for k in order {
                 let i = index[k] ?? 0
-                guard let arr = buckets[k], i < arr.count else { continue }
+                guard (buckets[k]?.count ?? 0) > i else { continue }
                 // 上一张刚取过这家、别家还有货 → 先跳过它
                 if k == last && order.contains(where: {
                     $0 != k && (index[$0] ?? 0) < (buckets[$0]?.count ?? 0)
                 }) { continue }
-                let d = arr[i].date
-                if pick == nil || d > pickDate {
-                    pick = k
-                    pickDate = d
-                }
+                pick = k
+                break
             }
             // 只剩一家还有片 → 按顺序接着取，别丢东西
             if pick == nil {
@@ -929,18 +964,21 @@ final class XxxClub: ObservableObject {
     }
 
     private static func newer(_ a: Record, _ b: Record) -> Bool {
-        let aa = a.addedAt ?? a.date
-        let bb = b.addedAt ?? b.date
+        // 用户口径：像官网那样「按发行日期从新到旧」。
+        // 以前第一顺位是站上的收录日期(addedAt)，于是一部 23 年的老片
+        // 被站上今天重新收录，就压在今天的新片前面了。
+        // 现在发行日期说了算，没有发行日期的才退到收录日期。
+        let aa = a.date.isEmpty ? (a.addedAt ?? "") : a.date
+        let bb = b.date.isEmpty ? (b.addedAt ?? "") : b.date
         if aa != bb {
             if aa.isEmpty { return false }
             if bb.isEmpty { return true }
             return aa > bb
         }
-        if a.date != b.date {
-            if a.date.isEmpty { return false }
-            if b.date.isEmpty { return true }
-            return a.date > b.date
-        }
+        // 同一天：站上收录得晚的排前面（同一天内的新品）
+        let ax = a.addedAt ?? ""
+        let bx = b.addedAt ?? ""
+        if ax != bx { return ax > bx }
         return a.submittedAt > b.submittedAt
     }
 
@@ -1167,7 +1205,9 @@ final class XxxClub: ObservableObject {
         var map: [String: (name: String, count: Int, cover: String)] = [:]
         for r in records {
             if Self.only4K && r.quality == "1080P" { continue }
-            if Self.onlyStudios && !Self.isBigStudio(r.studio) { continue }
+            // 这里以前比的是 r.studio 这个原始字段，跟片墙上认厂的口径不一致：
+            // 标题开头明明写着 Blacked、字段却是空的那一批，演员栏里全被漏掉。
+            if Self.onlyStudios && !Self.isBigStudio(Self.studioName(r)) { continue }
             for n in r.people {
                 let key = Self.nameKey(n)
                 guard !key.isEmpty else { continue }
@@ -1290,12 +1330,18 @@ final class XxxClub: ObservableObject {
             guard !h.isEmpty, !it.magnet.isEmpty else { continue }
             let q = Self.qualityNorm(it.quality)
             let imgs = it.shots.filter { !$0.isEmpty }
+            // 索引里那个 `date` 以前抓的是站上的 **Added Date**（收录时间），
+            // 被一路当成发行日期用：卡片上写着 26-11，片名里其实是 23 年的片。
+            // 发行日期只有片名里有（`Blacked 23 05 12 …` / `XVideosRED 21 10 2026 …`），
+            // 所以这里以片名为准；片名里抠不出来的才留索引那个日期兜底。
+            let issue = MagnetParse.date(it.title)
             if var old = byHash[h] {
                 if old.cover.isEmpty { old.cover = it.poster }
                 if !imgs.isEmpty { old.imgs = imgs }
                 if old.quality.isEmpty { old.quality = q }
                 if old.studio.isEmpty { old.studio = MagnetParse.studio(it.title) }
-                if old.date.isEmpty { old.date = it.date }
+                // 老记录里存的可能是收录日期：一律用片名里的发行日期覆盖掉
+                if !issue.isEmpty { old.date = issue } else if old.date.isEmpty { old.date = it.date }
                 if old.addedAt == nil, !it.added.isEmpty { old.addedAt = it.added }
                 if old.size.isEmpty { old.size = it.size }
                 if (old.cast ?? []).isEmpty, !it.cast.isEmpty { old.cast = it.cast }
@@ -1310,7 +1356,7 @@ final class XxxClub: ObservableObject {
                                    imgs: imgs.isEmpty ? nil : imgs,
                                    quality: q,
                                    studio: MagnetParse.studio(it.title),
-                                   date: it.date,
+                                   date: issue.isEmpty ? it.date : issue,
                                    addedAt: it.added.isEmpty ? nil : it.added,
                                    size: it.size,
                                    page: it.page,

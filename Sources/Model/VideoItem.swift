@@ -79,6 +79,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 真 4K：res、标签、片名、站内路径任一说得出 4K 就算。
     /// 「欧美 4K」这类按画质分的区靠它，不能只看 res 一个字段（115 转过来的条目常常 res 是空的）。
     var is4KQuality: Bool {
+        // 文件名 / 片名里**明明白白写着 1080** 的，一律不算 4K —— 哪怕
+        // 它躺在名字带 4K 的目录下、或者上游给它打了「4K」标。
+        // 用户核过专区里混着的那几条 1080，就是这么被算成 4K 的。
+        let hay = (title + " " + fileName).lowercased()
+        if hay.contains("1080p") || hay.contains("1080i") { return false }
         if qualityRank == 3 { return true }
         if tags.contains("4K") { return true }
         return playPath.lowercased().contains("/4k/")
@@ -124,10 +129,21 @@ struct VideoItem: Identifiable, Hashable {
     var strictStudio: String { studioLookup(allowTags: false) }
 
     private func studioLookup(allowTags: Bool) -> String {
-        switch MagnetParse.studioVerdict(title + " " + fileName + " " + code) {
-        case .some(let s): return s          // 认出了某一家，或者明确是别家（空串）
-        case .none: break                     // 片名里一个厂牌词都没有，接着往下找
+        // 只认片名 / 文件名**开头**那一段（跟 XXXClub 片墙上的认厂口径是同一套）。
+        //
+        // 以前这里是把「片名 + 文件名 + 番号」整串拿去 contains，演员名和片名里的
+        // 普通单词全被当成厂牌：`LegalPorno … Kate Vixen`（演员叫 Kate Vixen）算进 Vixen、
+        // `GlowingDesire … Harder Faster Deeper` 算进 Deeper。
+        // 「欧美TVB」那格只认 strictStudio，于是点某个图标出来的不一定是这家的片。
+        switch MagnetParse.studioLeading(title) {
+        case .some(let s): return s
+        case .none: break
         }
+        switch MagnetParse.studioLeading(fileName) {
+        case .some(let s): return s
+        case .none: break
+        }
+        // 开头没写厂牌：允许看标签的（老库迁移那批）再试一次，其余就当认不出。
         guard allowTags else { return "" }
         let tagHay = label + " " + tags.joined(separator: " ")
         if case .some(let s) = MagnetParse.studioVerdict(tagHay) { return s }

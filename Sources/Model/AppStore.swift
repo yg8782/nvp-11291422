@@ -1403,9 +1403,14 @@ final class AppStore: ObservableObject {
     /// 否则一整屏 115 片全是 0 分日期、挤在最后按片名顺序糊一堆，看着就是乱的。
     private static func releaseDate(_ it: VideoItem) -> String {
         let raw = it.date.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !raw.isEmpty, dateKey(raw) > 0 { return raw }
+        // 先认片名 / 文件名里的日期。
+        //
+        // `it.date` 这个字段在好几条来源上装的根本不是发行日期：115 扫盘给的是入库那天、
+        // 磁力站给的是「站上收录」那天。用户核过：卡片上写着 26 年 11 月，片子是 23 年的。
+        // 片名里那个日期才是官网口径，所以它优先；片名里没有日期的，才用字段兜底。
         if let d = dateFromName(it.displayTitle) { return d }
         if let d = dateFromName(it.fileName) { return d }
+        if !raw.isEmpty, dateKey(raw) > 0 { return raw }
         return raw
     }
 

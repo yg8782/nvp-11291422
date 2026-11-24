@@ -121,6 +121,33 @@ enum MagnetParse {
         studioVerdict(text) ?? ""
     }
 
+    /// 严格认厂：只认片名**开头**那一个厂牌位，不再整串 contains。
+    ///
+    /// 站上的种子命名是 `厂牌 YY MM DD 片名 XXX 2160p`，厂牌永远在第一段；
+    /// 用整串 contains 的时候，演员名和片名里的普通单词全被当成厂牌 ——
+    /// 实测被认错的：
+    ///   `LegalPorno 26 08 06 Kate Vixen`（演员叫 Kate Vixen）→ 塞进 Vixen
+    ///   `GlowingDesire … Harder Faster Deeper` → 塞进 Deeper
+    ///   `LoveHerFeet … Lick My Wifey Feet` → 塞进 Wifey
+    ///   `Milflicious … MILFy Teacher` → 塞进 Milfy
+    /// 结果就是「点某家的图标，下面出来的不是这家的片」。
+    ///
+    /// 返回：厂名 / `""`（开头明确是别家）/ `nil`（开头没写厂牌，认不出）
+    static func studioLeading(_ title: String) -> String? {
+        let parts = title.split(whereSeparator: { " ._-—–·[]()【】/\\|,;:".contains($0) })
+        guard let first = parts.first else { return nil }
+        let one = flatLower(String(first))
+        guard !one.isEmpty else { return nil }
+        // 「Blacked Raw」被拆成两段写的：把第二段拼上来看一眼
+        var two = one
+        if parts.count > 1 { two += flatLower(String(parts[1])) }
+        // 明确不要的老规矩（Slayed / Vixen Plus）和别家厂牌，先判掉
+        if foreignStudios.contains(where: { $0 == one || $0 == two }) { return "" }
+        if foreignStudios.contains(where: { one.hasPrefix($0) || two.hasPrefix($0) }) { return "" }
+        for (alias, name) in studioAliases where one == alias || two == alias { return name }
+        return nil
+    }
+
     /// 认厂牌，但把「认不出」和「明确是别家」分开：
     ///   · `nil`  —— 这段文字里一个厂牌词都没出现（片名没写厂牌，可以去看别的字段）
     ///   · `""`   —— 出现了，但属于别家（Brazzers / ExploitedTeens…），别再猜成 8 大厂
@@ -166,6 +193,14 @@ enum MagnetParse {
     static let date2RE = try! NSRegularExpression(
         pattern: "(?<!\\d)(\\d{2})[.\\-_ ](\\d{2})[.\\-_ ](\\d{2})(?!\\d)", options: [])
 
+    /// 日在前、年在后的写法：`XVideosRED 21 10 2026` / `AltErotic 05 11 2026`。
+    ///
+    /// 不认这一条的话，`21 10 2026` 会被上面那条两位年份的规则先吃掉前三个数，
+    /// 认成 2021-10-20；认不出来时又会退到站上的收录日期 —— 这就是
+    /// 「标题写着 11 月、点开其实是 10 月」的来源。必须在两位年份那条**之前**判。
+    static let dateDayFirstRE = try! NSRegularExpression(
+        pattern: "(?<!\\d)(\\d{2})[.\\-_ ](\\d{2})[.\\-_ ](20\\d{2})(?!\\d)", options: [])
+
     static func date(_ text: String) -> String {
         let ns = text as NSString
         let all = NSRange(location: 0, length: ns.length)
@@ -173,6 +208,12 @@ enum MagnetParse {
             let y = ns.substring(with: m.range(at: 1))
             let mo = ns.substring(with: m.range(at: 2))
             let d = ns.substring(with: m.range(at: 3))
+            if validDate(mo, d) { return "\(y)-\(mo)-\(d)" }
+        }
+        if let m = dateDayFirstRE.firstMatch(in: text, range: all), m.numberOfRanges >= 4 {
+            let d = ns.substring(with: m.range(at: 1))
+            let mo = ns.substring(with: m.range(at: 2))
+            let y = ns.substring(with: m.range(at: 3))
             if validDate(mo, d) { return "\(y)-\(mo)-\(d)" }
         }
         for m in date2RE.matches(in: text, range: all) where m.numberOfRanges >= 4 {

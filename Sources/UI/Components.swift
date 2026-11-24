@@ -254,10 +254,16 @@ struct FilterChip: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .font(.system(size: 14.5, weight: selected ? .semibold : .regular))
                 .foregroundColor(selected ? Theme.gold : Theme.dim)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
+                .lineLimit(1)
+                // 手指点得到的尺寸：整颗高 40，横向 16。
+                // 老 iPad 上原来是 12.5 号字 + 7 的竖边距，整颗才 32 高，
+                // 用户反馈「图标太小，手点不到」——尤其厂商那排一格挨一格。
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
                 .background(
                     Capsule().fill(selected ? Theme.gold.opacity(0.14) : Color.clear)
                 )
