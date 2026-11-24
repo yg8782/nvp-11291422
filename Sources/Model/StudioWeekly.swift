@@ -480,6 +480,16 @@ final class StudioWeekly: ObservableObject {
         return (r.cid, "115 / \(name)\(r.created ? "（这次新建的）" : "")")
     }
 
+    /// 已经知道、而且名字没改过的存放目录（不建、不列目录，纯粹读缓存）。
+    /// 收割完要立刻把子文件夹拍平，用得上它。
+    static func savedFolderCid() -> String? {
+        let name = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, cachedFolderName == name else { return nil }
+        let cid = saveCid
+        guard !cid.isEmpty, cid != "0" else { return nil }
+        return cid
+    }
+
     /// 设置页那颗「建好 / 找出文件夹」：把结果原样给人看
     func prepareFolderNow() async -> String {
         let r = await ensureSaveFolder()
@@ -507,7 +517,7 @@ final class StudioWeekly: ObservableObject {
         let list = records.filter { $0.done }
         guard !list.isEmpty else { return "库里还没有下载完成的片" }
 
-        var moved = 0, miss = 0, failed = 0
+        var moved = 0, miss = 0, failed = 0, cleaned = 0
         var failNote = ""
         let batch = Array(list.prefix(max(1, count)))
         for (n, r) in batch.enumerated() {
@@ -517,11 +527,13 @@ final class StudioWeekly: ObservableObject {
             let found = await Cloud115.shared.fileIDs(matching: Self.shortQuery(full))
             let flatKey = MagnetParse.flatLower(full)
             var fids: [String] = []
+            var oldParents = Set<String>()
             for f in found {
                 let flat = MagnetParse.flatLower(f.name)
                 guard flat.count > 8 else { continue }
                 if flat.contains(String(flatKey.prefix(24))) || flatKey.contains(String(flat.prefix(24))) {
                     fids.append(f.fid)
+                    if !f.parent.isEmpty, f.parent != "0", f.parent != target.cid { oldParents.insert(f.parent) }
                 }
             }
             if fids.isEmpty { miss += 1; continue }
@@ -530,13 +542,52 @@ final class StudioWeekly: ObservableObject {
             if res.ok < fids.count {
                 failed += 1
                 if failNote.isEmpty { failNote = res.note }
+                continue
+            }
+            // 老的那层「一部片一个文件夹」里现在只剩说明 txt 和样图了，整层删掉
+            for p in oldParents {
+                cleaned += await cleanLeftoverFolder(p, keep: target.cid)
             }
         }
         phase = ""
         var ls = ["整理到「\(name)」：挪进去 \(moved) 个文件"]
         if miss > 0 { ls.append("\(miss) 部在网盘里没搜到（可能名字对不上，或者已经挪过了）") }
         if failed > 0 { ls.append("\(failed) 部没挪动：" + (failNote.isEmpty ? "115 没接" : failNote)) }
+        if cleaned > 0 { ls.append("老的那 \(cleaned) 个空文件夹（只剩说明文件的）也删了") }
         if list.count > batch.count { ls.append("还有 \(list.count - batch.count) 部没整理，再点一次接着来") }
+        lastNote = ls.joined(separator: "\n")
+        return lastNote
+    }
+
+    /// 老的那层子文件夹：视频挪走以后只剩说明 txt / 样图，整层删掉。
+    /// 只要里面还识别得出视频，或者东西太多（像是用户自己整理的目录），一律不碰。
+    private func cleanLeftoverFolder(_ cid: String, keep: String) async -> Int {
+        guard !cid.isEmpty, cid != "0", cid != keep else { return 0 }
+        let items = await Cloud115.shared.rawItems(cid: cid, maxPages: 2)
+        guard !items.isEmpty, items.count <= 20 else { return 0 }
+        guard !items.contains(where: { !$0.isFolder && Cloud115.isVideoName($0.name) }) else { return 0 }
+        guard !items.contains(where: { $0.isFolder }) else { return 0 }
+        // 老的那批片子当年是丢进网盘根目录的，所以这层文件夹的父目录就是根（"0"）
+        let d = await Cloud115.shared.deleteItems(fids: [cid], parent: "0")
+        return d.ok > 0 ? 1 : 0
+    }
+
+    /// 设置页那颗「只留视频」：把合集的子文件夹拍平、说明 txt / 样图删掉，
+    /// 让那个文件夹里一部片就是一个视频文件，别的什么都不剩。
+    func tidyVideoOnly(maxFolders: Int = 10) async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再整理" }
+        let target = await ensureSaveFolder()
+        guard !target.cid.isEmpty, target.cid != "0" else {
+            return "\(target.note)。文件夹没拿到，先把 115 登录和文件夹名弄好"
+        }
+        phase = "把文件夹清成只剩视频…"
+        let r = await Cloud115.shared.flattenToVideos(cid: target.cid, maxFolders: maxFolders)
+        phase = ""
+        var ls = ["「\(Self.folderName)」里：挪出视频 \(r.videos) 个、删掉子文件夹 \(r.removedFolders) 个、清掉说明文件 \(r.removedFiles) 个"]
+        if !r.note.isEmpty { ls.append("还有没弄干净的：" + r.note) }
+        if r.videos == 0 && r.removedFolders == 0 && r.removedFiles == 0 {
+            ls = ["「\(Self.folderName)」里本来就是干净的：没有多余文件夹，也没有说明文件"]
+        }
         lastNote = ls.joined(separator: "\n")
         return lastNote
     }
@@ -773,6 +824,16 @@ final class StudioWeekly: ObservableObject {
             lastNote = "新入库 \(records.filter { $0.done }.count) 部"
             save()
             NotificationCenter.default.post(name: .nvWeeklyChanged, object: nil)
+        }
+
+        // 下完的那批，115 会在合集里给每部片建个子文件夹，里面还塞说明 txt / 样图。
+        // 这里顺手拍平：视频挪到合集根上，子文件夹连里头的杂项一起删掉。
+        if changed, let cid = Self.savedFolderCid() {
+            let r = await Cloud115.shared.flattenToVideos(cid: cid, maxFolders: 4)
+            if r.videos > 0 || r.removedFolders > 0 {
+                let say = "顺带把新下完的理了一下：挪出视频 \(r.videos) 个，清掉子文件夹 \(r.removedFolders) 个"
+                lastNote = lastNote.isEmpty ? say : lastNote + "\n" + say
+            }
         }
     }
 

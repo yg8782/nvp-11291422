@@ -1154,7 +1154,7 @@ final class Cloud115: @unchecked Sendable {
     // MARK: - 挪文件（把已有的片整理进某个目录）
 
     /// 按关键字搜网盘，返回 (fid, 文件名)。移动文件要用 fid，光有 pickcode 挪不了。
-    func fileIDs(matching keyword: String) async -> [(fid: String, name: String)] {
+    func fileIDs(matching keyword: String) async -> [(fid: String, name: String, parent: String)] {
         let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kw.isEmpty else { return [] }
         if !isLoggedIn { _ = await prepareCloud(wait: 10, reason: "搜网盘") }
@@ -1171,12 +1171,13 @@ final class Cloud115: @unchecked Sendable {
         else if let d = root["data"] as? [String: Any] {
             arr = (d["data"] as? [[String: Any]]) ?? (d["list"] as? [[String: Any]]) ?? []
         }
-        var out: [(fid: String, name: String)] = []
+        var out: [(fid: String, name: String, parent: String)] = []
         for item in arr {
             guard let fid = item["fid"] as? String, !fid.isEmpty else { continue }
             let name = (item["n"] as? String) ?? ""
             guard !name.isEmpty else { continue }
-            out.append((fid: fid, name: name))
+            let parent = (item["cid"] as? String) ?? ""
+            out.append((fid: fid, name: name, parent: parent))
         }
         return out
     }
@@ -1215,6 +1216,148 @@ final class Cloud115: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
         return (ok, note)
+    }
+
+    /// 删一批东西（文件或文件夹都行）。115 删文件夹是连里面的东西一起删的，
+    /// 所以调它之前一定要先把要留的东西挪出去。
+    func deleteItems(fids: [String], parent: String) async -> (ok: Int, note: String) {
+        guard !fids.isEmpty else { return (0, "没有要删的") }
+        guard let cookie = savedCookie, !cookie.isEmpty else { return (0, "115 还没登录") }
+        var ok = 0
+        var note = ""
+        var i = 0
+        while i < fids.count {
+            let batch = Array(fids[i..<min(i + 20, fids.count)])
+            var parts = ["pid=" + Self.formEsc(parent)]
+            for (n, f) in batch.enumerated() { parts.append("fid[" + String(n) + "]=" + Self.formEsc(f)) }
+            guard let url = URL(string: "https://webapi.115.com/files/delete") else { break }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = parts.joined(separator: "&").data(using: .utf8)
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("https://115.com/?ct=file", forHTTPHeaderField: "Referer")
+            Cloud115.applyBrowserHeaders(&req, cookie: cookie, ua: ua)
+            req.timeoutInterval = 20
+            if let (data, _) = try? await session.data(for: req),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let st = root["state"] as? Bool, st {
+                    ok += batch.count
+                } else {
+                    note = (root["msg"] as? String) ?? (root["error"] as? String) ?? "115 没接这个删除请求"
+                }
+            } else {
+                note = "115 没回话"
+            }
+            i += 20
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        return (ok, note)
+    }
+
+    /// 目录里的原始条目：视频、说明 txt、样图、子文件夹全都在。
+    /// `listFolder` 只回视频，清理用不上，得走这一份。
+    func rawItems(cid: String, maxPages: Int = 4) async -> [(fid: String, isFolder: Bool, name: String)] {
+        guard !cid.isEmpty else { return [] }
+        if !isLoggedIn { _ = await prepareCloud(wait: 8, reason: "看目录里有什么") }
+        var out: [(fid: String, isFolder: Bool, name: String)] = []
+        var seen = Set<String>()
+        var offset = 0
+        var page = 0
+        while page < maxPages {
+            page += 1
+            guard let url = URL(string: "https://webapi.115.com/files"),
+                  let req = try? request(url, query: [
+                    "aid": "1", "cid": cid, "offset": String(offset), "show_dir": "1",
+                    "limit": "200", "snap": "0", "natsort": "1"
+                  ]) else { break }
+            guard let (data, _) = try? await session.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+            let arr = (root["data"] as? [[String: Any]]) ?? []
+            if arr.isEmpty { break }
+            for item in arr {
+                let name = (item["n"] as? String) ?? ""
+                if let fid = item["fid"] as? String, !fid.isEmpty {
+                    guard !seen.contains(fid) else { continue }
+                    seen.insert(fid)
+                    out.append((fid, false, name))
+                } else if let sub = item["cid"] as? String, !sub.isEmpty {
+                    guard !seen.contains(sub) else { continue }
+                    seen.insert(sub)
+                    out.append((sub, true, name))
+                }
+            }
+            let total = (root["count"] as? Int) ?? arr.count
+            if offset + arr.count >= total { break }
+            offset += arr.count
+            try? await Task.sleep(nanoseconds: 600_000_000)
+        }
+        return out
+    }
+
+    /// 这个文件是不是「跟磁力一起来的杂项」：说明 txt、nfo、样图、网址快捷方式这类。
+    /// 字幕不算杂项，留着有用。
+    static func isJunkName(_ name: String) -> Bool {
+        let low = name.lowercased()
+        let keep = [".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"]
+        if keep.contains(where: { low.hasSuffix($0) }) { return false }
+        if isVideoName(name) { return false }
+        let junk = [".txt", ".nfo", ".sfv", ".md5", ".url", ".lnk", ".torrent", ".exe",
+                    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".db", ".ds_store",
+                    ".htm", ".html", ".xml", ".json", ".!ut", ".parts"]
+        if junk.contains(where: { low.hasSuffix($0) }) { return true }
+        // 没有后缀的小文件（很多种子里的说明就是纯文本没后缀）也当杂项
+        return !low.contains(".")
+    }
+
+    /// 把「一部片一个子文件夹 + 里头皮套说明文件」拍平，让这个目录里只剩视频。
+    /// 只动传进来的这一个目录（cid）里的东西，别处一律不碰。
+    ///
+    /// 两步：① 子文件夹里的视频挪到目录根 → 整个子文件夹删掉（连带里面的说明/样图）；
+    /// ② 目录根上散着的说明文件删掉。挪不动的、还有视频没挪走的文件夹，照实报，不硬删。
+    func flattenToVideos(cid: String, maxFolders: Int = 8)
+        async -> (videos: Int, removedFolders: Int, removedFiles: Int, note: String) {
+        guard !cid.isEmpty, cid != "0" else { return (0, 0, 0, "还不知道是哪个文件夹") }
+        guard savedCookie != nil else { return (0, 0, 0, "115 还没登录") }
+        var videos = 0, folders = 0, files = 0
+        var note = ""
+        let top = await rawItems(cid: cid)
+        var left = max(1, maxFolders)
+        for f in top where f.isFolder {
+            guard left > 0 else { note = note.isEmpty ? "这次先清这么多，剩下的下次接着清" : note; break }
+            left -= 1
+            let inside = await rawItems(cid: f.fid)
+            // 里面还套着文件夹的不碰：那种结构看不准，宁可留着让人自己看一眼
+            if inside.contains(where: { $0.isFolder }) { continue }
+            let vids = inside.filter { !$0.isFolder && Self.isVideoName($0.name) }.map { $0.fid }
+            if !vids.isEmpty {
+                let r = await move(fids: vids, to: cid)
+                videos += r.ok
+                if r.ok < vids.count {
+                    if note.isEmpty { note = r.note }
+                    continue   // 没挪干净就别删文件夹，不然片就没了
+                }
+            }
+            // 挪完再核一遍：里面只要还剩视频，这个文件夹就不删
+            let again = await rawItems(cid: f.fid)
+            if again.contains(where: { !$0.isFolder && Self.isVideoName($0.name) }) { continue }
+            let d = await deleteItems(fids: [f.fid], parent: cid)
+            if d.ok > 0 {
+                folders += 1
+                files += again.count
+            } else if note.isEmpty {
+                note = d.note
+            }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        // 根上散着的说明文件
+        let top2 = await rawItems(cid: cid)
+        let junk = top2.filter { !$0.isFolder && Self.isJunkName($0.name) }.map { $0.fid }
+        if !junk.isEmpty {
+            let d = await deleteItems(fids: junk, parent: cid)
+            files += d.ok
+            if d.ok < junk.count, note.isEmpty { note = d.note }
+        }
+        return (videos, folders, files, note)
     }
 
     // MARK: - 全盘搜索

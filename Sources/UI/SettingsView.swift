@@ -2413,6 +2413,24 @@ private struct StudioWeeklyCard: View {
                 Button {
                     Task {
                         busy = true
+                        result = "正在把那个文件夹清成只剩视频：子文件夹里的视频挪出来，说明 txt / 样图删掉…"
+                        result = await StudioWeekly.shared.tidyVideoOnly(maxFolders: 10)
+                        busy = false
+                    }
+                } label: {
+                    Text(busy ? "清着…" : "只留视频")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(busy ? Theme.dim.opacity(0.6) : Theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || weekly.running)
+
+                Button {
+                    Task {
+                        busy = true
                         result = "正在拿 115 报的真实分辨率核一遍，一次核 10 条…"
                         result = await StudioWeekly.shared.verifyQuality(max: 10)
                         busy = false
