@@ -3218,7 +3218,14 @@ final class Cloud115: @unchecked Sendable {
             out.message = "清单拿到了，但分片在本机测不通（签名过期 / 这条线路不认）。点「重试」换一份新签名；还不行就点「浏览器播」，那条最稳"
         } else if meta == nil || (meta?.height == 0 && (meta?.videoURL.isEmpty ?? true)) {
             if !metaNote.isEmpty {
-                out.message = "115 说：\(metaNote)。这多半是这个号要验证一次，点「去 115 验证」走一遍最直接"
+                // 「文件不存在或已删除」跟「这个号要验证」是两回事：
+                // 文件没了验证也变不出来，以前一律接上「点『去 115 验证』」，
+                // 屏幕上就让人去找一颗根本不存在的按钮（2026-11-24 实测）
+                let gone = metaNote.contains("不存在") || metaNote.contains("已删除")
+                    || metaNote.contains("已过期") || metaNote.contains("找不到")
+                out.message = gone
+                    ? "115 说：\(metaNote)。文件在 115 那边已经没了——片墙这张卡是本机缓存的快照，退出后去 115 片库点「对账」把它剔掉"
+                    : "115 说：\(metaNote)。这多半是这个号要验证一次，点「去 115 验证」走一遍最直接"
             } else {
                 out.message = "115 没给这部片的播放信息，先去 115 App 看看有没有「账号异常 / 需要验证」的提示"
             }

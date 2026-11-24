@@ -1444,6 +1444,9 @@ struct PlayerScreen: View {
     @State private var cloudNeedsVerify = false
     @State private var show115Verify = false
     @State private var cloudResolving = false
+    /// 这一趟取地址是什么时候开始的：超过 25 秒就按「卡住」算，
+    /// 不然网络那边一直不回，「重试」会被 cloudResolving 静默挡掉（点了没反应）
+    @State private var cloudResolveAt: Date?
     /// 免登录那条流：公开源上同一部片的地址。这条通了就不碰 115 登录。
     @State private var freeURL: URL?
     @State private var freeHit: FreeSource.Hit?
@@ -2654,6 +2657,20 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 报错文案跟卡片上真有的按钮对得上。
+    /// 以前 115 回一句「文件不存在或已删除」也会被接上「点『去 115 验证』走一遍」，
+    /// 可那颗按钮只在 cloudNeedsVerify 时才出现——屏幕上让人去点一颗不存在的按钮。
+    private func cloudErrorText(_ message: String) -> String {
+        let verifyHint = "。这多半是这个号要验证一次，点「去 115 验证」走一遍最直接"
+        if cloudNeedsVerify && !freeFirst { return message }
+        var t = message.replacingOccurrences(of: verifyHint, with: "")
+        // 文件已经从 115 删掉：验证也变不出文件，把话说清，并指出卡片怎么清
+        if (t.contains("不存在") || t.contains("已删除")), !t.contains("对账") {
+            t += "。片墙这张卡是本机缓存的快照，115 那边删了它不会自己消失；点左上角退出，去 115 片库点「对账」就能把它剔掉"
+        }
+        return t
+    }
+
     /// 115 取地址失败：说清楚原因，给重试和重新登录两条路
     private func cloudErrorCard(_ message: String) -> some View {
         VStack(spacing: 12) {
@@ -2676,7 +2693,7 @@ struct PlayerScreen: View {
                     .foregroundColor(Theme.gold.opacity(0.9))
                     .multilineTextAlignment(.center)
             }
-            Text(message)
+            Text(cloudErrorText(message))
                 .font(.system(size: 12))
                 .foregroundColor(Theme.dim)
                 .multilineTextAlignment(.center)
@@ -2696,7 +2713,18 @@ struct PlayerScreen: View {
                     .buttonStyle(.plain)
                 }
                 Button {
-                    Task { await resolveCloud(fresh: true) }
+                    // 上一趟还在取（网络卡住时能挂十几秒）就别让它静默吞掉这一下：
+                    // 以前这里直接 return，「重试」看着像没有接线
+                    // 25 秒还没回来就按「卡住」算，直接放行这一下重试，
+                    // 不然按钮会一直停在「还在取地址」，看着像没接线
+                    let hung = cloudResolveAt.map { Date().timeIntervalSince($0) > 25 } ?? false
+                    if cloudResolving && !hung {
+                        flash("还在取地址，这一下先等着…")
+                    } else {
+                        if hung { cloudResolving = false }
+                        flash(freeFirst ? "再去找一次免登录源…" : "重新要一条播放地址…")
+                        Task { await resolveCloud(fresh: true) }
+                    }
                 } label: {
                     Text(freeFirst ? "再找一次" : (cloudNeedsVerify ? "验证完了，重试" : "重试"))
                         .font(.system(size: 13, weight: .bold))
@@ -2726,9 +2754,21 @@ struct PlayerScreen: View {
             .padding(.top, 4)
 
             HStack(spacing: 10) {
-                if canPlayIn115Web {
+                if canPlayIn115Web || westDirectOnly {
                     Button {
-                        _ = open115WebPlayer("改用 115 浏览器播")
+                        // 欧美区这条路以前是空的：open115WebPlayer 在欧美区一律直接
+                        // return false，按钮点下去一点反应都没有（2026-11-24 实测）。
+                        // 欧美区该走的是 115 内核播那一条。
+                        if westDirectOnly {
+                            flash("改用 115 内核播这一部…")
+                            Task {
+                                if !(await westKernelPlay("改用 115 内核播")) {
+                                    flash("115 这一页开不起来，点左上角退出，过会儿再点这部")
+                                }
+                            }
+                        } else if !open115WebPlayer("改用 115 浏览器播") {
+                            flash("这部在 115 里没对上具体文件，先退出再从片库点一次")
+                        }
                     } label: {
                         Text("浏览器播")
                             .font(.system(size: 12, weight: .semibold))
@@ -2920,6 +2960,13 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 屏幕上有没有在出画面。
+    /// 没有画面的时候（正在起播 / 正在取地址 / 报错卡挂着 / 换源失败），
+    /// 播放页必须一直留一个能退出去的键 —— 见下面 blankExit 和 scheduleHide。
+    private var blankStage: Bool {
+        resolvedURL == nil && !show115Web && !showWebFallback
+    }
+
     var body: some View {
         // 这一页第一次建出来时记一笔。它要是没出现，就说明死在上一步（转场 / 建页）里。
         let _ = NVTrace.markOnce("player-body",
@@ -2927,6 +2974,16 @@ struct PlayerScreen: View {
                                  "web115=\(show115Web) web兜底=\(showWebFallback) 地址=\(resolvedURL == nil ? "还没取到" : "有了")")
         ZStack {
             Color.black.ignoresSafeArea()
+
+            // 没画面时整屏可点：点空白处就把控制条拉回来。
+            // 以前这种情况下画面层和手势层都没建，控制条一收，屏幕上就只剩一张报错卡，
+            // 点哪儿都没反应，只能杀进程才出得来（2026-11-24 实测）。
+            if blankStage {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { showControls() }
+                    .ignoresSafeArea()
+            }
 
             // ⚠️ 同一时刻只许一条线路在跑：网页播放器（115 浏览器播 / missav 站内播）
             // 一旦露脸，原生内核这一层直接不渲染 —— 视图一撤，内核就地 shutdown，
@@ -3071,6 +3128,34 @@ struct PlayerScreen: View {
             if controlsVisible {
                 controls
                     .transition(.opacity)
+            }
+
+            // 没画面 + 控制条已经收起：左上角常驻一个返回键。
+            // 这一条是这次「停在报错页、点什么都不动、也退不出来」的直接补丁：
+            // 报错卡上的按钮各管各的（有的还会静默落空），但至少得有一条永远走得通的路。
+            if blankStage, !controlsVisible {
+                VStack {
+                    HStack {
+                        Button {
+                            exitToHome()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 52, height: 52)
+                                .background(Circle().fill(Color.black.opacity(0.62)))
+                                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                                .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 14)
+                .padding(.leading, 18)
+                .transition(.opacity)
             }
 
             // 控制条收起来以后，底部照样留一条进度：随时看得到放到哪一秒，
@@ -6092,6 +6177,13 @@ struct PlayerScreen: View {
 
     private func scheduleHide(force: Bool = false) {
         hideWorkItem?.cancel()
+        // 屏幕上还没有画面：控制条一律不收。
+        // 以前这里照收不误，收完屏幕上就只剩一张报错卡 / 一行「正在取地址」，
+        // 没有任何可点的返回 —— 2026-11-24 实测「停在报错页点什么都不动、也退不出来」。
+        if blankStage {
+            controlsVisible = true
+            return
+        }
         // 设置里开了「控制条常显」：一直挂着，别自己收
         if !force, KernelSettings.controlsAlwaysOn { return }
         // 这里原来只写了 `guard !paused else { return }`，但进页面那一刻
@@ -6101,6 +6193,11 @@ struct PlayerScreen: View {
         // 刚进页面还没出画面（duration 还是 0）→ 照收，别挡画面。
         if !force, engine.state.paused, engine.state.duration > 1 { return }
         let work = DispatchWorkItem {
+            // 到点了再看一眼：这会儿要是还没画面，就别收
+            if resolvedURL == nil, !show115Web, !showWebFallback {
+                controlsVisible = true
+                return
+            }
             withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
             // 控制条这一下收完，底部那条细进度条露出来，再过几秒自己淡掉
             showMiniBar()
@@ -6989,7 +7086,11 @@ struct PlayerScreen: View {
     private func resolveCloud(fresh: Bool = false) async {
         guard !cloudResolving else { return }
         cloudResolving = true
-        defer { cloudResolving = false }
+        cloudResolveAt = Date()
+        defer {
+            cloudResolving = false
+            cloudResolveAt = nil
+        }
         cloudError = nil
         cloudNeedsVerify = false
         diagText = ""
