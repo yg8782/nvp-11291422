@@ -2837,6 +2837,20 @@ struct PlayerScreen: View {
                         .background(Capsule().stroke(Theme.gold.opacity(0.45), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+
+                // 这一颗是「怎么都退不出去」那次留下的保险：
+                // 报错卡上的按钮各管各的，有的还要等网络回话，但退出必须一下就生效
+                Button {
+                    exitToHome()
+                } label: {
+                    Text("退出")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.dim)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Capsule().stroke(Theme.dim.opacity(0.35), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
             }
             .padding(.top, 4)
         }
