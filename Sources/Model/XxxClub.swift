@@ -154,7 +154,9 @@ final class XxxClub: ObservableObject {
     /// 全倒进片墙会变成「什么片都有」，开着一趟就只留认得出厂牌的那几部。
     static var onlyStudios: Bool {
         get {
-            if UserDefaults.standard.object(forKey: Key.onlyStudios) == nil { return true }
+            // 默认不再只留 8 大厂：索引里 27 天的 4K 里，这 6 家只占 35 部，
+            // 一开就是「整面墙就那几张图」。想看大厂点一下 CHIP 就切，选择会记住。
+            if UserDefaults.standard.object(forKey: Key.onlyStudios) == nil { return false }
             return UserDefaults.standard.bool(forKey: Key.onlyStudios)
         }
         set {
