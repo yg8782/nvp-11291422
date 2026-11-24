@@ -1,0 +1,1618 @@
+import Foundation
+
+/// 中字版的文件名标记。放在类型外面是因为 CloudLibrary 整个类是 @MainActor 隔离的，
+/// 里面的静态存储属性在 nonisolated 的识别/归并函数里读不到。
+let cnSubtitleWords = [
+    "中字", "中文字幕", "中文", "简中", "繁中", "简体", "繁体",
+    "熟肉", "内嵌字幕", "内封字幕", "带字幕", "有字幕", "字幕版",
+    "硬字幕", "hardsub", "hard-sub", "内嵌中字",
+    "中英双字", "中英字幕", "中文字幕版", "中文版", "chs", "cht"
+]
+
+/// 115 自动片库（纯客户端挂载）。
+///
+/// 干的活：把你在 App 里挂载的 115 目录扫成片单，按 Lada / LTX / 真 4K 分好类，
+/// 分辨率以 115 报的真实宽高为准（文件名里的标签只当参考）。
+///
+/// **115 这块全部在客户端完成**：登录在 App 内扫码、目录在 App 内列、
+/// 播放地址在 App 内取、分片由播放内核直连 115，中途不经过任何服务器。
+/// 片单也只来自你自己挂载的目录，不再跟站上那份 json 打交道；
+/// 包里带的那份只当「分辨率缓存」，让你第一次扫的时候不用逐部去探。
+@MainActor
+final class CloudLibrary {
+
+    static let shared = CloudLibrary()
+
+    struct Node: Codable, Hashable, Identifiable {
+        var id: String          // pickcode
+        var title: String
+        var code: String
+        var cat: String         // 115·Lada / 115·LTX / 115·4K无码
+        var res: String         // 4K / 1080P / 720P / ""
+        var size: Int64
+        var date: String
+        var folder: String
+        var h: Int = 0          // 115 报的真实高度
+        var src: String = ""    // Lada / LTX / 4K无码 / FC2 / 日本无码
+        /// 同一部片在网盘里还存着的其它版本（原版 / 中字版 / 不同画质）。
+        /// 主条目录的是「该播哪个」，这里是备选，详情页可以手动换。
+        var alts: [NodeAlt]? = nil
+        /// 这个文件在 115 里所在目录的 cid。压制组常把 .srt/.ass 跟片放一个目录，
+        /// 找「同目录配套字幕」要靠它。老版本存下来的库里没有这个字段，取不到就当空。
+        var cid: String? = nil
+
+        var is4K: Bool { h >= 2000 || res.uppercased().contains("4K") }
+
+        /// 这个文件是不是中字版（文件名优先，其次看它所在的目录）
+        var isCN: Bool {
+            CloudLibrary.cnScore(title: title, folder: folder) > 0
+        }
+    }
+
+    /// 同一部片的另一个版本。只留播放和界面要用的几样，不重复存标题以外的噪音。
+    struct NodeAlt: Codable, Hashable, Identifiable {
+        var id: String          // pickcode
+        var title: String
+        var res: String
+        var h: Int
+        var cn: Bool
+        var size: Int64
+        /// 所在 115 目录的 cid（切到这个版本播时，同样要能找到同目录字幕）
+        var cid: String? = nil
+
+        init(id: String, title: String, res: String, h: Int, cn: Bool, size: Int64,
+             cid: String? = nil) {
+            self.id = id
+            self.title = title
+            self.res = res
+            self.h = h
+            self.cn = cn
+            self.size = size
+            self.cid = cid
+        }
+
+        // 老版本存下来的库里没有 alts，这里全部按「缺就取默认」解，别让整库读不出来
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = (try? c.decode(String.self, forKey: .id)) ?? ""
+            title = (try? c.decode(String.self, forKey: .title)) ?? ""
+            res = (try? c.decode(String.self, forKey: .res)) ?? ""
+            h = (try? c.decode(Int.self, forKey: .h)) ?? 0
+            cn = (try? c.decode(Bool.self, forKey: .cn)) ?? false
+            size = (try? c.decode(Int64.self, forKey: .size)) ?? 0
+            cid = (try? c.decodeIfPresent(String.self, forKey: .cid)) ?? nil
+        }
+    }
+
+    private let key = "nv.115.library.v2"
+    private let stampKey = "nv.115.library.ts"
+    private let catalogStampKey = "nv.115.catalog.ts"
+    private let mountKey = "nv.115.mounts.v1"
+
+    /// 一个挂载点 = 你 115 里挑中的一个文件夹。客户端只扫这些目录。
+    struct MountPoint: Codable, Hashable, Identifiable {
+        var cid: String          // 115 的目录 id（列目录时用 pickcode 当 cid）
+        var name: String
+        var src: String = ""     // Lada / LTX / 4K无码 / 留空按名字自动认
+        var id: String { cid }
+    }
+
+    private(set) var mounts: [MountPoint] = []
+
+    // MARK: - 清理（从库里移除的条目）
+
+    /// 手动「从库里移除」的 pickcode。只是本机黑名单：网盘里的文件一个字节都不动，
+    /// 重新扫盘也不会再冒出来；想找回来点一下「恢复」就全回来。
+    private(set) var removed: Set<String> = []
+    private let removedKey = "nv.115.removed.v1"
+
+    /// 最近一次「全量扫描」在网盘里真看到的 pickcode（对账用）
+    private(set) var lastScanIDs: Set<String> = []
+    /// 上一轮有没有目录没列出来（有就不敢对账：列不出来 ≠ 网盘里没有）
+    private(set) var lastScanHadFailure = false
+
+    private(set) var nodes: [Node] = []
+    private(set) var scanning = false
+    var progressText: String = ""
+    /// 最近一轮扫描新加进来多少部（界面用来提示「同步到 N 部新片」）
+    private(set) var lastAdded = 0
+    /// 最近一次真的扫过网盘的时间。落盘保存——别用 library.ts 那个时间戳，
+    /// 那个每次保存片单都会刷新（改设置、重排都会），拿它判断会一直以为「刚扫过」。
+    private let scanStampKey = "nv.115.scanAt"
+    var lastScanAt: Date? {
+        let t = UserDefaults.standard.double(forKey: scanStampKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    /// 记一笔「刚真扫过网盘」（只扫描结束时调，别的保存不碰它）
+    private func markScannedNow() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: scanStampKey)
+    }
+
+    private init() { load(); loadMounts(); loadRemoved() }
+
+    var count: Int {
+        // 体检隐藏的 + 手动移除的都算出去；两边可能有交集，逐条数一遍才不会多减
+        let hidden = hiddenIDs
+        if hidden.isEmpty && removed.isEmpty { return nodes.count }
+        return nodes.reduce(0) { $0 + ((hidden.contains($1.id) || removed.contains($1.id)) ? 0 : 1) }
+    }
+
+    /// 体检判定「播不了」的片自动从列表里剔掉，不给用户点到黑屏。
+    /// 体检每轮会把上次判死的重验一遍，修好了会自己回到列表里。
+    ///
+    /// 保险：要是判死的超过全库四成，多半不是片子的问题（登录掉了 / 网络被挡 /
+    /// 115 在限流），这时候一律不隐藏，宁可让用户自己点，也不能让整库变空。
+    private var hiddenIDs: Set<String> {
+        let doctor = CloudPlayDoctor.shared
+        if doctor.checking { return [] }   // 体检进行中先照常显示，免得列表跳来跳去
+        let bad = doctor.badIDs
+        if bad.isEmpty || nodes.isEmpty { return bad }
+        if bad.count * 10 > nodes.count * 4 { return [] }
+        return bad
+    }
+
+    var hiddenCount: Int {
+        let ids = hiddenIDs
+        if ids.isEmpty { return 0 }
+        return nodes.filter { ids.contains($0.id) }.count
+    }
+
+    /// 一次遍历把几个专区的数目一起算出来。
+    /// 界面那一行要同时显示 7 个数，逐个调 count(for:) 等于把全库扫 7 遍，
+    /// 现在这一行是「现读」而不是快照，隔几秒就要算一次，所以合成一次扫。
+    func counts(for cats: [String]) -> [String: Int] {
+        let hidden = hiddenIDs
+        var out: [String: Int] = [:]
+        for c in cats { out[c] = 0 }
+        for n in nodes where out[n.cat] != nil {
+            if hidden.contains(n.id) || removed.contains(n.id) { continue }
+            out[n.cat, default: 0] += 1
+        }
+        return out
+    }
+
+    // MARK: - 缓存
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return }
+        if let list = try? JSONDecoder().decode([Node].self, from: data) {
+            nodes = list
+            refreshCodes()
+            mergeWesternOnce()
+        }
+    }
+
+    /// 老库一次性补做欧美片去重：以前没有这条规则，同一部片的 4K / 1080P
+    /// 在库里是两条。这里直接合掉，不用等下次扫网盘。只做一次。
+    private func mergeWesternOnce() {
+        // v2：合并规则改过（按日期分桶 + 小站厂牌），老库要按新规则重跑一遍
+        let flag = "nv.115.westMerge.v2"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        guard !nodes.isEmpty else { return }
+        let merged = CloudLibrary.mergeWestern(nodes)
+        UserDefaults.standard.set(true, forKey: flag)
+        guard merged.count != nodes.count else { return }
+        nodes = merged
+        save()
+    }
+
+    /// 老版本存下来的番号是按旧规则认的（`HHD-800` / `IPX-32710` 这种），
+    /// 升级后按新规则从标题重算一遍——番号对了，免登录索引、按番号找字幕、
+    /// 搜番号才都跟着对。只补不删：新规则认不出来时保留原值，免得把本来对的改掉。
+    private func refreshCodes() {
+        // 这条以前是每次启动都跑一遍：八千多条 × 每条七八条正则，全压在主线程上，
+        // 一开 App 先卡一下，机型越满越明显。规则版本记个号，跑过一次就不再跑。
+        let flag = "nv.115.codeRules.v4"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        var changed = false
+        for i in nodes.indices {
+            let fresh = JavCode.extract(from: nodes[i].title)
+            guard !fresh.isEmpty, fresh != nodes[i].code else { continue }
+            nodes[i].code = fresh
+            changed = true
+        }
+        UserDefaults.standard.set(true, forKey: flag)
+        guard changed else { return }
+        // 番号变了等于身份变了，重新合并一次，别让同一部片留两条
+        nodes = CloudLibrary.reconcile(nodes, preferCN: CloudLibrary.preferCN)
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(nodes) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: stampKey)
+        dataRev &+= 1
+    }
+
+    // MARK: - 片单缓存（列表不重算）
+
+    /// 片库内容一动就 +1：扫完、去重、改了中字优先、移出/恢复、体检更新…
+    /// `videoItems` 之前是每来一次就现场把八千多条全转一遍（每条还要跑番号、
+    /// 中字识别、免登录查询），而进一次 115 库页会连着转三遍——这就是那一顿卡。
+    private var dataRev = 0
+    private var itemsRev = -1
+    private var itemsCache: [VideoItem] = []
+
+    /// 影响片单结果的全部输入，任何一个变了才重算
+    private var itemsSignature: Int {
+        var h = Hasher()
+        h.combine(dataRev)
+        h.combine(nodes.count)
+        h.combine(removed.count)
+        h.combine(hiddenIDs.count)
+        h.combine(CloudPlayDoctor.shared.checking)
+        h.combine(CloudLibrary.preferCN)
+        h.combine(CloudLibrary.preferDirect115)
+        h.combine(Cloud115.shared.isLoggedIn)
+        h.combine(FreeSource.shared.rev)
+        return h.finalize()
+    }
+
+    // MARK: - 挂载点（纯客户端）
+
+    private func loadMounts() {
+        guard let data = UserDefaults.standard.data(forKey: mountKey) else { return }
+        if let list = try? JSONDecoder().decode([MountPoint].self, from: data) {
+            mounts = list
+        }
+    }
+
+    private func saveMounts() {
+        if let data = try? JSONEncoder().encode(mounts) {
+            UserDefaults.standard.set(data, forKey: mountKey)
+        }
+    }
+
+    var hasMounts: Bool { !mounts.isEmpty }
+
+    /// 挂一个 115 目录。已经在挂载列表里就只更新名字。
+    func mount(cid: String, name: String) {
+        guard !cid.isEmpty else { return }
+        if let i = mounts.firstIndex(where: { $0.cid == cid }) {
+            mounts[i].name = name
+        } else {
+            mounts.append(MountPoint(cid: cid, name: name,
+                                     src: CloudLibrary.sourceOf(name) ?? ""))
+        }
+        saveMounts()
+    }
+
+    func unmount(cid: String) {
+        mounts.removeAll { $0.cid == cid }
+        saveMounts()
+    }
+
+    func isMounted(cid: String) -> Bool {
+        mounts.contains { $0.cid == cid }
+    }
+
+    /// 卸掉挂载点后，把只属于它、又不是挂载目录外扫来的片子清掉？
+    /// 不清——片子本身还在你网盘里，留着不会少块肉，重扫时自然会被覆盖。
+    var mountText: String {
+        mounts.isEmpty ? "没设挂载，按库里常见的几个目录名自动扫"
+                       : "已挂载 \(mounts.count) 个目录"
+    }
+
+    var lastScanText: String {
+        let t = max(UserDefaults.standard.double(forKey: stampKey),
+                    UserDefaults.standard.double(forKey: catalogStampKey))
+        guard t > 0 else { return "还没扫过" }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: t))
+    }
+
+    /// 包内分辨率缓存什么时候并进来的
+    private var catalogStamp: Double {
+        UserDefaults.standard.double(forKey: catalogStampKey)
+    }
+
+    /// 多久没跟网盘对一遍了。新片要尽快看得见，所以卡得比较短。
+    private static let autoScanGap: TimeInterval = 5 * 60
+
+    /// 该不该自动对一遍网盘
+    var needsAutoScan: Bool {
+        if nodes.isEmpty { return true }
+        guard let at = lastScanAt else { return true }
+        // 5 分钟对一次：你刚往 115 里丢进去的 LTX / Jasna 新片，
+        // 回到 App 或者点一下刷新就能在专区里看到，不用等下次冷启动
+        return Date().timeIntervalSince(at) > CloudLibrary.autoScanGap
+    }
+
+    /// 只入档、不补分辨率的那种快扫（回前台 / 进 115 库页时用）
+    func quickSyncIfStale() async {
+        guard Cloud115.shared.isLoggedIn, needsAutoScan else { return }
+        _ = await scan(quick: true)
+    }
+
+    /// 启动时先把片单装上——**这一步不看有没有登 115**。
+    /// 包里自带那份 1461 部的清单（逐部探过真分辨率），装上就该能看，
+    /// 以前它被挂在「扫描」里、而扫描要求已登录，登录一过期整个 115 区就全空了。
+    func bootstrap() async {
+        if !nodes.isEmpty && Date().timeIntervalSince1970 - catalogStamp < 6 * 3600 { return }
+        progressText = "正在载入片单…"
+        _ = await mergeCatalog()
+    }
+
+    /// 片单里一共有多少部（给界面显示用，跟登录无关）
+    var catalogOnlyText: String {
+        nodes.isEmpty ? "还没有片单" : "片单 \(count) 部（本地缓存，扫网盘后以你的网盘为准）"
+    }
+
+    func clear() {
+        nodes = []
+        itemsRev = -1
+        UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: stampKey)
+        UserDefaults.standard.removeObject(forKey: catalogStampKey)
+    }
+
+    // MARK: - 清理：移除 / 恢复 / 分区清 / 对账
+
+    private func loadRemoved() {
+        if let list = UserDefaults.standard.array(forKey: removedKey) as? [String] {
+            removed = Set(list)
+        }
+    }
+
+    private func saveRemoved() {
+        UserDefaults.standard.set(Array(removed), forKey: removedKey)
+        dataRev &+= 1
+    }
+
+    /// 库里现在还剩多少条被移出去的（界面上那行「已移除 N 部」用它）
+    var removedInLibrary: Int {
+        removed.isEmpty ? 0 : nodes.reduce(0) { $0 + (removed.contains($1.id) ? 1 : 0) }
+    }
+
+    /// 从库里移除几条（网盘文件一个字节都不动）。
+    /// 移除的记在本机黑名单里，重新扫盘也不会再冒出来；恢复点一下就全回来。
+    @discardableResult
+    func remove(ids: [String]) -> Int {
+        var n = 0
+        for id in ids where !removed.contains(id) {
+            removed.insert(id)
+            n += 1
+        }
+        if n > 0 { saveRemoved() }
+        return n
+    }
+
+    @discardableResult
+    func remove(_ node: Node) -> Int { remove(ids: [node.id]) }
+
+    /// 按专区整片清：把这一格现有的条目全移出库（同样是本机黑名单，能恢复）
+    @discardableResult
+    func removeCategory(_ cat: String) -> Int {
+        remove(ids: nodes.filter { $0.cat == cat && !removed.contains($0.id) }.map { $0.id })
+    }
+
+    /// 某个专区现在还有多少条（不算已移除的）
+    func visibleCount(inCategory cat: String) -> Int {
+        nodes.reduce(0) { $0 + (($1.cat == cat && !removed.contains($1.id)) ? 1 : 0) }
+    }
+
+    /// 「已移除 N 部 · 点这里恢复」那一下
+    @discardableResult
+    func restoreAllRemoved() -> Int {
+        let n = removed.count
+        guard n > 0 else { return 0 }
+        removed.removeAll()
+        saveRemoved()
+        return n
+    }
+
+    struct SweepResult {
+        var missing = 0        // 网盘里没看到的条数
+        var applied = 0        // 真移出库的条数
+        var message = ""
+        var canForce = false   // 超过保险线：要用户再点一次才动手
+    }
+
+    /// 对账：把「上一轮全量扫描在网盘里没看到」的条目移出库。
+    ///
+    /// 两条保险，宁可不动手也不乱剔：
+    /// 1. 上一轮有目录没列出来 → 直接不干（列不出来 ≠ 网盘里没有了）
+    /// 2. 要剔的超过全库一成 → 只报数，等你自己再点一次确认
+    func reconcileWithDisk(force: Bool = false) -> SweepResult {
+        var r = SweepResult()
+        guard !lastScanIDs.isEmpty else {
+            r.message = "先点一次「同步片库」整轮扫一遍，再来对账"
+            return r
+        }
+        if lastScanHadFailure {
+            r.message = "上一轮有目录没列出来，这轮不对账（列不出来不等于网盘里删了）。下次同步成功后再试。"
+            return r
+        }
+        let missing = nodes.filter { !removed.contains($0.id) && !lastScanIDs.contains($0.id) }.map { $0.id }
+        r.missing = missing.count
+        guard !missing.isEmpty else {
+            r.message = "跟网盘对得上，没有要清掉的"
+            return r
+        }
+        let threshold = max(12, nodes.count / 10)
+        if missing.count > threshold && !force {
+            r.canForce = true
+            r.message = "疑似 \(missing.count) 部对不上，超过全库一成，先没动手。确认网盘里确实删了，再点「确认清掉」。"
+            return r
+        }
+        r.applied = remove(ids: missing)
+        r.message = "已从库里移除 \(r.applied) 部（网盘文件没动，点「恢复」随时回来）"
+        return r
+    }
+
+    // MARK: - 归类
+
+    /// 目录名 → 来源。有码的、欧美的这里一律不收。
+    ///
+    /// 国产单独认一条路：以前这里把它当「不收」直接扔了，
+    /// 国产专区永远拿不到任何条目（标签里根本没有「国产」这两个字）。
+    static func sourceOf(_ name: String) -> String? {
+        let s = name.lowercased()
+        // 「有码破解合集」是 LTX 那批（原来有码、被破解成无码），不能当有码丢掉
+        if s.contains("有码破解") { return "LTX" }
+        // 国产要在「有码/无码」之前判：这类目录名常写成「国产无码」「国产原版」，
+        // 放后面会被当成别的来源或者被丢掉
+        if s.contains("国产") || s.contains("大陆") || s.contains("国内") { return "国产" }
+        if s.contains("有码") { return nil }
+        if s.contains("欧美") { return nil }
+        // 只有一个 LTX：名字里带 ltx 的才是。以前把 jasna 也塞进 LTX，
+        // 结果 Jasna 那批被算进了 LTX 专区。
+        if s.contains("ltx") { return "LTX" }
+        // Jasna / Lada 都是非 LTX 那一路的破解组，归同一个池子（主屏统一进 Jasna 区）
+        if s.contains("jasna") || s.contains("jansa") || s.contains("lada") { return "Lada" }
+        if s.contains("4k无码") || s.contains("4k 无码") || s.contains("4k破解") || s.contains("无码4k") { return "4K无码" }
+        // 只认 LTX / Jasna(Lada) 这两路破解。FC2、日本无码、无码流出这些不属于这两路，
+        // 有码的更不用说，一律不收——网盘里混进来的原档有码片就是靠这句挡在外面的。
+        return nil
+    }
+
+    /// 「电报卡卡欧美中文字幕视频」这一类目录：115 里那一格专区专属的来源。
+    ///
+    /// 认法：目录名里有「卡卡」，并且带「字幕 / 中字 / 欧美」其中任意一个
+    /// （实际目录叫「电报卡卡欧美中文字幕视频」，卡卡是中转频道名，后面跟着品类）。
+    /// 这类目录里的片一律算欧美片，也不再按片名逐条降级成日本片。
+    nonisolated static func isKakaSeries(_ name: String) -> Bool {
+        let s = name.lowercased()
+        guard s.contains("卡卡") else { return false }
+        return s.contains("字幕") || s.contains("中字") || s.contains("sub")
+            || s.contains("中文") || s.contains("欧美")
+    }
+
+    /// 115 里「LTX与LADA无码破解合集」这类目录：整块镜像成一格。
+    ///
+    /// 认法：目录名里 LTX 和 LADA 两个词都在（大小写、中间带不带空格都算），
+    /// 并且带「合集 / 破解 / 无码」其中任意一个——网盘里这类目录就是那批合集的
+    /// 落地目录，里面 LTX / Lada 两个来源的片子混着放。
+    nonisolated static func isLtxLadaPack(_ name: String) -> Bool {
+        let s = name.lowercased().replacingOccurrences(of: " ", with: "")
+        let hasLTX = s.contains("ltx")
+        let hasLada = s.contains("lada") || s.contains("jasna")
+        guard hasLTX && hasLada else { return false }
+        return s.contains("合集") || s.contains("破解") || s.contains("无码")
+            || s.contains("pack")
+    }
+
+    /// 「LTX&LADA 合集」这一格的目录标记
+    static let packCat = "115·LTX&LADA合集"
+
+    /// 这条片子归到「卡卡欧美中文字幕」那一格的目录标记
+    static let kakaCat = "115·卡卡中文字幕"
+
+    /// 上一轮扫盘时「卡卡」那一格的自查记录（列出多少条 / 库里剩多少部）
+    static let kakaNoteKey = "nv.115.kakaNote"
+
+    /// 主屏卡卡区实际铺出来的张数（进过一次这一格才写得进来）
+    static let kakaShownKey = "nv.115.kakaShown"
+
+    /// 分区部数和网盘对不上时，界面上直接把这一行打出来：
+    /// 「列出 44 条 · 片库 14 部」就能一眼分清是没扫到还是被合并掉。
+    var kakaScanNote: String {
+        let base = UserDefaults.standard.string(forKey: CloudLibrary.kakaNoteKey) ?? ""
+        guard !base.isEmpty else { return "" }
+        let shown = UserDefaults.standard.integer(forKey: CloudLibrary.kakaShownKey)
+        guard shown > 0 else { return base }
+        return base + " · 主屏显示 \(shown) 部"
+    }
+
+    /// 一条片子归到哪：真 4K 统一进「115·4K无码」，其余按来源分。
+    /// 两个区互斥，不会同一部片出现两次。
+    /// 国产例外：整类都留在「国产」，4K 也留在这儿（只多一个 4K 角标），
+    /// 否则国产的 4K 片会跑进日本 4K 那一区，国产专区又空一半。
+    static func zone(src: String, h: Int, res: String) -> String {
+        if src == "国产" { return "国产" }
+        // 欧美片单独一区：4K 也不进「115·4K无码」，那是日本 4K 的地方，
+        // 混进去之后欧美区反而找不到片
+        if src == "欧美" { return "115·欧美" }
+        if h >= 2000 || res.uppercased().contains("4K") { return "115·4K无码" }
+        switch src {
+        case "Lada": return "115·Lada"
+        case "LTX":  return "115·LTX"
+        default:     return "115·无码破解"
+        }
+    }
+
+    static func quality(_ name: String) -> (String, Int) {
+        let s = name.lowercased()
+        if s.contains("4k") || s.contains("2160") || s.contains("uhd") { return ("4K", 3) }
+        if s.contains("1080") { return ("1080P", 2) }
+        if s.contains("720") || s.contains("_hd") || s.contains("-hd") { return ("720P", 1) }
+        return ("", 2)
+    }
+
+    nonisolated static func qualityRank(_ res: String) -> Int {
+        let r = res.uppercased()
+        if r.contains("4K") || r.contains("2160") { return 3 }
+        if r.contains("1080") { return 2 }
+        return 1
+    }
+
+    // MARK: - 中字版识别（同一部片有中字版时优先播中字版）
+
+    /// 这个名字里带不带中字标记（标记词表在文件最上面的 cnSubtitleWords）。
+    /// 只认「确实是中文字幕」的说法，纯英文字幕（sub / eng sub）不算。
+    /// chs / cht 这种三字母缩写要卡边界，不然「ketchs」「chtest」之类的会被误判。
+    nonisolated static func hasCNMark(_ raw: String) -> Bool {
+        let s = raw.lowercased()
+        guard !s.isEmpty else { return false }
+        for w in cnSubtitleWords where s.contains(w) {
+            if w == "chs" || w == "cht" {
+                if containsToken(s, w) { return true }
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    /// 按整词比对：前后不能是英文字母/数字
+    private nonisolated static func containsToken(_ s: String, _ token: String) -> Bool {
+        var idx = s.startIndex
+        while let r = s.range(of: token, range: idx..<s.endIndex) {
+            let before = r.lowerBound == s.startIndex ? nil : s[s.index(before: r.lowerBound)]
+            let after = r.upperBound == s.endIndex ? nil : s[r.upperBound]
+            let badBefore = before.map { $0.isLetter || $0.isNumber } ?? false
+            let badAfter = after.map { $0.isLetter || $0.isNumber } ?? false
+            if !badBefore && !badAfter { return true }
+            idx = r.upperBound
+        }
+        return false
+    }
+
+    /// 中字权重：0 不是中字版，2 文件名带中字，1 只有所在目录带中字。
+    /// 文件名比目录可信——目录名可能是「中字合集」，里面混了几部原版。
+    nonisolated static func cnScore(title: String, folder: String) -> Int {
+        if hasCNMark(title) { return 2 }
+        if hasCNMark(folder) { return 1 }
+        return 0
+    }
+
+    /// 设置里的开关：同一部片有中字版时优先播中字版。默认开。
+    private static let preferCNKey = "nv.115.preferCN"
+
+    /// 「115 里扫出来的片，只用 115 直链播」。
+    /// 开着（默认）就不会拿公开源的免登录地址去顶替——你要的是一点点即播、
+    /// 用自己的登录态直连 115 那条原档，而不是别处转来的一路流。
+    private static let direct115Key = "nv.115.directOnly"
+
+    static var preferDirect115: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: direct115Key) == nil { return true }
+            return UserDefaults.standard.bool(forKey: direct115Key)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: direct115Key) }
+    }
+
+    static var preferCN: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: preferCNKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: preferCNKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: preferCNKey) }
+    }
+
+    /// 「115 库里的片：用 115 浏览器播（网页方式）」。
+    /// 开着（默认）点开就交给 115 自己的网页播放器；它接不住会自动回 115 原档直链，
+    /// 关掉就还按直链 + 内核硬解优先。
+    private static let web115Key = "nv.115.webPlay"
+
+    static var preferWeb115: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: web115Key) == nil { return true }
+            return UserDefaults.standard.bool(forKey: web115Key)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: web115Key) }
+    }
+
+    /// 「起播画质不够就自动往上爬一档」。
+    ///
+    /// 115 给一部片的不止一个地址：原档一条，转码档好几条。取流那一步是按
+    /// 「探针能真取到分片」挑第一条能用的——探不通的高档会被跳过，
+    /// 于是 4K 片点开先落在 480 上。开着这个（默认开）就会在画面已经在放之后，
+    /// 再去问 115 手里有没有更高的那一档，有就换上去试九秒，出不来画面自动退回。
+    private static let autoRaiseKey = "nv.115.autoRaiseQuality"
+
+    static var autoRaiseQuality: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: autoRaiseKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: autoRaiseKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: autoRaiseKey) }
+    }
+
+    /// 这条 115 片是不是欧美片。
+    /// 声明了 src=欧美 的（挂在欧美目录下扫进来的）直接算；
+    /// 有番号的是日本片，一律不算；剩下按片名/目录认厂牌。
+    nonisolated static func isWesternNode(_ n: Node) -> Bool {
+        if n.src == "欧美" { return true }
+        guard n.code.isEmpty else { return false }
+        return WesternScene.isWestern(n.title, folder: n.folder)
+    }
+
+    /// 两个版本谁更适合当「点开就播」的那一条。
+    /// 中字优先（开关开着时），同档里画质高者优先，再同档取文件大的（更接近原档），最后看日期。
+    nonisolated static func better(_ a: Node, _ b: Node, preferCN: Bool) -> Bool {
+        // sample / 预告片段不是完整的片，同画质下永远让位给完整那份
+        let sa = WesternScene.isSample(title: a.title), sb = WesternScene.isSample(title: b.title)
+        if sa != sb { return sb }
+        if preferCN {
+            let ca = cnScore(title: a.title, folder: a.folder)
+            let cb = cnScore(title: b.title, folder: b.folder)
+            if ca != cb { return ca > cb }
+        }
+        let ra = (a.h >= 2000 || a.res.uppercased().contains("4K")) ? 3 : qualityRank(a.res)
+        let rb = (b.h >= 2000 || b.res.uppercased().contains("4K")) ? 3 : qualityRank(b.res)
+        if ra != rb { return ra > rb }
+        if a.size != b.size { return a.size > b.size }
+        return a.date > b.date
+    }
+
+    nonisolated static func alt(of n: Node) -> NodeAlt {
+        NodeAlt(id: n.id, title: n.title,
+                res: (n.h >= 2000 || n.res.uppercased().contains("4K")) ? "4K" : n.res,
+                h: n.h, cn: cnScore(title: n.title, folder: n.folder) > 0, size: n.size,
+                cid: n.cid)
+    }
+
+    /// 同一个 key（同一部片）只留一条最优的，其余的挂到 alts 上。
+    /// 这是「有中字版本时优先播中字版本」真正生效的地方：
+    /// 以前网盘里同一部片存了原版和中字版两份，代码是「留先来的那份」，
+    /// 扫描顺序一变就可能挑到没中字的那份，中字版等于白存。
+    nonisolated static func reconcile(_ list: [Node], preferCN: Bool) -> [Node] {
+        var order: [String] = []
+        var groups: [String: [Node]] = [:]
+        for n in list {
+            let raw = dupKey(n.title, code: n.code)
+            let key = raw.isEmpty ? "pc:" + n.id : raw
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(n)
+        }
+
+        var out: [Node] = []
+        out.reserveCapacity(order.count)
+        for key in order {
+            guard let group = groups[key], !group.isEmpty else { continue }
+            var seen = Set<String>()
+            let uniq = group.filter { seen.insert($0.id).inserted }
+
+            // 只有一种情况才把这几个合成「一部片的多版本」：
+            // 有番号（同一个番号才是同一部片），或者其中一个明确带中字标记
+            // （没番号的欧美片只能靠片名认，同名不一定是同一部，不敢乱并）。
+            let mergeable = uniq.count > 1
+                && (!uniq[0].code.isEmpty
+                    || uniq.contains { cnScore(title: $0.title, folder: $0.folder) > 0 })
+            if !mergeable {
+                out.append(contentsOf: uniq)
+                continue
+            }
+
+            var winner = uniq[0]
+            var alts: [NodeAlt] = []
+            // 之前合并过的备选也要接着往下传，不能每扫一次就把旧记录丢了
+            for n in uniq { alts.append(contentsOf: n.alts ?? []) }
+            for n in uniq.dropFirst() {
+                if CloudLibrary.better(n, winner, preferCN: preferCN) {
+                    alts.append(CloudLibrary.alt(of: winner))
+                    winner = n
+                } else {
+                    alts.append(CloudLibrary.alt(of: n))
+                }
+            }
+
+            var seenAlt = Set<String>()
+            var clean: [NodeAlt] = []
+            for a in alts where a.id != winner.id && !a.id.isEmpty {
+                if seenAlt.insert(a.id).inserted { clean.append(a) }
+            }
+            // 备选也按同样的优先级排，详情页换版本时第一项就是最该看的
+            clean.sort { x, y in
+                if x.cn != y.cn { return x.cn }
+                let rx = (x.h >= 2000 || x.res.uppercased().contains("4K")) ? 3 : qualityRank(x.res)
+                let ry = (y.h >= 2000 || y.res.uppercased().contains("4K")) ? 3 : qualityRank(y.res)
+                if rx != ry { return rx > ry }
+                return x.size > y.size
+            }
+            winner.alts = clean.isEmpty ? nil : clean
+            out.append(winner)
+        }
+        // 卡卡那一格是按目录收的，每一条都是独立片子：
+        // 交给 mergeWestern 会被「同厂牌 + 同日期 + 词表相近」当成同一部片的多个版本并掉，
+        // 44 部进去只剩下十几部。这一格的节点不参与合并，有多少条就留多少条。
+        let kaka = out.filter { $0.cat == CloudLibrary.kakaCat }
+        let rest = out.filter { $0.cat != CloudLibrary.kakaCat }
+        return mergeWestern(rest) + kaka
+    }
+
+    /// 115 里那批欧美片没有番号，dupKey 对不上，同一部片的 4K / 1080P /
+    /// sample 片段就会各占一条。这里按「厂牌 + 发行日期 + 词表」再认一遍：
+    /// 同一部片只留画质最高的那条，其余挂到 alts 上（详情页还能手动换版本）。
+    nonisolated static func mergeWestern(_ list: [Node]) -> [Node] {
+        guard list.count > 1 else { return list }
+
+        var infos: [Int: WesternScene.Info] = [:]
+        var groups: [String: [Int]] = [:]
+        for (i, n) in list.enumerated() where isWesternNode(n) {
+            let info = WesternScene.info(n.title)
+            infos[i] = info
+            groups[WesternScene.bucket(info), default: []].append(i)
+        }
+        guard groups.contains(where: { $0.value.count > 1 }) else { return list }
+
+        var drop = Set<Int>()
+        var replacement: [Int: Node] = [:]
+
+        for (_, idxs) in groups where idxs.count > 1 {
+            var clusters: [[Int]] = []
+            for i in idxs {
+                guard let a = infos[i] else { continue }
+                var placed = false
+                for ci in clusters.indices {
+                    guard let b = infos[clusters[ci][0]] else { continue }
+                    let dated = (a.date != nil && b.date != nil)
+                    if WesternScene.same(a, b, dated: dated) {
+                        clusters[ci].append(i)
+                        placed = true
+                        break
+                    }
+                }
+                if !placed { clusters.append([i]) }
+            }
+
+            for c in clusters where c.count > 1 {
+                var keep = c[0]
+                for i in c.dropFirst() where betterWestern(list[i], list[keep]) { keep = i }
+                var winner = list[keep]
+                var alts: [NodeAlt] = winner.alts ?? []
+                for i in c { alts.append(contentsOf: list[i].alts ?? []) }
+                for i in c where i != keep {
+                    alts.append(alt(of: list[i]))
+                    drop.insert(i)
+                }
+                var seen = Set<String>()
+                var clean: [NodeAlt] = []
+                for a in alts where a.id != winner.id && !a.id.isEmpty {
+                    if seen.insert(a.id).inserted { clean.append(a) }
+                }
+                clean.sort { x, y in
+                    if x.cn != y.cn { return x.cn }
+                    let rx = (x.h >= 2000 || x.res.uppercased().contains("4K")) ? 3 : qualityRank(x.res)
+                    let ry = (y.h >= 2000 || y.res.uppercased().contains("4K")) ? 3 : qualityRank(y.res)
+                    if rx != ry { return rx > ry }
+                    return x.size > y.size
+                }
+                winner.alts = clean.isEmpty ? nil : clean
+                replacement[keep] = winner
+            }
+        }
+
+        guard !drop.isEmpty else { return list }
+        return list.enumerated().compactMap { (i, n) -> Node? in
+            if drop.contains(i) { return nil }
+            return replacement[i] ?? n
+        }
+    }
+
+    /// 欧美片合并时谁留下：完整片 > 画质高 > 体积大 > 中字 > 日期新。
+    /// 用户要的就是「同一部片只留最高画质那份」，所以这里画质排在体积前面。
+    nonisolated static func betterWestern(_ a: Node, _ b: Node) -> Bool {
+        let sa = WesternScene.isSample(title: a.title), sb = WesternScene.isSample(title: b.title)
+        if sa != sb { return sb }
+        let ra = (a.h >= 2000 || a.res.uppercased().contains("4K")) ? 3 : qualityRank(a.res)
+        let rb = (b.h >= 2000 || b.res.uppercased().contains("4K")) ? 3 : qualityRank(b.res)
+        // 中字顶一档画质：4K 原版 vs 1080P 中字版，留中字（点开直接有中文）。
+        // 差两档以上（720 中字 vs 4K 原版）才让位给画质。
+        if a.isCN != b.isCN {
+            if a.isCN { if ra + 1 >= rb { return true } }
+            else if rb + 1 >= ra { return false }
+            return a.isCN
+        }
+        if ra != rb { return ra > rb }
+        if a.size != b.size { return a.size > b.size }
+        return a.date > b.date
+    }
+
+    /// 把库里已有的条目按当前规则重排一遍（升级后第一次跑，或设置里改了开关）
+    /// 返回：这次因为「有中字版」而挑中中字版的部数
+    @discardableResult
+    func reselect(preferCN: Bool? = nil) -> Int {
+        // 默认值不能写成 CloudLibrary.preferCN：默认参数在 nonisolated 上下文求值，
+        // 读不到 @MainActor 隔离的静态属性（编译报「can not be referenced from a nonisolated context」）。
+        let prefer = preferCN ?? CloudLibrary.preferCN
+        nodes = CloudLibrary.reconcile(nodes, preferCN: prefer)
+            .sorted { a, b in
+                if a.is4K != b.is4K { return a.is4K }
+                return a.title < b.title
+            }
+        save()
+        return cnPickedCount
+    }
+
+    /// 库里已经挑成中字版、同时手上还有非中字备选的部数（= 这条规则真正起作用的数量）
+    var cnPickedCount: Int {
+        nodes.filter { n in
+            CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0
+                && (n.alts ?? []).contains { !$0.cn }
+        }.count
+    }
+
+    /// 库里认出来是中字版的部数
+    var cnTotalCount: Int {
+        nodes.filter { CloudLibrary.cnScore(title: $0.title, folder: $0.folder) > 0 }.count
+    }
+
+    /// 库里存在多个版本（同一部片存了好几份）的部数
+    var multiVersionCount: Int {
+        nodes.filter { !($0.alts ?? []).isEmpty }.count
+    }
+
+    /// 文件名 → 番号。解析规则统一放在 JavCode 里：
+    /// 115 的转存名又脏又长，旧正则会把水印（`hhd800.com@`）当番号、
+    /// 把画质数字吃进番号（`IPX-3271080P` → `IPX-32710`）。
+    nonisolated static func codeOf(_ name: String) -> String {
+        JavCode.extract(from: name)
+    }
+
+    nonisolated static func cleanTitle(_ name: String) -> String {
+        // 去扩展名 + 抹掉 `1www.98T.la@` 这类水印（连前面挂的落盘序号一起），
+        // 剩下的就是片名本体。番号留在标题里 —— 搜番号、按番号找字幕都要用。
+        var t = JavCode.stripNoise(name)
+        t = t.replacingOccurrences(of: "_", with: " ")
+        // 尾部压出来的 `_000^WM`、`prob4`、`iris2` 这类压制标记，看着干净点
+        for junk in ["^WM", "^wm", "prob4", "prob3", "iris2", "iris3", "restored"] {
+            t = t.replacingOccurrences(of: junk, with: "", options: .caseInsensitive)
+        }
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    nonisolated static func dupKey(_ name: String, code: String) -> String {
+        if !code.isEmpty { return code }
+        var s = cleanTitle(name).lowercased()
+        for w in ["4k", "2160p", "1080p", "720p", "uhd", "hdr", "x264", "x265", "hevc", "aac", "h264"] {
+            s = s.replacingOccurrences(of: w, with: "")
+        }
+        let kept = s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0.value > 127 }
+        var out = ""
+        var n = 0
+        for c in kept {
+            if n >= 60 { break }
+            out.append(String(c))
+            n += 1
+        }
+        return out
+    }
+
+    // MARK: - 包内分辨率缓存
+
+    /// 包里带的那份清单只当「分辨率缓存」用：逐部探过真实宽高，
+    /// 让你第一次扫网盘时不用一部一部去问 115（问多了会被限流）。
+    /// **不再从服务器拉任何 115 数据** —— 115 这块只在客户端跑。
+    private func mergeCatalog() async -> Bool {
+        guard let bund = Bundle.main.url(forResource: "115-jp", withExtension: "json"),
+              let data = try? Data(contentsOf: bund) else { return false }
+        return applyCatalog(data)
+    }
+
+    @discardableResult
+    private func applyCatalog(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["items"] as? [[String: Any]] else { return false }
+
+        var map: [String: Node] = [:]
+        for it in items {
+            guard let pc = it["pc"] as? String, !pc.isEmpty else { continue }
+            let h = (it["h"] as? Int) ?? 0
+            let src = (it["src"] as? String) ?? ""
+            let res = (it["res"] as? String) ?? ""
+            let cat = (it["cat"] as? String) ?? CloudLibrary.zone(src: src, h: h, res: res)
+            let name = (it["n"] as? String) ?? ""
+            map[pc] = Node(id: pc, title: CloudLibrary.cleanTitle(name),
+                           code: (it["code"] as? String) ?? CloudLibrary.codeOf(name),
+                           cat: cat, res: res,
+                           size: Int64((it["size"] as? Int) ?? 0),
+                           date: (it["date"] as? String) ?? "",
+                           folder: (it["folder"] as? String) ?? "",
+                           h: h, src: src)
+        }
+        guard !map.isEmpty else { return false }
+        var merged: [String: Node] = [:]
+        for n in nodes { merged[n.id] = n }
+        for (k, v) in map { merged[k] = v }        // 缓存里的分辨率覆盖本地旧数据
+        // 包内清单里同一部片可能既有原版也有中字版，统一按「中字优先」定主条目
+        nodes = CloudLibrary.reconcile(Array(merged.values), preferCN: CloudLibrary.preferCN)
+            .sorted { $0.title < $1.title }
+        save()
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: catalogStampKey)
+        return true
+    }
+
+    // MARK: - 扫描
+
+    /// 扫一遍：只扫你挂载的目录（没设挂载就按常见目录名自动认），补新片。
+    ///
+    /// 抓片子分两步，这是这一版最重要的改动：
+    ///   1. 先把列出来的文件**直接入档**（画质先留空），扫一个目录就落盘一次 ——
+    ///      这样你刚往 115 里丢进去的 LTX / Jasna 新片，扫完立刻就在专区里出现，能点开播；
+    ///   2. 再回头一部部问 115 要真实宽高（一次最多 80 部，问多了会被限流），
+    ///      问到的把画质补上、4K 的归到 4K 区。没轮到的下次接着补，不影响看片。
+    ///
+    /// 以前是「先探分辨率再入档」，新片一多就卡在探测上，看起来像没同步到。
+    /// - Parameter quick: true = 只入档不探分辨率（回前台 / 进页面时用，秒出一版）
+    /// - Returns: 这一轮新加进来的部数
+    @discardableResult
+    func scan(quick: Bool = false) async -> Int {
+        guard !scanning else { return 0 }
+        scanning = true
+        defer { scanning = false }
+
+        // 先装片单，这一步不需要登录
+        progressText = "正在同步分类片单…"
+        _ = await mergeCatalog()
+        guard Cloud115.shared.isLoggedIn else {
+            progressText = nodes.isEmpty
+                ? "片单没取到，先到「115 库」登录一次再同步"
+                : "片单 \(count) 部已就绪；115 没登录，跳过扫网盘"
+            return 0
+        }
+        if !nodes.isEmpty { progressText = "已有 \(nodes.count) 部，正在扫 115 补新片…" }
+        lastAdded = 0
+
+        var collected: [String: Node] = [:]
+        for n in nodes { collected[n.id] = n }
+        var added = 0
+        // 卡卡那一格的自查：这一轮在它里面列到多少条视频、去重前收了多少条。
+        // 分区部数和网盘对不上时，靠这两个数分清是「没扫到」还是「被并掉了」。
+        var kakaListedFiles = 0
+        var scannedKaka = false
+        // 这一轮在网盘里**真看到**的 pickcode（对账就靠它）。
+        // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
+        var seenIDs = Set<String>()
+        var hadFailure = false
+
+        // 扫哪些目录：你在 App 里挂了哪些就扫哪些；
+        // 一个都没挂的时候，才按库里常见的目录名自动认（Lada / LTX / 4K无码…）。
+        var targets: [(cid: String, name: String, src: String)] = []
+        if !mounts.isEmpty {
+            for m in mounts {
+                let src = m.src.isEmpty
+                    ? (CloudLibrary.sourceOf(m.name)
+                        ?? (WesternScene.westernFolder(m.name) ? "欧美" : "日本无码"))
+                    : m.src
+                targets.append((m.cid, m.name, src))
+            }
+        }
+
+        do {
+            if targets.isEmpty {
+                let (folders, _) = try await Cloud115.shared.listFolder(cid: "0")
+                for f in folders {
+                    if let src = CloudLibrary.sourceOf(f.name) {
+                        targets.append((f.pickcode, f.name, src))
+                    } else if WesternScene.westernFolder(f.name) {
+                        // 根目录里的欧美文件夹（`欧美系列4K …` / `欧美4K中文`）也收：
+                        // 欧美区要装下 115 里这批片，不扫就等于没有
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                }
+                if targets.isEmpty {
+                    progressText = "115 根目录里没认出常见分类，去「挂载目录」自己挑要扫的文件夹"
+                    save()
+                    return 0
+                }
+            } else if !targets.contains(where: { $0.src == "国产" }) {
+                // 挂了别的目录、没挂国产的：根目录里要是有国产文件夹，顺手补扫一遍，
+                // 不然国产专区永远空着，还得你自己想到去挂它
+                if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
+                    for f in rootList.folders where CloudLibrary.sourceOf(f.name) == "国产" {
+                        if !targets.contains(where: { $0.cid == f.pickcode }) {
+                            targets.append((f.pickcode, f.name, "国产"))
+                        }
+                    }
+                }
+            }
+            // 欧美文件夹同样补一遍：挂在别的目录上的人，欧美区也不该是空的
+            if !targets.contains(where: { $0.src == "欧美" }),
+               let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
+                for f in rootList.folders where WesternScene.westernFolder(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                }
+            }
+            // 「电报卡卡欧美中文字幕视频」那个文件夹：根目录里有就必须扫，
+            // 不管上面挂没挂别的欧美目录——这一格的片只从它来
+            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
+                for f in rootList.folders where CloudLibrary.isKakaSeries(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                }
+            }
+
+            for t in targets {
+                progressText = "正在扫「\(t.name)」…"
+                let files: [(CloudFile, String)]
+                do {
+                    // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
+                    // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层
+                    let depth = CloudLibrary.isKakaSeries(t.name) ? 3 : 1
+                    files = try await walk(cid: t.cid, depth: depth, label: t.name)
+                } catch {
+                    // 一个目录列不出来不影响别的目录，接着扫下一个。
+                    // 但要记一笔：有目录没列出来这一轮就不能对账，否则会把整格的片误判成「网盘里没了」
+                    hadFailure = true
+                    progressText = "「\(t.name)」这次没列出来，稍后自动再试"
+                    continue
+                }
+                var freshHere = 0
+                var touched = 0
+                // 这一轮扫的目录是不是「卡卡欧美中文字幕」那个文件夹：
+                // 是的话，里面所有片都归到那一格，不看片名也不逐条降级
+                let kakaFolder = CloudLibrary.isKakaSeries(t.name)
+                if kakaFolder {
+                    scannedKaka = true
+                    kakaListedFiles += files.count
+                }
+                // 「LTX与LADA无码破解合集」这类目录：同样整块镜像成一格，
+                // 里面新丢进去的片扫一次就自己进那一区，不用等站上片单
+                let packFolder = CloudLibrary.isLtxLadaPack(t.name)
+                for (file, folderName) in files {
+                    seenIDs.insert(file.pickcode)
+                    // 已经收了的不重复收（同一部片的多版本由 reconcile 合并），
+                    // 但卡卡目录里的要顺手把归区改过来（老库没有这一格）
+                    if let old = collected[file.pickcode] {
+                        if kakaFolder, old.cat != CloudLibrary.kakaCat {
+                            var v = old
+                            v.cat = CloudLibrary.kakaCat
+                            if v.src != "欧美" { v.src = "欧美" }
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
+                        // 合集目录：老库里按 Lada / LTX 分开归过的，统一收进这一格
+                        if packFolder, old.cat != CloudLibrary.packCat {
+                            var v = old
+                            v.cat = CloudLibrary.packCat
+                            v.folder = t.name
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
+                        continue
+                    }
+                    let title = CloudLibrary.cleanTitle(file.name)
+                    let code = CloudLibrary.codeOf(file.name)
+                    // 文件名里写的画质先拿来当角标用；真实宽高后面再问 115 校正
+                    let (resName, _) = CloudLibrary.quality(file.name)
+                    // 归类先按「来源」走（h 还没探，不猜是不是 4K），
+                    // 免得新片先蹦到 4K 区、探完又跳回来
+                    // 卡卡这一格：folder 固定记成卡卡那个目录名——
+                    // 深扫到子文件夹时，folder 会变成「Blacked」「2024」这种名字，
+                    // 那样「中字」判定（靠目录名认）就失效了，卡片上的中字标会掉。
+                    let folderLabel = (kakaFolder || packFolder)
+                        ? t.name
+                        : (folderName.isEmpty ? t.name : folderName)
+                    // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
+                    // 它们跟着目录一起被归成欧美片的话，欧美区就废了 —— 逐条按片名再认一次
+                    var src = t.src
+                    if src == "欧美", !kakaFolder,
+                       !code.isEmpty || !WesternScene.isWestern(title, folder: folderLabel) {
+                        src = "日本无码"
+                    }
+                    // 卡卡那个文件夹里的片，归区固定是它自己那一格；
+                    // 其余还是按来源/画质分
+                    let zone = kakaFolder
+                        ? CloudLibrary.kakaCat
+                        : (packFolder ? CloudLibrary.packCat
+                                      : CloudLibrary.zone(src: src, h: 0, res: ""))
+                    collected[file.pickcode] = Node(id: file.pickcode, title: title, code: code,
+                                                    cat: zone, res: resName, size: file.size, date: "",
+                                                    folder: folderLabel,
+                                                    h: 0, src: src,
+                                                    cid: file.folderID.isEmpty ? t.cid : file.folderID)
+                    added += 1
+                    freshHere += 1
+                }
+                if freshHere > 0 || touched > 0 {
+                    // 扫完一个目录就落盘 + 让界面能立刻看到，不等后面探分辨率
+                    nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+                    save()
+                    progressText = "「\(t.name)」新增 \(freshHere) 部 · 本轮共新增 \(added) 部"
+                }
+            }
+        } catch {
+            progressText = "扫描中断：\(error.localizedDescription)"
+            nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+            save()
+            return added
+        }
+
+        // 先把新片铺上去：这一步做完，专区里就能看到、能点开播了
+        nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+        save()
+
+        // 第二步：补真实分辨率。只问那些还没探过的（h == 0），一次最多 80 部
+        if !quick {
+            // 卡卡那一格的片排前面先探：这批片是这一格唯一的数据来源，
+            // 排到下一轮才补的话，卡片上画质角标会一直空着
+            let needProbe = collected
+                .filter { $0.value.h == 0 }
+                .sorted { a, b in
+                    let ka = a.value.cat == CloudLibrary.kakaCat
+                    let kb = b.value.cat == CloudLibrary.kakaCat
+                    if ka != kb { return ka }
+                    return a.key < b.key
+                }
+                .map { $0.key }
+            if !needProbe.isEmpty {
+                var budget = 80
+                var done = 0
+                for id in needProbe {
+                    guard budget > 0 else { break }
+                    guard let cur = collected[id] else { continue }
+                    budget -= 1
+                    if let m = await Cloud115.shared.videoMeta(pickcode: id) {
+                        // 720 以下不要——但「卡卡欧美中文字幕」那一格例外：
+                        // 字幕组转的多半是 480/540 的压缩版，按 720 砍会把这一格砍掉一大半
+                        // （44 部进去只剩十几部就是这么来的）。中字优先，画质次之。
+                        if m.height > 0 && m.height < 700, cur.cat != CloudLibrary.kakaCat {
+                            collected.removeValue(forKey: id)
+                            continue
+                        }
+                        var v = cur
+                        v.h = m.height
+                        v.res = m.res
+                        // 卡卡那一格按目录定，不跟着画质走，否则一探到 4K 就被改成「115·欧美」
+                        v.cat = cur.cat == CloudLibrary.kakaCat
+                            ? CloudLibrary.kakaCat
+                            : CloudLibrary.zone(src: cur.src, h: m.height, res: m.res)
+                        collected[id] = v
+                        done += 1
+                    }
+                    if done % 10 == 0 && done > 0 {
+                        progressText = "已补 \(done) 部的真实画质…"
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+                nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+                save()
+            }
+        }
+
+        // 卡卡那一格的自查记录：网盘里列到多少条、库里去重后剩多少，界面上看得到也能复制
+        if scannedKaka {
+            let before = collected.values.filter { $0.cat == CloudLibrary.kakaCat }.count
+            let after = nodes.filter { $0.cat == CloudLibrary.kakaCat }.count
+            let multi = nodes.filter {
+                $0.cat == CloudLibrary.kakaCat && !($0.alts ?? []).isEmpty
+            }.count
+            let note = "卡卡目录列出 \(kakaListedFiles) 条视频 · 入库 \(before) 条 · 片库 \(after) 部"
+                + (multi > 0 ? "（其中 \(multi) 部含多版本）" : "")
+            UserDefaults.standard.set(note, forKey: CloudLibrary.kakaNoteKey)
+        } else if nodes.contains(where: { $0.cat == CloudLibrary.kakaCat }) {
+            // 库里有这一格的片，这轮却连目录都没列到：多半是文件夹改名 / 挪了位置
+            UserDefaults.standard.set("这轮没在 115 里找到「卡卡」那个文件夹（可能改名或挪了位置）",
+                                      forKey: CloudLibrary.kakaNoteKey)
+        }
+
+        let k4 = nodes.filter { $0.is4K }.count
+        let lada = nodes.filter { $0.cat == "115·Lada" }.count
+        let ltx = nodes.filter { $0.cat == "115·LTX" || ($0.cat == "115·4K无码" && $0.src == "LTX") }.count
+        let cn = nodes.filter { $0.cat == "国产" }.count
+        let sub = cnTotalCount
+        lastAdded = added
+        // 只有全量扫描（quick == false）才更新对账基准：quick 只扫一部分目录，
+        // 拿它当基准会把没扫的整格都判成「网盘里没了」
+        if !quick {
+            lastScanIDs = seenIDs
+            lastScanHadFailure = hadFailure
+        }
+        markScannedNow()
+        progressText = (added > 0 ? "新增 \(added) 部 · " : "没有新片 · ")
+            + "4K \(k4) · Lada \(lada) · LTX \(ltx)"
+            + (cn > 0 ? " · 国产 \(cn)" : "")
+            + (sub > 0 ? " · 中字 \(sub)" : "")
+        return added
+    }
+
+    /// 收集到的节点按「中字优先」定主条目并排好序
+    nonisolated static func sortedList(_ map: [String: Node], preferCN: Bool) -> [Node] {
+        reconcile(Array(map.values), preferCN: preferCN).sorted { a, b in
+            if a.is4K != b.is4K { return a.is4K }
+            return a.title < b.title
+        }
+    }
+
+    static func dateText(_ ts: Int) -> String {
+        guard ts > 0 else { return "" }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    func count(for cat: String) -> Int {
+        let hidden = hiddenIDs
+        return nodes.filter { $0.cat == cat && !hidden.contains($0.id) }.count
+    }
+
+    /// 某部片在 115 里的目录 id。播放页拿它去找「同目录配套字幕」。
+    /// 主条目和备选版本都查一遍——详情页切到另一个版本播时也要能找到。
+    func folderID(of pickcode: String) -> String? {
+        let want = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !want.isEmpty else { return nil }
+        if let n = nodes.first(where: { $0.id == want }), let c = n.cid, !c.isEmpty { return c }
+        for n in nodes where !(n.alts ?? []).isEmpty {
+            if let a = (n.alts ?? []).first(where: { $0.id == want }),
+               let c = a.cid, !c.isEmpty { return c }
+        }
+        return nil
+    }
+
+    /// 这部播的到底是不是「中字译本」（画面自带中文字幕的那种成品）。
+    /// 是的话播放页就不再去网上找字幕、也不拿机翻盖上去——中字译本本身就是最好的字幕。
+    func isChineseVersion(_ pickcode: String) -> Bool {
+        let want = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !want.isEmpty else { return false }
+        if let n = nodes.first(where: { $0.id == want }) {
+            return CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0
+        }
+        for n in nodes where !(n.alts ?? []).isEmpty {
+            if let a = (n.alts ?? []).first(where: { $0.id == want }) { return a.cn }
+        }
+        return false
+    }
+
+    // MARK: - 搜索
+
+    /// 搜索用的归一化：小写、全角转半角、去掉空格和符号，只留字母数字和中文。
+    /// 所以「SSIS-001」「ssis 001」「ＳＳＩＳ００１」都能对上同一部。
+    nonisolated static func searchKey(_ s: String) -> String {
+        let lowered = s.lowercased().folding(options: [.widthInsensitive, .caseInsensitive], locale: nil)
+        let kept = lowered.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0.value > 127 }
+        return String(String.UnicodeScalarView(kept))
+    }
+
+    /// 在已扫的自动片库里搜。番号全等排最前，其次番号前缀，再按标题包含。
+    /// 番号比较走 JavCode.matchKey：`ADN-00147` / `ADN-147` / `adn147` 认成同一部，
+    /// 不然网盘里那批带前导零的转存名怎么搜都搜不出来。
+    /// 同一档里 4K 优先、新加入的优先（date 降序）——跟主屏「按最后加入时间」保持一致。
+    func search(_ raw: String, limit: Int = 200) -> [Node] {
+        let q = CloudLibrary.searchKey(raw)
+        guard !q.isEmpty else { return [] }
+        let qKey = JavCode.matchKey(raw)
+        let hidden = hiddenIDs
+        var scored: [(node: Node, score: Int)] = []
+        scored.reserveCapacity(min(nodes.count, 400))
+
+        for n in nodes {
+            if hidden.contains(n.id) { continue }
+            let codeKey = CloudLibrary.searchKey(n.code)
+            let titleKey = CloudLibrary.searchKey(n.title)
+            var score = 0
+
+            if !codeKey.isEmpty {
+                let nodeKey = JavCode.matchKey(n.code)
+                if nodeKey == qKey || codeKey == q { score = 100 }        // 番号全等
+                else if qKey.contains("-"), nodeKey.hasPrefix(qKey) { score = 85 }
+                else if codeKey.hasPrefix(q) { score = 80 }
+                else if codeKey.contains(q) { score = 60 }
+            }
+            if score == 0 {
+                if titleKey == q { score = 50 }
+                else if titleKey.hasPrefix(q) { score = 45 }
+                else if titleKey.contains(q) { score = 35 }
+                else if CloudLibrary.searchKey(n.folder).contains(q) { score = 20 }
+            }
+            if score > 0 { scored.append((n, score)) }
+        }
+
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.node.is4K != b.node.is4K { return a.node.is4K }
+            if a.node.date != b.node.date { return a.node.date > b.node.date }
+            return a.node.title < b.node.title
+        }
+        return scored.prefix(limit).map { $0.node }
+    }
+
+    /// 深扫时的目录预算。串行扫描，用一个实例变量就够；
+    /// 不用 inout 参数——async 函数带 inout 会过不了编译。
+    private var walkBudget = 0
+
+    /// 递归列目录（深度有限，避免扫太狠被 115 限流）
+    /// 返回的每一项都带上「这个文件在哪个目录」，找同目录字幕要用
+    ///
+    /// 以前这里写死「根目录 + 一层子目录（再带一层写死的两层）」：
+    /// 碰上「厂牌 / 年份 / 每部片一个文件夹」这种分层放的目录，大半片子根本列不到，
+    /// 页面上显示的部数就比网盘里少一大截。现在按 depth 真递归，目录数给个预算。
+    private func walk(cid: String, depth: Int, label: String = "") async throws -> [(CloudFile, String)] {
+        var out: [(CloudFile, String)] = []
+        // 目录预算：深扫（卡卡那一格）给得多一点，浅扫照旧，别把 115 点狠了被限流
+        walkBudget = depth > 1 ? 260 : 520
+        // 第一层列不出来要能上报，所以这里用 throws 版本
+        let (folders, files) = try await Cloud115.shared.listFolder(cid: cid)
+        for f in files where f.isVideo {
+            out.append((withFolder(f, cid), ""))
+        }
+        guard depth > 0 else { return out }
+        for sub in folders {
+            guard walkBudget > 0 else { break }
+            walkBudget -= 1
+            // 深扫要翻几十个目录，中途给个进度，别让界面看着像卡住
+            if depth > 1, !out.isEmpty, walkBudget % 6 == 0 {
+                progressText = "正在扫「\(label)」…已找到 \(out.count) 条"
+            }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            out.append(contentsOf: await walkInto(cid: sub.pickcode,
+                                                  depth: depth - 1,
+                                                  label: sub.name))
+        }
+        return out
+    }
+
+    /// walk 的下钻部分：列一遍目录，收视频，再按剩余深度往下走
+    private func walkInto(cid: String, depth: Int, label: String) async -> [(CloudFile, String)] {
+        var out: [(CloudFile, String)] = []
+        guard let listed = try? await Cloud115.shared.listFolder(cid: cid) else { return out }
+        for f in listed.files where f.isVideo {
+            out.append((withFolder(f, cid), label))
+        }
+        guard depth > 0 else { return out }
+        for sub in listed.folders {
+            guard walkBudget > 0 else { break }
+            walkBudget -= 1
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            out.append(contentsOf: await walkInto(cid: sub.pickcode,
+                                                  depth: depth - 1,
+                                                  label: sub.name))
+        }
+        return out
+    }
+
+    /// 把所在目录 id 记到文件上（CloudFile 里本来就有 folderID 字段，
+    /// 只是一直没被填过，同目录字幕因此从来没找到过）
+    private func withFolder(_ f: CloudFile, _ cid: String) -> CloudFile {
+        var copy = f
+        copy.folderID = cid
+        return copy
+    }
+
+    // MARK: - 转成片单条目
+
+    var videoItems: [VideoItem] {
+        let sig = itemsSignature
+        if sig == itemsRev { return itemsCache }
+        let built = buildVideoItems()
+        itemsCache = built
+        itemsRev = sig
+        return built
+    }
+
+    private func buildVideoItems() -> [VideoItem] {
+        let hidden = hiddenIDs
+        return nodes.compactMap { raw -> VideoItem? in
+            // 手动从库里移除的，主屏各大专区都不再出现（网盘里的文件还在）
+            if removed.contains(raw.id) { return nil }
+            // 主条目体检判死（这条播不动）时，退回同片的另一个版本，别让整部片消失
+            let n = fallbackNode(raw, hidden: hidden)
+
+            var tags: [String]
+            // 顺手打上主屏两大专区的标：115 网盘里新扫进来的片，
+            // 不用等站上片单更新，扫完就会自己出现在 Jasna / LTX 那两格
+            switch n.cat {
+            case "115·欧美":   tags = ["欧美", "115·欧美"]
+            case "115·Lada":   tags = ["115·Lada", "Lada", "无码破解", "Jasna无码破解"]
+            case "115·LTX":    tags = ["115·LTX", "LTX", "无码破解", "LTX无码破解"]
+            case "115·4K无码": tags = ["115·4K无码", "4K无码", "无码破解",
+                                       n.src == "LTX" ? "LTX无码破解" : "Jasna无码破解"]
+            case "国产":       tags = ["国产"]
+            case "115·卡卡中文字幕": tags = ["欧美", "115·欧美", "卡卡欧美中文字幕"]
+            case "115·LTX&LADA合集":
+                // 合集那一格自己一张卡，同时仍然算进 LTX / Jasna 两路，
+                // 免得这两区因为归并少了一半片
+                var t = ["115·LTX&LADA合集", "无码破解"]
+                if n.src == "LTX" { t += ["LTX", "115·LTX", "LTX无码破解"] }
+                else { t += ["Lada", "115·Lada", "Jasna无码破解"] }
+                tags = t
+            default:           tags = ["无码破解"]
+            }
+            // 老库里这一批（扫的时候还没有「卡卡」这一格）：按所在目录名再认一遍，
+            // 认得出的补标，不用重新扫一遍网盘就能进那一区
+            if !tags.contains("卡卡欧美中文字幕"),
+               n.cat == CloudLibrary.kakaCat || CloudLibrary.isKakaSeries(n.folder) {
+                tags.append("卡卡欧美中文字幕")
+                if !tags.contains("欧美") { tags.append("欧美") }
+            }
+            if !n.res.isEmpty { tags.append(n.res) }
+            if n.is4K && !tags.contains("4K") { tags.append("4K") }
+            // 老库里扫进来的欧美片（那时还没有「115·欧美」这一区）：按片名再认一遍，
+            // 认得出的补上「欧美」标，欧美区不用重新扫网盘也能收全
+            if !tags.contains("欧美"), CloudLibrary.isWesternNode(n) {
+                tags.append("欧美")
+                // 以前这批片被当成日本无码破解扫进来的，那些标要清掉，
+                // 否则它们还会在 Jasna / LTX / 4K 无码区里再冒一遍
+                tags.removeAll {
+                    $0.contains("无码破解") || $0 == "115·4K无码" || $0 == "4K无码" || $0 == "无码破解"
+                }
+                if n.is4K, !tags.contains("欧美4K") { tags.append("欧美4K") }
+            }
+            // 中字版打标：卡片和详情页都会显示「中文字幕」，
+            // 一眼能看出这条播的就是带字幕的那份
+            if CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0 {
+                tags.append("中字")
+            }
+
+            // Lada / LTX 这两区：公开源上有同一部就直接播那条，全程不用登 115。
+            // 标签保留原样（分区靠它归类），只额外加一个「免登录」角标。
+            // 但这条片子手上已经有中字版时，不走公开源——公开源那边没有字幕。
+            var play = ""
+            var page = ""
+            if !CloudLibrary.preferDirect115,
+               !CloudLibrary.preferCN || !tags.contains("中字"),
+               !Cloud115.shared.isLoggedIn,
+               n.cat == "115·Lada" || n.cat == "115·LTX",
+               let hit = FreeSource.shared.hit(for: n.code),
+               hit.play.lowercased().hasPrefix("http"),
+               hit.res != "720P" {          // 画质只认 1080 / 4K，720 那档宁可走 115 原档
+                play = hit.play
+                page = hit.page
+                tags.append("免登录")
+            }
+            let source = "115"
+
+            let json: [String: Any] = [
+                "id": n.id,
+                "title": n.title,
+                "code": n.code,
+                "cover": "",
+                "date": n.date,
+                "tags": tags,
+                "res": n.res,
+                "play": play,
+                "page": page,
+                "source": source,
+                "label": n.cat,
+                "dur": 0,
+                "size": Int(n.size)
+            ]
+            return VideoItem(json: json)
+        }
+    }
+
+    /// 这条播不动时换哪条：先按中字优先找备选，再退回任意能播的备选。
+    private func fallbackNode(_ node: Node, hidden: Set<String>) -> Node {
+        guard hidden.contains(node.id), let alts = node.alts, !alts.isEmpty else { return node }
+        let alive = alts.filter { !hidden.contains($0.id) }
+        guard let pick = alive.first else { return node }
+        var n = node
+        n.id = pick.id
+        n.title = pick.title
+        n.res = pick.res
+        n.h = pick.h
+        return n
+    }
+
+    // MARK: - 版本切换（详情页用）
+
+    /// 某一条片子的所有版本（主条目排第一）。传进来的是 pickcode，
+    /// 主条目的 id 或 alts 里任意一个 id 都能查到。
+    func versions(of pickcode: String) -> [(id: String, title: String, res: String, cn: Bool, current: Bool)] {
+        func pack(_ n: Node) -> [(id: String, title: String, res: String, cn: Bool, current: Bool)] {
+            var list: [(id: String, title: String, res: String, cn: Bool, current: Bool)] = []
+            let mine = n.alts?.contains { $0.id == pickcode } ?? false
+            list.append((id: n.id, title: n.title, res: n.is4K ? "4K" : n.res,
+                         cn: CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0,
+                         current: n.id == pickcode))
+            for a in n.alts ?? [] {
+                let r = (a.h >= 2000 || a.res.uppercased().contains("4K")) ? "4K" : a.res
+                list.append((id: a.id, title: a.title, res: r, cn: a.cn, current: a.id == pickcode))
+            }
+            return mine || n.id == pickcode ? list : []
+        }
+        for n in nodes {
+            let r = pack(n)
+            if !r.isEmpty { return r }
+        }
+        return []
+    }
+
+    /// 用某个版本拼一条能直接丢给播放器的条目。
+    func item(forVersionID id: String, base: VideoItem) -> VideoItem? {
+        guard id != base.id else { return base }
+        for n in nodes {
+            if n.id == id { return makeItem(n) }
+            if let a = (n.alts ?? []).first(where: { $0.id == id }) {
+                var tags = base.tags.filter { $0 != "中字" && $0 != "中文字幕" }
+                if a.cn { tags.append("中字") }
+                if !a.res.isEmpty { tags.append(a.res) }
+                let json: [String: Any] = [
+                    "id": a.id,
+                    "title": a.title,
+                    "fname": a.title,
+                    "code": base.code,
+                    "cover": base.coverPath,
+                    "date": base.date,
+                    "tags": tags,
+                    "res": a.res,
+                    "play": "",
+                    "page": "",
+                    "source": "115",
+                    "label": base.label,
+                    "dur": base.duration
+                ]
+                return VideoItem(json: json)
+            }
+        }
+        return nil
+    }
+
+    /// 单独把一条 Node 转成片单条目（版本切换时用）
+    func makeItem(_ n: Node) -> VideoItem? {
+        var tags = [n.cat]
+        if n.cat == "115·Lada" { tags += ["Lada", "无码破解", "Jasna无码破解"] }
+        if n.cat == "115·LTX" { tags += ["LTX", "无码破解", "LTX无码破解"] }
+        if CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0 { tags.append("中字") }
+        if !n.res.isEmpty { tags.append(n.res) }
+        if n.is4K && !tags.contains("4K") { tags.append("4K") }
+        let json: [String: Any] = [
+            // fname 才是网盘里那个文件的真名，比对同一部片就认它（title 是界面看的）
+            "id": n.id, "title": n.title, "fname": n.title, "code": n.code, "cover": "",
+            "date": n.date, "tags": tags, "res": n.res, "play": "", "page": "",
+            "source": "115", "label": n.cat, "dur": 0
+        ]
+        return VideoItem(json: json)
+    }
+
+    /// 手上的这一条（可能是站上 / 外站源）在 115 里有没有中字版。
+    /// 有就换成 115 那个中字版播 —— 这就是「同一部片有中字版本时优先播中字版本」
+    /// 跨片源那一层：你在站上点开某部片，只要网盘里有对应的中字版，播的就是中字版。
+    func cnTwin(for item: VideoItem) -> Node? {
+        guard CloudLibrary.preferCN else { return nil }
+        let code = item.code.trimmingCharacters(in: .whitespaces)
+        guard !code.isEmpty else { return nil }
+        let want = CloudLibrary.searchKey(code)
+        guard !want.isEmpty else { return nil }
+        let hidden = hiddenIDs
+        for n in nodes where !hidden.contains(n.id) {
+            guard CloudLibrary.searchKey(n.code) == want else { continue }
+            for alt in n.alts ?? [] where alt.cn && !hidden.contains(alt.id) {
+                var v = n
+                v.id = alt.id; v.title = alt.title; v.res = alt.res; v.h = alt.h
+                return v
+            }
+            if CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0 { return n }
+        }
+        return nil
+    }
+
+    /// Lada / LTX 这两区免登录能看多少部（给界面显示）
+    var freeStats: FreeSource.Stats {
+        FreeSource.shared.stats(of: nodes.map { (code: $0.code, cat: $0.cat) })
+    }
+
+    /// 片单里带番号的 Lada / LTX 条目，给「批量补查」用
+    var freeCandidates: [(code: String, cat: String)] {
+        nodes.filter { $0.cat == "115·Lada" || $0.cat == "115·LTX" }
+            .map { (code: $0.code, cat: $0.cat) }
+    }
+}

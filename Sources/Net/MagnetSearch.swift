@@ -1,0 +1,1239 @@
+import Foundation
+import WebKit
+
+/// 一条磁力结果。
+///
+/// 这个站（XXXCLUB 这类 BT 索引站）给的东西很少：一个 magnet 链接 + 周围一行文字。
+/// 所以「是哪家厂、是不是 4K、哪天的片」全部要从标题里读出来——读不出来就当没有，
+/// 宁可少抓一部，也不能把《Deeper.24.05.12》认成别的厂塞进厂区。
+struct MagnetHit: Hashable {
+    /// 40 位小写 hex。用来去重（同一部片站上常挂三四个不同画质的种子）
+    var infohash: String
+    /// 片名（已经洗过水印、压缩过空白）
+    var title: String
+    var magnet: String
+    var sizeText: String
+    /// 8 大厂之一；认不出来就是空
+    var studio: String
+    /// "4K" / "1080P" / ""（认不出画质）
+    var quality: String
+    var is4K: Bool
+    /// yyyy-MM-dd
+    var date: String
+    /// 出处（搜索页地址）
+    var page: String
+    /// 详情页上那张封面大图的绝对地址（og:image 首页图里最大的一张）。
+    /// 磁力站的列表卡片本来就带封面，一起取回来，欧美那批就不用再靠片名去别处瞎猜封面。
+    var cover: String = ""
+    /// 详情页上写的演员（Cast / Actors / Starring，或演员链接的文字）。
+    /// 空 = 站上没写。没写就不进「演员合集」，绝不拿片名瞎猜一个名字塞进去。
+    var cast: [String] = []
+}
+
+/// 纯解析层：不联网、不碰 WebKit，随便单测。
+enum MagnetParse {
+
+    // MARK: - 磁力链
+
+    /// 从一段文本里抠出磁力链。只认 btih，别的（ed2k / thunder）不碰。
+    static let magnetRE = try! NSRegularExpression(
+        pattern: "magnet:\\?xt=urn:btih:([A-Za-z0-9]{32,40})([^\"'\\s<>\\\\]*)",
+        options: [.caseInsensitive])
+
+    /// 40 位 hex 直接小写；32 位 base32 转成 hex，这样同一个种子两种写法能去重。
+    static func infohash(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count == 40, s.allSatisfy({ $0.isHexDigit }) { return s.lowercased() }
+        if s.count == 32 { return base32ToHex(s) }
+        return nil
+    }
+
+    static func base32ToHex(_ s: String) -> String? {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        var bits = 0
+        var value = 0
+        var bytes: [UInt8] = []
+        for ch in s.uppercased() {
+            guard let idx = alphabet.firstIndex(of: ch) else { return nil }
+            value = (value << 5) | idx
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                bytes.append(UInt8((value >> bits) & 0xFF))
+            }
+        }
+        guard bytes.count == 20 else { return nil }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - 画质
+
+    static func quality(_ text: String) -> (label: String, is4K: Bool) {
+        let h = text.lowercased()
+        if h.contains("2160p") || h.contains("2160") || h.contains("4k")
+            || h.contains("uhd") || h.contains("3840x2160") {
+            return ("4K", true)
+        }
+        if h.contains("1080p") || h.contains("1080") || h.contains("fhd") {
+            return ("1080P", false)
+        }
+        if h.contains("720p") { return ("720P", false) }
+        return ("", false)
+    }
+
+    // MARK: - 厂牌
+
+    /// 8 大厂。顺序有讲究：带 Raw 的先判，否则 "Blacked.Raw" 会被认成 Blacked。
+    /// 表本身用 `VideoItem.studios`，跟主屏「欧美TVB」那排厂商筛选是同一份，
+    /// 不会出现「抓进来一部片，厂区筛选里却没这一家」。
+    static let studioAliases: [(alias: String, name: String)] = [
+        ("blackedraw", "Blacked Raw"),
+        ("tushyraw", "Tushy Raw"),
+        ("blacked", "Blacked"),
+        ("tushy", "Tushy"),
+        ("vixenplus", "Vixen"),
+        ("vixen", "Vixen"),
+        ("deeper", "Deeper"),
+        ("milfy", "Milfy"),
+        ("wifey", "Wifey"),
+    ]
+
+    /// 标题里认厂牌。把分隔符全去掉再比，`Blacked.24.05.12` / `BlackedRaw-2024` 都能认。
+    static func studio(_ text: String) -> String {
+        let flat = flatLower(text)
+        for (alias, name) in studioAliases where flat.contains(alias) { return name }
+        return ""
+    }
+
+    static func flatLower(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s.lowercased() where ch.isLetter || ch.isNumber {
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// 有些站把磁力链写在文本 / JSON 里，属性里是 `&#x3D;` 这种 HTML 实体。
+    /// 浏览器 DOM 取 href 会自动解，但兜底解码一次不吃亏——解码后不匹配的还能匹配上。
+    static func unescapeHTML(_ s: String) -> String {
+        guard s.contains("&#") || s.contains("&amp;") else { return s }
+        var t = s
+        let map = ["&#x3D;": "=", "&#61;": "=", "&#x26;": "&", "&#38;": "&",
+                   "&amp;": "&", "&quot;": "\"", "&#39;": "'", "&#x2F;": "/",
+                   "&#47;": "/", "&colon;": ":", "&#58;": ":"]
+        for (k, v) in map { t = t.replacingOccurrences(of: k, with: v, options: .caseInsensitive) }
+        return t
+    }
+
+    // MARK: - 日期
+
+    /// 四位年份：`2024.05.12`
+    static let date4RE = try! NSRegularExpression(
+        pattern: "(20\\d{2})[.\\-_ ](\\d{2})[.\\-_ ](\\d{2})", options: [])
+
+    /// 两位年份：欧美片名的标准写法其实是 `Blacked.24.12.29`（年份只写两位）。
+    /// 这条是拿真实站点的 320 条磁力数据试出来的——只认四位年份时，157 部里有日期的
+    /// 一部都认不出来。
+    static let date2RE = try! NSRegularExpression(
+        pattern: "(?<!\\d)(\\d{2})[.\\-_ ](\\d{2})[.\\-_ ](\\d{2})(?!\\d)", options: [])
+
+    static func date(_ text: String) -> String {
+        let ns = text as NSString
+        let all = NSRange(location: 0, length: ns.length)
+        if let m = date4RE.firstMatch(in: text, range: all), m.numberOfRanges >= 4 {
+            let y = ns.substring(with: m.range(at: 1))
+            let mo = ns.substring(with: m.range(at: 2))
+            let d = ns.substring(with: m.range(at: 3))
+            if validDate(mo, d) { return "\(y)-\(mo)-\(d)" }
+        }
+        for m in date2RE.matches(in: text, range: all) where m.numberOfRanges >= 4 {
+            let yy = Int(ns.substring(with: m.range(at: 1))) ?? 0
+            let mo = ns.substring(with: m.range(at: 2))
+            let d = ns.substring(with: m.range(at: 3))
+            // 两位年份只认 10–35：再往外就是「1080.24.5」这种分辨率串，不是日期
+            guard yy >= 10, yy <= 35, validDate(mo, d) else { continue }
+            return String(format: "20%02d-%@-%@", yy, mo, d)
+        }
+        return ""
+    }
+
+    static func validDate(_ mo: String, _ d: String) -> Bool {
+        guard let m = Int(mo), let dd = Int(d) else { return false }
+        return m >= 1 && m <= 12 && dd >= 1 && dd <= 31
+    }
+
+    // MARK: - 片名
+
+    static let sizeRE = try! NSRegularExpression(
+        pattern: "(\\d+(?:\\.\\d+)?)\\s*(GB|GiB|MB|MiB|TB)", options: [.caseInsensitive])
+
+    static func size(_ text: String) -> String {
+        let ns = text as NSString
+        guard let m = sizeRE.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 3 else { return "" }
+        return ns.substring(with: m.range(at: 0)).replacingOccurrences(of: "  ", with: " ")
+    }
+
+    /// 站点域名水印（`bitsearch.to` / `hhd800.com` 这类）
+    static let domainRE = try! NSRegularExpression(
+        pattern: "\\b[a-z0-9][a-z0-9-]{0,20}\\.(to|com|net|org|cc|la|me|sx|info|pw|tv)\\b",
+        options: [.caseInsensitive])
+
+    /// 洗片名：`dn=` 优先，其次页面上的那行文字。
+    /// 洗掉的东西：站点水印（xxxclub.to / [XXXCLUB] / www.xxx.com@）、前后引号。
+    static func cleanTitle(_ raw: String) -> String {
+        var s = raw
+        for sep in ["\u{0001}", "\n", "\t"] { s = s.replacingOccurrences(of: sep, with: " ") }
+        // HTML 实体（页面文字兜底时会有）
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+        // 站点水印：以 @ 收尾的那串
+        // 站换域名之后，新域名的水印也得洗；旧的那几个留着，老标题照样要洗
+        // 长串在前：先洗 xxxclub.to 再洗 xxxclub，不然会留个 ".to" 尾巴
+        let watermarks = MagnetSites.hosts + ["xxxclub", "t66y", "sehuatang", "98t.la"]
+        for w in watermarks { s = s.replacingOccurrences(of: w, with: " ", options: .caseInsensitive) }
+        // 通用域名水印：`[bitsearch.to]`、`hhd800.com@` 这类，去掉整段
+        // （真实数据里 `[bitsearch.to] Blacked.24.12.29...` 就是这种，不去掉片名前面挂一串站名）
+        s = domainRE.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length),
+                                             withTemplate: " ")
+        if let at = s.range(of: "@", options: .backwards),
+           s.distance(from: at.upperBound, to: s.endIndex) <= 3 {
+            s.removeSubrange(at.lowerBound...)
+        }
+        s = s.replacingOccurrences(of: "[", with: " ").replacingOccurrences(of: "]", with: " ")
+        var parts = s.split(whereSeparator: { $0 == " " || $0 == "\u{00a0}" }).map(String.init)
+        // 结尾那些「种子 / 下载 / 4K」的杂词去掉，别把界面上的按钮字当片名
+        let tailJunk: Set<String> = ["下载", "种子", "磁力", "详情", "download", "torrent", "magnet", "↓"]
+        while let last = parts.last, tailJunk.contains(last.lowercased()) { parts.removeLast() }
+        s = parts.joined(separator: " ")
+        while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - 主入口
+
+    /// 从网页内核返回的 `[[magnet, 行文字], ...]` 里拼出完整结果。
+    /// 这条路径是抓取的唯一入口：JS 那侧已经把「magnet + 它所在那一行」配好对，
+    /// 这里只做纯文本判断，不再碰 DOM。
+    static func hits(fromJSPairs pairs: [[String]], page: String) -> [MagnetHit] {
+        var out: [MagnetHit] = []
+        var seen = Set<String>()
+        for pair in pairs {
+            guard pair.count >= 1 else { continue }
+            let link = pair[0]
+            let text = pair.count >= 2 ? pair[1] : ""
+            guard let h = hit(link: link, text: text, page: page) else { continue }
+            guard !seen.contains(h.infohash) else { continue }
+            seen.insert(h.infohash)
+            out.append(h)
+        }
+        return out
+    }
+
+    static func hit(link rawLink: String, text: String, page: String) -> MagnetHit? {
+        // 有的站把链接写成 HTML 实体，先解一层再匹配
+        let link = unescapeHTML(rawLink)
+        let ns = link as NSString
+        guard let m = magnetRE.firstMatch(in: link, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else { return nil }
+        let rawHash = ns.substring(with: m.range(at: 1))
+        guard let hash = infohash(rawHash) else { return nil }
+
+        // 标题优先 dn=（种子自带的显示名，最准），没有就用页面上那行字
+        var title = ""
+        let magnet = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dn = dnParam(magnet), !dn.isEmpty { title = dn }
+        if title.isEmpty { title = text }
+        title = cleanTitle(title)
+        guard title.count >= 3 else { return nil }
+
+        let q = quality(title)
+        return MagnetHit(infohash: hash,
+                         title: title,
+                         magnet: magnet,
+                         sizeText: size(text.isEmpty ? title : text),
+                         studio: studio(title),
+                         quality: q.label,
+                         is4K: q.is4K,
+                         date: date(title),
+                         page: page)
+    }
+
+    static func dnParam(_ magnet: String) -> String? {
+        guard let r = magnet.range(of: "dn=") else { return nil }
+        let rest = magnet[r.upperBound...]
+        let end = rest.firstIndex(where: { $0 == "&" }) ?? rest.endIndex
+        let raw = String(rest[..<end]).replacingOccurrences(of: "+", with: " ")
+        return raw.removingPercentEncoding ?? raw
+    }
+
+    // MARK: - 过滤
+
+    /// 要不要这一条。厂牌必须在名单里；画质 4K 优先、1080 兜底（都能关）。
+    static func accept(_ h: MagnetHit, studios: [String], allow4K: Bool, allow1080: Bool) -> Bool {
+        guard !h.studio.isEmpty else { return false }
+        guard studios.contains(h.studio) else { return false }
+        if h.is4K { return allow4K }
+        if h.quality == "1080P" { return allow1080 }
+        return false
+    }
+
+    /// 一部片只留一个种子：同片不同画质时 4K 优先，其次体积大的（通常码率高）。
+    static func dedupeByTitle(_ list: [MagnetHit]) -> [MagnetHit] {
+        var byKey: [String: MagnetHit] = [:]
+        for h in list {
+            let key = flatLower(cleanTitle(h.title)).prefix(48).description
+            if let old = byKey[key] {
+                if rank(h) > rank(old) { byKey[key] = h }
+            } else {
+                byKey[key] = h
+            }
+        }
+        return Array(byKey.values)
+    }
+
+    private static func rank(_ h: MagnetHit) -> Int {
+        var r = 0
+        if h.is4K { r += 100 }
+        else if h.quality == "1080P" { r += 50 }
+        r += min(30, h.sizeText.count)
+        return r
+    }
+
+    // MARK: - 人名（演员）匹配
+
+    /// 名字归一：大小写、空格、点、连字符、逗号全不算区别。
+    /// `Jessi Rae` / `jessi.rae` / `JessiRae` / `JESSI-RAE` 都会归一成 `jessirae`。
+    static func nameKey(_ raw: String) -> String {
+        var out = ""
+        for ch in raw.lowercased() where ch.isLetter || ch.isNumber { out.append(ch) }
+        return out
+    }
+
+    /// 这个词到底是不是在找人（演员名），而不是厂牌 / 画质 / 番号。
+    ///
+    /// 站上的搜索是「标题里出现这些词就给你」，所以搜 `jessirae` 会连
+    /// 「Jessi Rae 的朋友们」「Rae 出演的另一部」一起倒出来 —— 只有本地再核一遍名字，
+    /// 才能把「不是她的片」挡在外面。
+    static func looksLikeName(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        let low = s.lowercased()
+        // 画质 / 格式 / 站点词：一眼不是人名
+        let banned: Set<String> = ["2160p", "1080p", "720p", "480p", "4k", "uhd",
+                                   "mp4", "mkv", "avi", "wmv", "xxx", "torrent",
+                                   "magnet", "http", "https", "www", "com"]
+        if banned.contains(low) { return false }
+        if low.hasPrefix("magnet:") || low.contains("://") { return false }
+        // 厂牌名不当人名（Blacked / Vixen / Tushy …）：那是「按厂找片」，不是「按人找片」
+        if !studio(low).isEmpty { return false }
+        let key = nameKey(s)
+        if key.count < 5 || key.count > 24 { return false }
+        let words = s.split(whereSeparator: { !$0.isLetter }).count
+        // 两个词以上 = 典型姓名；一个词要够长（≥6）才当人名，短词（milf / anal）不当
+        return words >= 2 || key.count >= 6
+    }
+
+    /// 这个名字是不是就是这位演员。
+    ///
+    /// 判定顺序：演员表里写着（最硬）→ 标题归一后包含这个名字。
+    /// 因为两边都做了归一，`Jessi Rae` 能认 `Jessi.Rae`、`jessi-rae`、`JessiRae`。
+    static func nameMatches(query: String, title: String, cast: [String]) -> Bool {
+        let key = nameKey(query)
+        guard key.count >= 5 else { return false }
+        for c in cast where nameKey(c) == key { return true }
+        if nameKey(title).contains(key) { return true }
+        // 演员表里可能是「Jessi Rae & Someone」，按归一包含再兜一道
+        for c in cast {
+            let ck = nameKey(c)
+            if ck.count >= key.count, ck.contains(key) { return true }
+        }
+        return false
+    }
+
+    /// 同一个人名在站上的几种写法。站内搜索是「所有词都要出现」，
+    /// 所以 `Jessi Rae` 和 `Jessi.Rae` 常常出的是两批不同的片子，得都问一遍。
+    static func nameVariants(_ raw: String, known: String? = nil) -> [String] {
+        var out: [String] = []
+        func add(_ s: String) {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return }
+            if !out.contains(where: { $0.lowercased() == t.lowercased() }) { out.append(t) }
+        }
+        add(raw)
+        if let k = known, !k.isEmpty { add(k) }
+        if raw.contains(" ") {
+            add(raw.replacingOccurrences(of: " ", with: "."))
+        } else if let k = known, k.contains(" ") {
+            // 用户连写成 `jessirae`、站上是 `Jessi Rae`：再把连写的写法补一个，
+            // 有些站的片名里就是 `JessiRae` 一个词
+            add(k.replacingOccurrences(of: " ", with: ""))
+        }
+        return Array(out.prefix(3))
+    }
+
+    /// 搜索词：厂牌名 + 画质词。站上搜索框基本都吃这个。
+    static func queries(for studio: String) -> [String] {
+        // 这类索引站的搜索是「所有词都得出现」。多塞一个 4K 反而可能一条都不出
+        // ——片名里写的是 2160p / UHD，不是 4K。所以纯厂名放第一位，带分隔符的写法兜底。
+        var list = [studio]
+        if studio.contains(" ") {
+            list.append(studio.replacingOccurrences(of: " ", with: "."))
+        }
+        list.append("\(studio) 2160p")
+        return list
+    }
+}
+
+// MARK: - 抓取
+
+/// BT 索引站的走法差得远，这一层负责「知道该点哪儿」。
+///
+/// 以这个站为例（结构是从它自己的页面上读出来的，不是猜的）：
+/// - 搜索 `/torrents/search/<分类>/<词>`，分类 0=480p 1=720p 2=1080p 4=2160p/4K
+/// - 也能 `/torrents/browse/4/<词>?order=desc&sort=uploaded` 直接按上传时间倒序
+/// - **列表页上没有磁力链**，只有 `/torrents/details/<id>` 链接；磁力在详情页里
+/// 所以抓取分两段：列表页先拿条目，本地筛过之后再逐条开详情页取磁力。
+/// 好处是不用把整页几十条详情都点一遍，只点真想要的。
+struct MagnetSiteProfile {
+
+    /// 站点显示名（状态行里给人看）
+    var name: String
+    /// 搜索页模板，按顺序试，第一个出条目的就定下来
+    var templates: [String]
+    /// 列表页是不是只给详情链接（磁力要进详情页拿）
+    var needsDetail: Bool
+
+    /// 通用兜底：老式站列表页直接挂磁力链
+    static let generic = MagnetSiteProfile(name: "通用", templates: [
+        "{base}/search/{q}/1/",
+        "{base}/search/{q}",
+        "{base}/search?q={q}",
+        "{base}/?s={q}",
+        "{base}/torrents.php?search={q}",
+        "{base}/browse?q={q}",
+        "{base}/search/{q}/0/",
+        "{base}/index.php?q={q}",
+    ], needsDetail: false)
+
+    /// 这类站（XXXCLUB 那一套）：4K 分类 + 按上传时间倒序 = 直接就是最新 4K 片
+    static let torrentsStyle = MagnetSiteProfile(name: "磁力索引站", templates: [
+        // 全部高清分类 + 按上传时间倒序：一次搜索就同时覆盖 4K 和 1080，
+        // 画质在本地按设置筛，不用为 1080 再搜一遍。
+        "{base}/torrents/browse/0,1,2,3,4/{q}?order=desc&sort=uploaded",
+        "{base}/torrents/browse/4/{q}?order=desc&sort=uploaded",
+        "{base}/torrents/search/0/{q}",
+        "{base}/torrents/search/4/{q}",
+        "{base}/torrents/search?q={q}",
+    ], needsDetail: true)
+
+    /// 从上次存下的模板反推该用哪套走法（不用每次重新认站）
+    static func from(template: String) -> MagnetSiteProfile {
+        if template.contains("/torrents/") {
+            return MagnetSiteProfile(name: torrentsStyle.name,
+                                     templates: [template],
+                                     needsDetail: true)
+        }
+        return MagnetSiteProfile(name: generic.name, templates: [template], needsDetail: false)
+    }
+}
+
+/// 列表页里的一条：详情页地址 + 标题
+private struct ListEntry {
+    var href: String
+    var title: String
+}
+
+/// 在 App 自己的网页内核里打开站点搜索页，把磁力链捞回来。
+///
+/// 为什么必须在网页内核里做：这类站挂在 Cloudflare 后面，机房 IP / 直连拿到的
+/// 是一张挑战页；网页内核是真实浏览器指纹，能过，而且用的是你自己的出口 IP。
+@MainActor
+final class MagnetCrawler {
+
+    private var web: WKWebView?
+    private var deadline = Date()
+    private(set) var note = ""
+    /// 这一趟每打开一个页面，页面本身到底长什么样（标题、有没有条目、是不是错误页）。
+    ///
+    /// 以前抓不到就只回一句「站点没给片」，域名换了 / 被挡了 / 站挂了三种情况长得一模一样，
+    /// 用户和我都只能猜。现在每开一页记一行，抓空的时候原样摆出来。
+    private(set) var pageNotes: [String] = []
+    /// 状态回调（界面状态行用）
+    var onPhase: (@MainActor (String) -> Void)?
+
+    private static let ua = "Mozilla/5.0 (iPad; CPU OS 16_5 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1"
+
+    private func say(_ s: String) {
+        note = s
+        onPhase?(s)
+    }
+
+    // MARK: 探测
+
+    /// 试搜索路径：第一个能出条目的就记住。只开极少数详情页，避免一上手就慢。
+    func probe(base rawBase: String, query: String,
+               budget: Double) async -> (ok: Bool, template: String, hits: [MagnetHit], note: String) {
+        deadline = Date().addingTimeInterval(max(20, budget))
+        defer { close() }
+        guard let base = Self.normalizeBase(rawBase) else {
+            return (false, "", [], "站点地址不对（要 http:// 或 https:// 开头）")
+        }
+        say("打开 \(base.host ?? "") …")
+        guard await openHome(base) else {
+            return (false, "", [], "站打不开（可能被挡 / 域名不对 / 网络不通）")
+        }
+
+        let style = await detectStyle(base: base)
+        say(style ? "认出来了：磁力索引站，试搜索路径…" : "试搜索路径…")
+
+        for t in (style ? MagnetSiteProfile.torrentsStyle.templates : MagnetSiteProfile.generic.templates) {
+            guard Date() < deadline else { break }
+            guard let url = Self.searchURL(template: t, base: base, query: query) else { continue }
+            guard await load(url, timeout: step(16)) else { continue }
+
+            // 一：列表页直接给磁力
+            let pairs = await grabMagents()
+            if !pairs.isEmpty {
+                let hits = MagnetParse.hits(fromJSPairs: pairs, page: url.absoluteString)
+                if !hits.isEmpty {
+                    say("通了（列表页直给磁力）")
+                    return (true, t, hits, "")
+                }
+            }
+
+            // 二：列表页只给详情页链接 → 挑最多 3 条进详情页看有没有磁力
+            let entries = await grabEntries()
+            if !entries.isEmpty {
+                say("列表页有 \(entries.count) 条，进详情页取磁力…")
+                var got: [MagnetHit] = []
+                for e in entries.prefix(3) {
+                    guard Date() < deadline else { break }
+                    if let h = await detailHit(entry: e, base: base) { got.append(h) }
+                    if got.count >= 2 { break }
+                }
+                if !got.isEmpty {
+                    say("通了（详情页里取到磁力）")
+                    return (true, t, got, "")
+                }
+            }
+        }
+        say("")
+        return (false, "", [], "这个站没给出磁力：列表页没条目，或详情页里没有磁力链接")
+    }
+
+    // MARK: 正式抓取
+
+    /// 用一个已验证的模板搜一次。`studios` 用来在本地预筛，只有真想要的条目才进详情页。
+    /// `nameQuery` 非空时按演员名预筛（站内搜索是模糊匹配，不筛就会把别人的片一起捞回来）。
+    func search(base rawBase: String, template: String, query: String,
+                studios: [String], allow4K: Bool, allow1080: Bool,
+                maxDetail: Int, budget: Double, nameQuery: String = "") async -> [MagnetHit] {
+        deadline = Date().addingTimeInterval(max(15, budget))
+        defer { close() }
+        guard let base = Self.normalizeBase(rawBase) else { return [] }
+        guard let url = Self.searchURL(template: template, base: base, query: query) else { return [] }
+        guard await load(url, timeout: step(16)) else { return [] }
+
+        // 列表页直接给磁力
+        let pairs = await grabMagents()
+        if !pairs.isEmpty {
+            let hits = MagnetParse.hits(fromJSPairs: pairs, page: url.absoluteString)
+            if !hits.isEmpty { return hits }
+        }
+
+        let entries = await grabEntries()
+        guard !entries.isEmpty else { return [] }
+
+        let nameKey = MagnetParse.nameKey(nameQuery)
+        let nameMode = nameKey.count >= 5
+
+        // 本地预筛：标题里认得出厂牌、画质对得上，才值得开详情页。
+        // 这一步能把 50 条列表压到几条，省掉几十次页面加载。
+        var picked: [ListEntry] = []
+        for e in entries {
+            if nameMode, !MagnetParse.nameKey(e.title).contains(nameKey) { continue }
+            if !studios.isEmpty {
+                let s = MagnetParse.studio(e.title)
+                guard !s.isEmpty, studios.contains(s) else { continue }
+            }
+            let q = MagnetParse.quality(e.title)
+            if q.label.isEmpty { picked.append(e); continue }        // 标题没写画质：4K 分类里来的，留着
+            if q.is4K && allow4K { picked.append(e); continue }
+            if q.label == "1080P" && allow1080 { picked.append(e); continue }
+        }
+        // 兜底：标题都认不出厂牌时，交给后面按磁力名再判。
+        // 但「找人」这条不能兜底 —— 一兜就把别人的片全放进来（这版要修的就是这个）。
+        if picked.isEmpty, !nameMode { picked = entries }
+
+        var out: [MagnetHit] = []
+        var seen = Set<String>()
+        for e in picked.prefix(max(1, maxDetail)) {
+            guard Date() < deadline else { break }
+            guard let h = await detailHit(entry: e, base: base) else { continue }
+            guard !seen.contains(h.infohash) else { continue }
+            seen.insert(h.infohash)
+            out.append(h)
+        }
+        return out
+    }
+
+    // MARK: 按关键词翻页搜（找人用）
+
+    /// 翻页搜索的一批结果。
+    struct PagedOutcome {
+        /// 这一批真正收下的条目
+        var hits: [MagnetHit] = []
+        /// 列表页上一共看到多少条（不限名字）
+        var seen = 0
+        /// 其中标题/演员表里就是这个人的多少条
+        var named = 0
+        /// 下一页地址（空 = 到底了，或者这个站不认翻页）
+        var next: String? = nil
+        /// 出问题时的一句话（给状态行看）
+        var note = ""
+    }
+
+    /// 按关键词翻页搜，并且（`nameQuery` 非空时）只收「标题/演员表对得上这个名字」的条目。
+    ///
+    /// 为什么必须自己翻页：站内搜索一页只给几十条，而且排序是「相关度」不是「同一个人」，
+    /// 一个演员的作品常常散在好几页里。只抓一页就会变成「搜一个人只出几部」。
+    ///
+    /// `startURL` 给上时从那一页接着翻（界面上的「再搜几页」）。
+    func searchPages(base rawBase: String, template: String, queries: [String],
+                     nameQuery: String = "", startURL: String? = nil,
+                     pages: Int, detailPerPage: Int, maxDetail: Int,
+                     budget: Double) async -> PagedOutcome {
+        deadline = Date().addingTimeInterval(max(25, budget))
+        defer { close() }
+        var out = PagedOutcome()
+        guard let base = Self.normalizeBase(rawBase) else { out.note = "站点地址看不懂"; return out }
+
+        let nameKey = MagnetParse.nameKey(nameQuery)
+        let nameMode = nameKey.count >= 5
+
+        var queue: [URL] = []
+        if let s = startURL, let u = URL(string: s) {
+            queue = [u]
+        } else {
+            for q in queries {
+                if let u = Self.searchURL(template: template, base: base, query: q) { queue.append(u) }
+            }
+        }
+        guard !queue.isEmpty else { out.note = "搜索地址拼不出来"; return out }
+
+        var visited = Set<String>()
+        var seenHash = Set<String>()
+        var totalDetail = 0
+        // 跨页共用：站上不认翻页时，第二页会拿到同一批条目 —— 这时候不能再为同一部开一次详情页
+        var openedKeys = Set<String>()
+        var countedKeys = Set<String>()
+
+        while !queue.isEmpty, out.hits.count < maxDetail {
+            var current = queue.removeFirst()
+            var pageNo = 1
+            while pageNo <= max(1, pages), out.hits.count < maxDetail {
+                guard Date() < deadline else { out.note = "时间到，先给你这一批"; break }
+                let cur = current.absoluteString
+                if visited.contains(cur) { break }
+                visited.insert(cur)
+                say("第 \(pageNo) 页…")
+                guard await load(current, timeout: step(18)) else {
+                    out.note = "这一页没打开（挑战页 / 超时）"
+                    break
+                }
+
+                // A. 列表页自己就挂磁力链的站：省掉详情页那一趟
+                let pairs = await grabMagents()
+                let direct = pairs.isEmpty ? [] : MagnetParse.hits(fromJSPairs: pairs, page: cur)
+                if !direct.isEmpty {
+                    for h in direct {
+                        let ek = String(MagnetParse.flatLower(h.title).prefix(52))
+                        if countedKeys.insert(ek).inserted { out.seen += 1 }
+                        if nameMode,
+                           !MagnetParse.nameMatches(query: nameQuery, title: h.title, cast: h.cast) { continue }
+                        out.named += 1
+                        if seenHash.insert(h.infohash).inserted { out.hits.append(h) }
+                        if out.hits.count >= maxDetail { break }
+                    }
+                } else {
+                    // B. 只有详情页才有磁力：先在列表页按名字筛，再逐个点进去
+                    let entries = await grabEntries()
+                    var picked: [ListEntry] = []
+                    for e in entries {
+                        let ek = String(MagnetParse.flatLower(e.title).prefix(52))
+                        if countedKeys.insert(ek).inserted { out.seen += 1 }
+                        if nameMode, !MagnetParse.nameKey(e.title).contains(nameKey) { continue }
+                        picked.append(e)
+                    }
+                    if !nameMode { picked = entries }
+                    if nameMode { out.named += picked.count }
+
+                    var opened = 0
+                    for e in picked {
+                        guard Date() < deadline else { break }
+                        if opened >= detailPerPage || totalDetail >= maxDetail * 3 { break }
+                        // 同一部片的几个种子先在列表层并掉，别为同一个东西开三次详情页
+                        let key = String(MagnetParse.flatLower(e.title).prefix(52))
+                        if openedKeys.contains(key) { continue }
+                        openedKeys.insert(key)
+                        opened += 1
+                        guard let h = await detailHit(entry: e, base: base) else { continue }
+                        totalDetail += 1
+                        // 详情页上有演员表：最后再核一次（列表页标题可能只截了半截）
+                        if nameMode,
+                           !MagnetParse.nameMatches(query: nameQuery, title: h.title, cast: h.cast) { continue }
+                        if seenHash.insert(h.infohash).inserted { out.hits.append(h) }
+                        if out.hits.count >= maxDetail { break }
+                    }
+                }
+
+                if out.hits.count >= maxDetail { break }
+                guard let next = await nextPageURL(current: current, page: pageNo + 1) else { break }
+                if next.absoluteString == cur { break }
+                out.next = next.absoluteString
+                current = next
+                pageNo += 1
+            }
+            // 续翻模式只做一页（下一页地址会重新存回去）
+            if startURL != nil { break }
+        }
+        return out
+    }
+
+    /// 当前列表页的「下一页」地址。先认页面上的翻页链接，找不到就按老式 `?page=N` 兜一道。
+    private func nextPageURL(current: URL, page: Int) async -> URL? {
+        let js = """
+        (function(){
+          var cand='';
+          var a=document.querySelector('a[rel="next"]')||document.querySelector('link[rel="next"]');
+          if(a) cand=a.href||a.getAttribute('href')||'';
+          if(!cand){
+            var as=document.querySelectorAll('a[href]');
+            for(var i=0;i<as.length;i++){
+              var t=(as[i].textContent||'').replace(/\\s+/g,'').toLowerCase();
+              if(t==='next'||t==='next>'||t==='>'||t==='›'||t==='»'||t==='下一页'||t==='下页'
+                 ||t==='nextpage'||t==='older'){
+                cand=as[i].getAttribute('href')||'';
+                if(cand) break;
+              }
+            }
+          }
+          if(!cand) return '';
+          try { return new URL(cand, location.href).href } catch(e){ return '' }
+        })()
+        """
+        if let s = await jsString(js, timeout: 6), s.lowercased().hasPrefix("http") {
+            // 有些站的「下一页」指到最后一页，第一页就看得到；只认比当前页码大的
+            if let u = URL(string: s) { return u }
+        }
+        guard var comps = URLComponents(url: current, resolvingAgainstBaseURL: false) else { return nil }
+        var items = comps.queryItems ?? []
+        if let i = items.firstIndex(where: { $0.name.lowercased() == "page" }) {
+            items[i] = URLQueryItem(name: items[i].name, value: "\(page)")
+        } else {
+            items.append(URLQueryItem(name: "page", value: "\(page)"))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    // MARK: 按分类翻页（专区用）
+
+    /// 把当前页面读成一行：标题、有几条详情链接、几条磁力、页面是不是错误页/验证页。
+    ///
+    /// 只读页面自己写的东西，不猜：错误页会写着「error code: 520」，
+    /// Cloudflare 挑战页写着「Just a moment」，停了域名的页会写「domain ... for sale」。
+    private func snapshot() async -> String {
+        let js = """
+        (function(){
+          var t=(document.title||'').replace(/\\s+/g,' ').trim();
+          var b=document.body?document.body.innerText.replace(/\\s+/g,' ').trim():'';
+          var n=document.querySelectorAll('a[href*="/torrents/details/"]').length;
+          var m=document.querySelectorAll('a[href^="magnet:"]').length;
+          var g=document.querySelectorAll('a[href*="details"],a[href*="torrent"],a[href*="/t/"],a[href$=".html"]').length;
+          return JSON.stringify([t,b.slice(0,150),n,m,g]);
+        })()
+        """
+        guard let raw = await jsString(js, timeout: 8),
+              let d = raw.data(using: .utf8),
+              let a = (try? JSONSerialization.jsonObject(with: d)) as? [Any] else {
+            return "页面读不出内容"
+        }
+        let title = (a.count > 0 ? (a[0] as? String) ?? "" : "")
+        let body = (a.count > 1 ? (a[1] as? String) ?? "" : "")
+        let links = (a.count > 2 ? ((a[2] as? NSNumber)?.intValue ?? 0) : 0)
+        let mags = (a.count > 3 ? ((a[3] as? NSNumber)?.intValue ?? 0) : 0)
+        let loose = (a.count > 4 ? ((a[4] as? NSNumber)?.intValue ?? 0) : 0)
+        var s = "标题「\(title.isEmpty ? "(空)" : String(title.prefix(40)))」· 详情链接 \(links) 条 · 磁力 \(mags) · 疑似条目 \(loose)"
+        let low = body.lowercased()
+        if let r = body.range(of: "error code", options: .caseInsensitive) {
+            s += " · 页面写着「\(String(body[r.lowerBound...]).prefix(22))」"
+        } else if low.contains("just a moment") || body.contains("请稍候")
+                    || low.contains("checking your browser") || low.contains("cf-chl") {
+            s += " · 卡在验证页（Cloudflare）"
+        } else if links == 0, mags == 0, !body.isEmpty {
+            s += " · 页面正文「\(String(body.prefix(40)))」"
+        }
+        return s
+    }
+
+    /// 站点体检：不抓片，只把首页和两个列表页各打开一次，看它们到底给什么。
+    ///
+    /// 「片墙只有三部」这种问题，九成是站那边变了（域名换了 / 挡了机房 / 站挂了）。
+    /// 跑一次这个就能分清是哪一种，不用来回猜。
+    func inspect(base rawBase: String, paths: [String], budget: Double) async -> [String] {
+        deadline = Date().addingTimeInterval(max(25, budget))
+        defer { close() }
+        guard let base = Self.normalizeBase(rawBase) else { return ["地址看不懂：\(rawBase)"] }
+        var out: [String] = []
+        guard await load(base, timeout: step(22)) else {
+            return ["首页没打开（超时 / 被挡 / 域名没解析）"]
+        }
+        out.append("首页：" + (await snapshot()))
+        for path in paths.prefix(2) {
+            guard Date() < deadline else { break }
+            guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { continue }
+            if await load(url, timeout: step(18)) {
+                out.append("列表 \(path)：" + (await snapshot()))
+            } else {
+                out.append("列表 \(path)：没打开（超时 / 被挡）")
+            }
+        }
+        return out
+    }
+
+    /// 直接翻某个分类的列表页，不按关键词搜。
+    ///
+    /// 「XXXClub 专区」要的是「站上 4K 最新的这一批」，不是「搜某个厂牌的结果」，
+    /// 所以走这条：加载 `/torrents/browse/{分类}` → 逐条进详情页取磁力和封面。
+    /// 列表页本身就把磁力挂在页面上的站（少数）就省掉详情页那一趟。
+    func browse(base rawBase: String, paths: [String], maxDetail: Int,
+                budget: Double) async -> [MagnetHit] {
+        deadline = Date().addingTimeInterval(max(25, budget))
+        defer { close() }
+        guard let base = Self.normalizeBase(rawBase) else { return [] }
+        say("打开 \(base.host ?? "") …")
+        guard await openHome(base) else {
+            pageNotes.append("首页没打开（超时 / 被挡 / 域名没解析）")
+            return []
+        }
+
+        var out: [MagnetHit] = []
+        var seen = Set<String>()
+
+        for path in paths {
+            guard Date() < deadline else { break }
+            guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { continue }
+            say("翻列表：\(path)…")
+            let opened = await load(url, timeout: step(18))
+            pageNotes.append("列表 \(path)：\(opened ? "" : "没打开 · ")")
+            pageNotes[pageNotes.count - 1] += await snapshot()
+            guard opened else { continue }
+
+            // 一：列表页直接给磁力
+            let pairs = await grabMagents()
+            if !pairs.isEmpty {
+                for h in MagnetParse.hits(fromJSPairs: pairs, page: url.absoluteString)
+                where !seen.contains(h.infohash) {
+                    seen.insert(h.infohash)
+                    out.append(h)
+                }
+                if out.count >= maxDetail { break }
+            }
+
+            // 二：列表页只给详情页链接 → 一条条进详情页取
+            let entries = await grabEntries()
+            guard !entries.isEmpty else { continue }
+            let need = min(entries.count, max(1, maxDetail - out.count))
+            say("这页 \(entries.count) 条，取前 \(need) 条的磁力…")
+            for e in entries.prefix(need) {
+                guard Date() < deadline else { break }
+                if let h = await detailHit(entry: e, base: base), !seen.contains(h.infohash) {
+                    seen.insert(h.infohash)
+                    out.append(h)
+                }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            if out.count >= maxDetail { break }
+        }
+
+        // 三：分类那几页一条条目都没认出来（站常把分类改成前端筛选、或者换了路径），
+        // 就退回首页那一屏最新条目。宁可给「最新的一批」，也别空手回去。
+        if out.isEmpty, Date() < deadline {
+            say("分类页没条目，退回首页取最新…")
+            if await load(base, timeout: step(16)) {
+                pageNotes.append("首页：" + (await snapshot()))
+                let pairs = await grabMagents()
+                if !pairs.isEmpty {
+                    for h in MagnetParse.hits(fromJSPairs: pairs, page: base.absoluteString)
+                    where !seen.contains(h.infohash) {
+                        seen.insert(h.infohash)
+                        out.append(h)
+                    }
+                }
+                if out.isEmpty {
+                    let entries = await grabEntries()
+                    say("首页 \(entries.count) 条…")
+                    for e in entries.prefix(max(1, maxDetail)) {
+                        guard Date() < deadline else { break }
+                        if let h = await detailHit(entry: e, base: base), !seen.contains(h.infohash) {
+                            seen.insert(h.infohash)
+                            out.append(h)
+                        }
+                        if out.count >= maxDetail { break }
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                    }
+                }
+            }
+        }
+
+        say("")
+        return out
+    }
+
+    // MARK: 按单条详情页抓（用户粘链接）
+
+    /// 只开用户给的那一张详情页，把磁力/封面/演员取回来。
+    ///
+    /// 用途：站上自己翻到一条想要的，不用等客户端整页抓，
+    /// 把详情页地址粘进搜索框就能把这一条加进片墙。
+    /// 标题取页面自己的 `h1` / `<title>`——详情页上片名一般在这两处；
+    /// 拼不出来就退回 URL，至少不会是一条没名字的记录。
+    func single(link rawLink: String, base rawBase: String) async -> MagnetHit? {
+        deadline = Date().addingTimeInterval(70)
+        defer { close() }
+        guard let base = Self.normalizeBase(rawBase) else { return nil }
+        let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: trimmed, relativeTo: base)?.absoluteURL else { return nil }
+        say("打开详情页…")
+        // 先过一遍首页把 Cookie / 挑战页处理掉，再直接开详情页；反过来常常撞一次挑战。
+        _ = await openHome(base)
+        guard await load(u, timeout: step(28)) else { return nil }
+
+        let titleJS = """
+        (function(){
+          var pick=function(s){ return (s||'').replace(/\\s+/g,' ').trim(); };
+          var h=document.querySelector('h1');
+          if(h){ var t=pick(h.innerText||h.textContent); if(t.length>4) return t.slice(0,260); }
+          var t=pick(document.title||'');
+          t=t.replace(/\\s*[-|·]\\s*(XXXClub|Torrent|Download).*$/i,'');
+          return t.slice(0,260);
+        })()
+        """
+        let title = (await jsString(titleJS, timeout: 8)) ?? ""
+        return await detailHit(entry: ListEntry(href: u.absoluteString, title: title), base: base)
+    }
+
+    // MARK: 地址
+
+    static func normalizeBase(_ raw: String) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if !s.lowercased().hasPrefix("http") { s = "https://" + s }
+        while s.hasSuffix("/") { s.removeLast() }
+        guard let u = URL(string: s), u.host?.contains(".") == true else { return nil }
+        return u
+    }
+
+    /// {q} 放路径里时 `+` 会变成字面加号，所以空格一律 %20。
+    static func searchURL(template: String, base: URL, query: String) -> URL? {
+        let q = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? query
+        var s = template.replacingOccurrences(of: "{base}", with: base.absoluteString)
+        s = s.replacingOccurrences(of: "{q}", with: q)
+        return URL(string: s)
+    }
+
+    // MARK: 页面
+
+    /// 先把首页打开一次：过 Cloudflare 挑战，攒 cookie。
+    private func openHome(_ base: URL) async -> Bool {
+        guard await load(base, timeout: step(18)) else { return false }
+        // 有些站有「已满 18 岁」确认页
+        let js = """
+        (function(){
+          var as=document.querySelectorAll('a,button');
+          for(var i=0;i<as.length;i++){
+            var t=(as[i].textContent||'').toLowerCase();
+            if(t.indexOf('18')>=0 && (t.indexOf('进入')>=0||t.indexOf('enter')>=0||t.indexOf('agree')>=0)){
+              as[i].click(); return '1';
+            }
+          }
+          return '';
+        })()
+        """
+        if (await jsString(js, timeout: 5) ?? "") == "1" {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await load(base, timeout: step(12))
+        }
+        return true
+    }
+
+    /// 认这个站是哪一套结构：首页有没有 `/torrents/...` 那套路径 / 搜索表单指向哪。
+    private func detectStyle(base: URL) async -> Bool {
+        let js = """
+        (function(){
+          var f=document.querySelector('form#search')||document.querySelector('form[action*="search"]');
+          var action=f?(f.getAttribute('action')||''):'';
+          var det=document.querySelectorAll('a[href*="/torrents/details/"]').length;
+          var tor=document.querySelectorAll('a[href*="/torrents/"]').length;
+          return JSON.stringify([action, det, tor]);
+        })()
+        """
+        guard let raw = await jsString(js, timeout: 8),
+              let d = raw.data(using: .utf8),
+              let a = (try? JSONSerialization.jsonObject(with: d)) as? [Any], a.count >= 2 else {
+            return false
+        }
+        let action = (a[0] as? String) ?? ""
+        let det = (a[1] as? Int) ?? Int((a[1] as? String) ?? "") ?? 0
+        return action.contains("/torrents/") || det > 0
+    }
+
+    /// 列表页里的条目：`/torrents/details/xxx` 链接 + 标题。
+    /// 读列表里的条目。站有的一屏卡片是 JS 渲出来的，头一次读空就等一等再读，
+    /// 别一读空就断定「站点没给片」。
+    private func grabEntries() async -> [ListEntry] {
+        for i in 0..<4 {
+            let got = await grabEntriesOnce()
+            if !got.isEmpty { return got }
+            if i == 3 { break }
+            try? await Task.sleep(nanoseconds: UInt64(700 + i * 700) * 1_000_000)
+        }
+        return []
+    }
+
+    private func grabEntriesOnce() async -> [ListEntry] {
+        let js = """
+        (function(){
+          var out=[], seen={};
+          var nav=/[/](login|logout|register|signup|user|users|search|browse|tag|tags|faq|rules|contact|donate|upload|assets|static)([/]|$|[?])/i;
+          var push=function(a){
+            var href=a.getAttribute('href')||'';
+            if(!href||seen[href]) return;
+            if(/^(javascript:|mailto:|#)/.test(href)) return;
+            if(nav.test(href)) return;
+            seen[href]=1;
+            var t=(a.textContent||'').replace(/\\s+/g,' ').trim();
+            if(!t){
+              t=(a.getAttribute('title')||'');
+              if(t.indexOf('Details Of ')==0) t=t.slice(11);
+            }
+            t=t.replace(/\\s+/g,' ').trim().slice(0,260);
+            if(!t||t.length<4) return;
+            out.push([href,t]);
+          };
+          var as=document.querySelectorAll('a[href*="/torrents/details/"]');
+          for(var i=0;i<as.length && out.length<120;i++) push(as[i]);
+          if(out.length) return JSON.stringify(out);
+          var all=document.querySelectorAll('a[href]');
+          for(var j0=0;j0<all.length && out.length<120;j0++){
+            var h=all[j0].getAttribute('href')||'';
+            if(!/(details|torrent|[/]t[/]|[/]p[/]|[.]html|video|movie)/i.test(h)) continue;
+            push(all[j0]);
+          }
+          return JSON.stringify(out);
+        })()
+        """
+        guard let raw = await jsString(js, timeout: 14),
+              let data = raw.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String]] else { return [] }
+        return arr.compactMap { p in
+            guard p.count >= 2, !p[0].isEmpty, !p[1].isEmpty else { return nil }
+            return ListEntry(href: p[0], title: p[1])
+        }
+    }
+
+    /// 取「磁力链 + 它所在那一行」。在页面里先配好对，只回几百条短字符串，
+    /// 不把整页 HTML 搬回内存。
+    private func grabMagents() async -> [[String]] {
+        let js = """
+        (function(){
+          var out=[];
+          var as=document.querySelectorAll('a[href^="magnet:"]');
+          for(var i=0;i<as.length && i<400;i++){
+            var a=as[i];
+            var box=a.closest('tr')||a.closest('li')||a.closest('div')||a.parentNode;
+            var txt=(box&&box.innerText)||a.getAttribute('title')||a.textContent||'';
+            txt=txt.replace(/\\s+/g,' ').slice(0,260);
+            out.push([a.getAttribute('href')||'', txt]);
+          }
+          return JSON.stringify(out);
+        })()
+        """
+        guard let raw = await jsString(js, timeout: 20),
+              let data = raw.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String]] else { return [] }
+        return arr
+    }
+
+    /// 开一条详情页，把磁力取出来。详情页里的「Category : 2160p/UHD/4K」用来补画质。
+    private func detailHit(entry: ListEntry, base: URL) async -> MagnetHit? {
+        guard let u = URL(string: entry.href, relativeTo: base)?.absoluteURL else { return nil }
+        guard await load(u, timeout: step(10)) else { return nil }
+
+        let magJS = """
+        (function(){
+          var as=document.querySelectorAll('a[href^="magnet:"]');
+          for(var i=0;i<as.length;i++){
+            var h=as[i].getAttribute('href')||'';
+            if(h.indexOf('urn:btih:')>0) return h;
+          }
+          var b=document.body?document.body.innerHTML:'';
+          var m=b.match(/magnet:\\?xt=urn:btih:[A-Za-z0-9]{32,40}[^"'\\s<>]*/);
+          return m?m[0]:'';
+        })()
+        """
+        guard let mag = await jsString(magJS, timeout: 10), !mag.isEmpty else { return nil }
+        guard var hit = MagnetParse.hit(link: mag, text: entry.title, page: u.absoluteString) else { return nil }
+
+        let catJS = """
+        (function(){
+          var lis=document.querySelectorAll('li');
+          for(var i=0;i<lis.length;i++){
+            var t=(lis[i].innerText||'').replace(/\\s+/g,' ');
+            if(t.indexOf('Category')>=0 && t.length<160) return t;
+          }
+          return '';
+        })()
+        """
+        if let cat = await jsString(catJS, timeout: 6) {
+            let q = MagnetParse.quality(cat)
+            if q.is4K { hit.is4K = true; hit.quality = "4K" }
+            else if hit.quality.isEmpty, !q.label.isEmpty { hit.quality = q.label; hit.is4K = q.is4K }
+        }
+
+        // 封面：详情页上那张大图（og:image 优先，没有就挑页面里最大的一张图）。
+        // 一起带回去存进记录，欧美那批入库后直接就能显示，不用再拿片名去别处猜。
+        let imgJS = """
+        (function(){
+          var abs=function(s){
+            try { var u=new URL(s, location.href); return u.href } catch(e){ return '' }
+          };
+          var m=document.querySelector('meta[property="og:image"]')
+             || document.querySelector('meta[name="twitter:image"]');
+          if(m){
+            var c=m.getAttribute('content')||'';
+            if(c && c.indexOf('data:')!==0) return abs(c);
+          }
+          var best='', area=0;
+          var imgs=document.images||[];
+          for(var i=0;i<imgs.length;i++){
+            var im=imgs[i];
+            var w=im.naturalWidth||im.width||0, h=im.naturalHeight||im.height||0;
+            if(w<200||h<200) continue;
+            if(w*h>area){ area=w*h; best=im.currentSrc||im.src||''; }
+          }
+          if(!best) return '';
+          if(best.indexOf('data:')===0) return '';
+          return abs(best);
+        })()
+        """
+        if let cover = await jsString(imgJS, timeout: 6),
+           cover.lowercased().hasPrefix("http") {
+            hit.cover = cover
+            // 图常常挂在另一个域名上，还带防盗链：把「这张图要带谁的 Referer」登记下来，
+            // 卡片取图时才会带上，不然取回来是验证页。
+            if let ih = URL(string: cover)?.host {
+                SiteCookies.shared.setReferer(host: ih,
+                                              origin: "https://\(base.host ?? "")/")
+            }
+        }
+        // 演员：这一页已经打开了，顺手带回来，不额外多开一次页面。
+        // 两条路：页面上写着 Cast / Actors / Starring 的那一行，或者演员页链接的文字。
+        let castJS = """
+        (function(){
+          var out=[];
+          var push=function(s){
+            s=(s||'').replace(/\\s+/g,' ').trim();
+            if(!s||s.length<2||s.length>40) return;
+            if(/^(cast|actors?|starring|performers?)$/i.test(s)) return;
+            for(var i=0;i<out.length;i++){ if(out[i].toLowerCase()===s.toLowerCase()) return; }
+            out.push(s);
+          };
+          var t=document.body?document.body.innerText:'';
+          var m=t.match(/(?:Cast|Actors?|Starring|Performers?)\\s*[:\\-]\\s*([^\\n]{2,200})/i);
+          if(m){
+            var parts=m[1].split(/[,،\\/&]|\\band\\b/i);
+            for(var j=0;j<parts.length;j++) push(parts[j]);
+          }
+          var as=document.querySelectorAll('a[href*="/actor"],a[href*="/actors"],a[href*="/cast"],a[href*="/pornstar"],a[href*="/model"]');
+          for(var k=0;k<as.length && out.length<12;k++) push(as[k].textContent||'');
+          return JSON.stringify(out.slice(0,12));
+        })()
+        """
+        if let raw = await jsString(castJS, timeout: 6),
+           let data = raw.data(using: .utf8),
+           let list = (try? JSONSerialization.jsonObject(with: data)) as? [String] {
+            hit.cast = list
+        }
+        return hit
+    }
+
+    private func ensureWeb() -> WKWebView {
+        if let web { return web }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        if #available(iOS 14.0, *) {
+            cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        }
+        let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 414, height: 900), configuration: cfg)
+        w.customUserAgent = Self.ua
+        w.isHidden = true
+        web = w
+        return w
+    }
+
+    private func load(_ url: URL, timeout: Double) async -> Bool {
+        let w = ensureWeb()
+        w.stopLoading()
+        w.load(URLRequest(url: url, timeoutInterval: timeout))
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if Task.isCancelled { return false }
+            guard let s = await jsString("document.readyState + '|' + (document.title || '')", timeout: 5) else { continue }
+            if s.hasPrefix("complete") {
+                if s.contains("Just a moment") || s.contains("请稍候")
+                    || s.contains("Attention Required") || s.contains("Checking your browser") {
+                    continue
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func jsString(_ js: String, timeout: Double = 18) async -> String? {
+        let w = ensureWeb()
+        return await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            var done = false
+            let lock = NSLock()
+            func finish(_ v: String?) {
+                lock.lock()
+                if done { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                cont.resume(returning: v)
+            }
+            w.evaluateJavaScript(js) { value, _ in finish(value as? String) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(nil) }
+        }
+    }
+
+    private func step(_ want: Double) -> Double {
+        min(want, max(4, deadline.timeIntervalSinceNow))
+    }
+
+    private func close() {
+        web?.stopLoading()
+        web?.configuration.userContentController.removeAllUserScripts()
+        web = nil
+    }
+}

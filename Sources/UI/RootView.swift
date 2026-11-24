@@ -1,0 +1,1344 @@
+import SwiftUI
+import Combine
+import UIKit
+import UniformTypeIdentifiers
+
+/// 主屏。布局照网页夜匣来：顶栏（品牌 + 搜索 + 收藏/历史/排行）、分类条、
+/// 筛选条、区块标题 + 卡片网格。iPad 横屏一行排开，竖屏分两行，四向旋转都跟着变。
+struct RootView: View {
+    @EnvironmentObject var store: AppStore
+    /// 回到前台就顺手核对一次 missav 的新片（隔 3 分钟以上才真去拉）
+    @Environment(\.scenePhase) private var scenePhase
+    /// 补图信号不再挂在主屏上：每补到一张就整屏重算一次，一千多张卡挨个重建，
+    /// 边滚边补就是一路卡。现在这一信号只在卡片自己那一格里生效（见 CardCover）。
+    @State private var selected: VideoItem?
+    @State private var showSettings = false
+    /// 主屏封面大小（设置里能改）。用 @State 存一份：KernelSettings 不是可观察对象，
+    /// 设置页里改完关掉，这里读一次新值才会重新算列数、重排一次网格。
+    @State private var coverLevel = KernelSettings.coverSize.rawValue
+    /// 专区列表不再常驻在主页上，点「切换」才弹出来
+    @State private var showCats = false
+    @State private var importing = false
+    @State private var importMsg: String?
+    /// 欧美 8 大厂周更的进度（跑的时候这一行会跟着变）
+    @ObservedObject private var weekly = StudioWeekly.shared
+    /// 欧美TVB 只收 4K（这一区的默认口径）。改完让 store 重算一次筛选。
+    @State private var euOnly4K = VaultCategory.eutvbOnly4K
+    /// 只留本地：开着的时候顶栏挂一个小标，别让人忘了自己在断网状态
+    @ObservedObject private var localOnly = LocalOnlyMode.shared
+    /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
+    /// 一千多部一次交给 ForEach，光备数据在 A10X 上就是肉眼可见的一下卡。
+    @State private var renderCap = 150
+
+    var body: some View {
+        GeometryReader { geo in
+            let wide = geo.size.width >= 800
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    header(wide: wide)
+                    if store.section == .home {
+                        categoryBar
+                    }
+                    filterBar
+                    // MissAV 区按番号搜索时，站上还在现搜：给一行实话，
+                    // 免得用户以为「就这几条，搜不到」。
+                    if store.section == .home, store.category == .missav, store.missavSearching {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .tint(Theme.gold)
+                            Text("正在 missav 站内搜（新旧一起翻）…")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.dim)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 6)
+                    }
+                    if store.section == .home && store.category == .eutvb {
+                        weeklyBar
+                    }
+                    content
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        // 播放页那颗 ‹ / × 点了直接回这儿：把详情页这张卡一起收掉，
+        // 不用再从详情页点第二下（以前要连点两下才回得到主屏）。
+        .onReceive(NotificationCenter.default.publisher(for: .nvBackToHome)) { _ in
+            selected = nil
+        }
+        .sheet(isPresented: $showCats) {
+            categoryPicker
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $selected) { item in
+            DetailView(item: item)
+                .environmentObject(store)
+        }
+        // 设置页走全屏，不再用 iPad 的那种卡片弹层：
+        // 卡片弹层带拖拽手势，老机器上拖到一半卡住就整页点不动。
+        .fullScreenCover(isPresented: $showSettings) {
+            // 先铺一层底，等弹层动画走完再建设置页。老 iPad 上「弹层动画」和
+            // 「一整页控件首次布局」撞在同一帧里，主线程容易直接堵死（表现就是闪退）。
+            SettingsCover()
+                .environmentObject(store)
+        }
+        .alert("本地视频", isPresented: Binding(
+            get: { importMsg != nil },
+            set: { if !$0 { importMsg = nil } }
+        )) {
+            Button("好", role: .cancel) { importMsg = nil }
+        } message: {
+            Text(importMsg ?? "")
+        }
+        .task {
+            store.refreshLocal()
+            // 打开 App 第一眼要立刻有东西：先把手上的片单铺上屏（纯内存 + 本机缓存），
+            // 别等网络。以前这里是「先等 115 片单载入 → 再等免登录源索引 → 才拉站上片单」，
+            // 全串在一条线上，网一慢就是十几秒空白转圈。
+            store.refreshCloud()
+
+            // 只留本地：这一段联网全跳过。手上那份片单 + 本地片照常铺上屏，
+            // 一条请求都不发——不然「开了只留本地，一进主屏还在偷偷拉片单」就成假开关了。
+            if localOnly.enabled {
+                store.stopMissAVWatch()
+                return
+            }
+
+            // 站上片单是本屏的主要内容，排第一
+            await store.loadIfNeeded()
+
+            // 115 片单：本机缓存没过期就直接用，过期才真去拉
+            await CloudLibrary.shared.bootstrap()
+            store.refreshCloud()
+
+            // 免登录源索引 + 自动配对：不挡首屏，丢到后台慢慢补，补完自己刷一次
+            Task { @MainActor in
+                await FreeSource.shared.refreshIfNeeded(base: Defaults.site)
+                store.refreshCloud()
+                // 三个片源站新上的 Lada / LTX：后台一部部去公开源备用，
+                // 能免登录的就别让你再登 115（受补查配额管着，不会把片源站打懵）
+                await FreeSource.shared.autoMatch(candidates: CloudLibrary.shared.freeCandidates)
+                store.refreshCloud()
+            }
+
+            // 每次冷启动都对一遍 115 网盘：你在「LTX与LADA无码破解合集」这类
+            // 文件夹里刚丢进去的片，开 App 就自己出现在对应的区里，不用手动刷新。
+            // 走快扫——只入档、不探分辨率，几秒出一版，不挡你打开就用。
+            if Cloud115.shared.isLoggedIn {
+                _ = await CloudLibrary.shared.scan(quick: true)
+                await store.reload()
+            }
+        }
+        .onChange(of: showSettings) { open in
+            // 设置页里可能刚改过「主屏封面大小」。关掉时读一次新值，网格当场重排，
+            // 不用退出 App 再进。
+            if !open { coverLevel = KernelSettings.coverSize.rawValue }
+        }
+        .onChange(of: store.section) { _ in renderCap = 150 }
+        .onChange(of: store.category) { cat in
+            // 换区就回到第一批，别把上一区滑出来的页数带过来
+            renderCap = 150
+            // 进 MissAV 无码破解这一区就立刻核对一次（3 分钟内的不重复拉），
+            // 停在这一区时每 3 分钟自己再看一眼
+            if cat == .missav, store.section == .home {
+                Task { await store.checkMissAV(force: false, silent: false) }
+                store.startMissAVWatch()
+            } else {
+                store.stopMissAVWatch()
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:
+                // 只留本地：回前台也不去问任何人，本地片和收藏照样在
+                if localOnly.enabled {
+                    store.stopMissAVWatch()
+                    break
+                }
+                // 回前台：网盘里刚丢进去的片补进来（时间窗内不重复扫）
+                Task { @MainActor in
+                    await CloudLibrary.shared.quickSyncIfStale()
+                    await store.reload()
+                }
+                Task { await store.checkMissAV(force: false, silent: true) }
+                // 回前台问一次 XXXClub 那边在下的片：下完了就能直接播
+                Task { await XxxClub.shared.harvest() }
+                if store.category == .missav, store.section == .home { store.startMissAVWatch() }
+            case .background:
+                store.stopMissAVWatch()
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - 本地视频导入
+
+    private var localVideoTypes: [UTType] {
+        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
+        for ext in LocalLibrary.videoExts {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        }
+        // 有些容器系统不认，兜一个「任意文件」，选完靠扩展名过滤
+        types.append(.item)
+        return Array(Set(types))
+    }
+
+    /// 直接弹系统文件选择器（不经过 SwiftUI 的 sheet，iPadOS 16 上 sheet 里弹会没反应）
+    private func presentImporter() {
+        FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true) { urls in
+            handlePick(urls)
+        } onCancel: {
+            importing = false
+        }
+    }
+
+    private func handlePick(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        importing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = LocalLibrary.shared.importURLs(urls)
+            DispatchQueue.main.async {
+                importing = false
+                store.refreshLocal()
+                if r.added > 0 {
+                    importMsg = "已导入 \(r.added) 部" + (r.failed > 0 ? "，\(r.failed) 个没成功" : "")
+                } else {
+                    importMsg = "没导进来，看看选的是不是视频文件"
+                }
+            }
+        }
+    }
+
+    // MARK: - 顶栏
+
+    @ViewBuilder
+    private func header(wide: Bool) -> some View {
+        if wide {
+            HStack(alignment: .center, spacing: 18) {
+                brand
+                searchBar
+                    .frame(maxWidth: 460)
+                Spacer(minLength: 12)
+                if localOnly.enabled { localOnlyChip }
+                navButtons
+            }
+            .padding(.horizontal, 26)
+            .padding(.top, 16)
+            .padding(.bottom, 8)
+        } else {
+            VStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    brand
+                    Spacer(minLength: 8)
+                    if localOnly.enabled { localOnlyChip }
+                    navButtons
+                }
+                searchBar
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var brand: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Theme.gold.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "film")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("夜匣")
+                    .font(.system(size: 24, weight: .black))
+                    .foregroundColor(Theme.text)
+                Text("NIGHTVAULT")
+                    .font(.system(size: 9, weight: .heavy))
+                    .tracking(2.2)
+                    .foregroundColor(Theme.gold.opacity(0.7))
+            }
+        }
+    }
+
+    /// 只留本地挂着的时候顶栏那颗小标：点一下回到本地库去关掉
+    private var localOnlyChip: some View {
+        Button {
+            store.section = .local
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "wifi.slash").font(.system(size: 10, weight: .bold))
+                Text("只留本地").font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundColor(Theme.gold)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Theme.gold.opacity(0.12))
+                .overlay(Capsule().stroke(Theme.gold.opacity(0.4), lineWidth: 1)))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var searchBar: some View {
+        SearchFieldBar()
+            .environmentObject(store)
+    }
+
+    private var navButtons: some View {
+        HStack(spacing: 9) {
+            NavIconButton(icon: "square.grid.2x2",
+                          active: store.section == .home) {
+                store.section = .home
+            }
+            NavIconButton(icon: "heart",
+                          active: store.section == .favorite,
+                          badge: store.favorites.count) {
+                store.section = .favorite
+                // 进收藏页先自检一遍：老版本只留了 id 的、下完以后 id 变了的、
+                // 快照和 ids 对不上的，都在这一步对齐，不用用户自己找按钮。
+                store.repairFavorites()
+            }
+            NavIconButton(icon: "clock.arrow.circlepath",
+                          active: store.section == .history) {
+                store.section = .history
+            }
+            NavIconButton(icon: "chart.bar",
+                          active: store.section == .rank) {
+                store.section = .rank
+            }
+            NavIconButton(icon: "internaldrive",
+                          active: store.section == .local) {
+                store.section = .local
+            }
+            NavIconButton(icon: "arrow.clockwise") {
+                // 只留本地开着的时候刷新是没意义的：与其让人看着转圈失败，
+                // 不如直说现在断着网。
+                if localOnly.enabled {
+                    ToastHub.shared.show("只留本地开着，先到本地库关掉再刷新")
+                    return
+                }
+                Task {
+                    // 点刷新就顺手去 115 对一遍：网盘里新丢进去的 LTX / Jasna 新片，
+                    // 扫完自动进主屏那两格，不用等下次冷启动
+                    var added = 0
+                    if Cloud115.shared.isLoggedIn { added = await CloudLibrary.shared.scan() }
+                    await store.reload()
+                    ToastHub.shared.show(added > 0
+                        ? "115 同步到 \(added) 部新片，已进对应专区"
+                        : "已经是最新的了")
+                }
+            }
+            NavIconButton(icon: "slider.horizontal.3") {
+                // 开设置前先把内存里那堆解出来的封面放掉：
+                // 翻一会儿片单，内存里可能躺着上百张位图，再叠一个设置页就容易顶到天花板。
+                // 下次滑回去会从磁盘缓存重新读，图不丢，只是重新解一遍。
+                ImageStore.shared.trimMemory()
+                showSettings = true
+            }
+        }
+    }
+
+    // MARK: - 分类条
+
+    private var homeCategories: [VaultCategory] {
+        // MILFY 已并入「欧美TVB」，不再单独占一格
+        // 「无码破解」「中文字幕」「4K 原档」这三格已按你要求从客户端去掉
+        // 日本区三个源：Jasna 无码破解 / LTX 无码破解 / MissAV 无码破解
+        // 原来的 Lada / Lada4K / LTX4K / 115·Lada / 115·LTX / 115·4K无码 / 115·无码破解
+        // 都并进这两格，画质（4K / 1080P）交给下面的筛选条
+        // 「LTX&LADA 合集」紧跟 115 库：115 里那个合集文件夹的镜像，
+        // 网盘里新丢进去的片扫一次就自己进这一格
+        let list: [VaultCategory] = [.latest, .jasna, .ltx, .missav,
+                                     .western, .star, .eu4k, .kakaSub, .eutvb,
+                                     .xxxclub, .melissa, .jessi, .ltxLadaPack, .local,
+                                     .domestic, .cloud115]
+        return list
+    }
+
+    /// 欧美 8 大厂那一区的状态条：上次什么时候核的、入库几部、离线中几部。
+    /// 只在这个区出现，别的区不占地方。
+    private var weeklyBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: weekly.running ? "arrow.triangle.2.circlepath" : "film.stack")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(weekly.running ? 1 : 0.85))
+
+            Text(weekly.running
+                 ? (weekly.phase.isEmpty ? "正在跑…" : weekly.phase)
+                 : (weekly.lastNote.isEmpty ? weekly.overview : weekly.lastNote))
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            // 这一区只放 4K：默认开。给一颗能点的：
+            // 4K 那批还在 115 里离线时，先临时放宽看看 1080 的，不至于空一屏。
+            Button {
+                euOnly4K.toggle()
+                VaultCategory.eutvbOnly4K = euOnly4K
+                store.invalidateFilter()
+            } label: {
+                Text(euOnly4K ? "只收 4K" : "全部画质")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(euOnly4K ? Theme.gold : Theme.dim)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule().stroke(euOnly4K ? Theme.gold.opacity(0.55)
+                                                  : Color.white.opacity(0.16),
+                                         lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task { await StudioWeekly.shared.runNow() }
+            } label: {
+                Text(weekly.running ? "跑着…" : "立即检查")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(weekly.running ? Theme.dim.opacity(0.6) : Theme.gold)
+            }
+            .buttonStyle(.plain)
+            .disabled(weekly.running)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
+    }
+
+    /// 主页横向分类条：一格一个专区，横着滑。留在顶栏下面，别动它。
+    private var categoryBar: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(homeCategories) { cat in
+                        CategoryChip(title: cat.title,
+                                     selected: store.category == cat,
+                                     badge: cat == .missav ? store.missavNewIDs.count : 0) {
+                            store.category = cat
+                            store.studio = ""
+                        }
+                    }
+                }
+                .padding(.horizontal, 26)
+            }
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 1)
+        }
+    }
+
+    /// 专区列表（点「切换」才出来）
+    private var categoryPicker: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(homeCategories) { cat in
+                    Button {
+                        store.category = cat
+                        store.studio = ""
+                        showCats = false
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(cat.title)
+                                .font(.system(size: 15, weight: store.category == cat ? .bold : .regular))
+                                .foregroundColor(store.category == cat ? Theme.gold : Theme.text)
+                            if cat == .missav, !store.missavNewIDs.isEmpty {
+                                Text("\(store.missavNewIDs.count) 新")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(Theme.gold)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Theme.gold.opacity(0.15)))
+                            }
+                            Spacer(minLength: 6)
+                            let n = store.count(for: cat)
+                            if n > 0 {
+                                Text("\(n)")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Theme.dim.opacity(0.75))
+                            }
+                            if store.category == cat {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(Theme.gold)
+                            }
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 13)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1)
+                        .padding(.leading, 22)
+                }
+            }
+            .padding(.vertical, 8)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - 筛选条
+
+    private var showFilterBar: Bool {
+        // 按你的要求：主页每个区顶上那一排（全部女优 / 画质 / N 部）整条撤掉了。
+        // 只留本地视频那一格——那儿那一行不是筛选，是「导入视频」的唯一入口，
+        // 撤了就没法往库里加片了。
+        if store.section == .local { return false }
+        if store.section == .home {
+            return store.category == .local
+        }
+        return true
+    }
+
+    private var filterBar: some View {
+        Group {
+            if showFilterBar {
+                HStack(spacing: 12) {
+                    if store.section == .home {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                if (store.category == .western || store.category == .eutvb
+                                    || store.category == .eu4k),
+                                   !store.studiosInLibrary.isEmpty {
+                                    FilterChip(title: store.category == .eutvb ? "全部厂商" : "全部大厂",
+                                               selected: store.studio.isEmpty) {
+                                        store.studio = ""
+                                    }
+                                    ForEach(store.studiosInLibrary, id: \.self) { name in
+                                        FilterChip(title: name, selected: store.studio == name) {
+                                            store.studio = (store.studio == name) ? "" : name
+                                        }
+                                    }
+                                    // 欧美 4K 里清一色 4K，再摆画质条只会把自己筛成空白
+                                    // （卡卡那一格 1080/4K 混着，画质条要留着）
+                                    if store.category != .eu4k {
+                                        ForEach(QualityFilter.allCases) { q in
+                                            FilterChip(title: q.title, selected: store.quality == q) {
+                                                store.quality = q
+                                            }
+                                        }
+                                    }
+                                } else if [.jasna, .ltx, .missav].contains(store.category) {
+                                    // 日本区：女优是自动识别出来的，按她筛；画质跟在后面
+                                    FilterChip(title: "全部女优", selected: store.actress.isEmpty) {
+                                        store.actress = ""
+                                    }
+                                    ForEach(store.actressesInLibrary, id: \.self) { name in
+                                        FilterChip(title: name, selected: store.actress == name) {
+                                            store.actress = (store.actress == name) ? "" : name
+                                        }
+                                    }
+                                    ForEach(QualityFilter.allCases) { q in
+                                        FilterChip(title: q.title, selected: store.quality == q) {
+                                            store.quality = q
+                                        }
+                                    }
+                                } else {
+                                    ForEach(QualityFilter.allCases) { q in
+                                        FilterChip(title: q.title, selected: store.quality == q) {
+                                            store.quality = q
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+
+                    if store.section == .home && store.category == .local {
+                        Button {
+                            presentImporter()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if importing {
+                                    ProgressView().tint(Theme.gold).scaleEffect(0.7)
+                                } else {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                Text(importing ? "导入中…" : "导入视频")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundColor(Theme.gold)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Theme.gold.opacity(0.12))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .stroke(Theme.gold.opacity(0.28), lineWidth: 1))
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        // 本地这一格是「往里加片」的地方；删片子、看占了多少 G 在本地库那一页。
+                        // 放在这儿是为了好找：加了片之后下一步多半就是想清掉旧的。
+                        Button {
+                            store.section = .local
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "internaldrive")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("管理 / 删片")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundColor(Theme.dim)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("\(visibleItems.count) 部")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim.opacity(0.8))
+                        .fixedSize()
+                }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    private var headerCountText: String {
+        if store.section == .rank { return "按上架时间排序 · \(visibleItems.count) 部" }
+        return "共 \(visibleItems.count) 部"
+    }
+
+    // MARK: - 内容
+
+    private var content: some View {
+        Group {
+            if store.section == .local {
+                // 本地库：占用、按番号对缺口、只留本地开关，全在这一页
+                LocalVaultView()
+                    .environmentObject(store)
+            } else if store.section == .home && store.category == .xxxclub {
+                // XXXClub 在线：独立一页（片墙 / 演员合集 / 点开就下），
+                // 数据不走 store，全在 XxxClub 自己那儿
+                XxxClubView()
+                    .environmentObject(store)
+            } else if store.section == .home && store.category == .cloud115 {
+                Cloud115LibraryView()
+            } else if store.loading && store.items.isEmpty {
+                VStack(spacing: 16) {
+                    ProgressView().tint(Theme.gold).scaleEffect(1.3)
+                    Text("正在取片单…").font(.system(size: 14)).foregroundColor(Theme.dim)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = store.errorText, store.items.isEmpty {
+                EmptyStateView(icon: "antenna.radiowaves.left.and.right.slash",
+                               title: "没连上",
+                               detail: err + "\n检查一下网络，或到设置里换站点地址。",
+                               actionTitle: "重试") {
+                    Task { await store.reload() }
+                }
+            } else if visibleItems.isEmpty && store.section == .home && store.category == .local {
+                EmptyStateView(icon: "folder.badge.plus",
+                               title: "还没有本地视频",
+                               detail: "点下面这个按钮从「文件」里挑片子，\n或者用文件 App 把视频拖进夜匣的文件夹。",
+                               actionTitle: "导入视频") {
+                    presentImporter()
+                }
+            } else if visibleItems.isEmpty && store.section == .home && store.category == .domestic {
+                EmptyStateView(icon: "flag",
+                               title: emptyTitle,
+                               detail: emptyDetail,
+                               actionTitle: "去 115 库扫一遍") {
+                    store.category = .cloud115
+                }
+            } else if visibleItems.isEmpty && store.section == .home && store.hasItemsInCategory {
+                // 这一区有片，只是被搜索词或画质条件筛掉了：给一颗按钮一键放开，
+                // 别让人对着「这个筛选下没有片」干瞪眼
+                EmptyStateView(icon: emptyIcon, title: emptyTitle, detail: emptyDetail,
+                               actionTitle: store.query.isEmpty ? "切回全部画质" : "清空搜索") {
+                    if store.query.isEmpty { store.quality = .all } else { store.setQuery("") }
+                }
+            } else if visibleItems.isEmpty && store.section == .favorite {
+                EmptyStateView(icon: emptyIcon,
+                               title: emptyTitle,
+                               detail: favoriteEmptyDetail,
+                               actionTitle: store.query.isEmpty ? "重新整理收藏" : "清空搜索") {
+                    if store.query.isEmpty {
+                        ToastHub.shared.show(store.repairFavorites())
+                    } else {
+                        store.setQuery("")
+                    }
+                }
+            } else if visibleItems.isEmpty {
+                EmptyStateView(icon: emptyIcon, title: emptyTitle, detail: emptyDetail)
+            } else {
+                grid
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var visibleItems: [VideoItem] {
+        // store 那边带缓存，内容没变就原样返回，不再每次重绘全量 filter + sort
+        let list = store.visibleList
+        return store.section == .rank ? Array(list.prefix(60)) : list
+    }
+
+    /// 这一帧真正交给网格的条目。
+    ///
+    /// LazyVGrid 只建可见的那几格，但 ForEach 的数据得一次性备齐；一千多部片子时，
+    /// 备份数据 + 网格做布局记账这两步在 A10X 上就是滑起来一顿一顿的来源之一。
+    /// 现在一次只给 150 条，滑到末尾那格（哨兵）再放下一批。
+    /// 榜单本来只取 60 条，不参与分页。
+    private var renderedItems: [VideoItem] {
+        let all = visibleItems
+        if store.section == .rank { return all }
+        return all.count > renderCap ? Array(all.prefix(renderCap)) : all
+    }
+
+    /// 还有多少条没交出去（界面底部那行提示用）
+    private var hiddenItemCount: Int {
+        max(0, visibleItems.count - renderedItems.count)
+    }
+
+    private var emptyIcon: String {
+        if !store.query.isEmpty { return "magnifyingglass" }
+        switch store.section {
+        case .favorite: return "heart"
+        case .history:  return "clock.arrow.circlepath"
+        case .rank:     return "chart.bar"
+        case .local:    return "internaldrive"
+        case .home:     return "tray"
+        }
+    }
+
+    private var emptyTitle: String {
+        if !store.query.isEmpty { return "没搜到" }
+        switch store.section {
+        case .favorite: return "还没有收藏"
+        case .history:  return "还没有观看记录"
+        case .rank:     return "榜单暂时没有内容"
+        case .local:    return "本地库还空着"
+        case .home:
+            switch store.category {
+            case .domestic:  return "国产专区还空着"
+            case .missav:    return "MissAV 这边还没取到片单"
+            case .kakaSub:   return "卡卡欧美中文字幕还没收到片"
+            case .cloudLada, .cloudLtx, .cloud4k, .cloudOther, .cloud115:
+                if store.hasItemsInCategory { return "这个筛选下没有片" }
+                return "这一类还没有片"
+            default:         return "这一类还空着"
+            }
+        }
+    }
+
+    /// 收藏页空着的时候，把真实数字摆出来。
+    /// 「心形亮了收藏页却空的」这种情况以前无从判断，现在一眼能看出是没存上还是没取出来。
+    private var favoriteEmptyDetail: String {
+        var s = ""
+        // 搜过的词还挂在筛选里，收藏页就会被筛成空的。这一页以前只写「还没有收藏」，
+        // 心形明明亮着，看着就像收藏丢了。现在把原因摆在第一行。
+        if !store.query.isEmpty {
+            s += "收藏被搜索词「\(store.query)」筛空了——收藏本身还在，点下面「清空搜索」就都回来了。\n\n"
+        }
+        s += "在片子上点心形，就会存到这里。"
+        s += "\n\n收藏记录：\(store.favHealth)"
+        if !store.favStoreNote.isEmpty {
+            s += "\n\(store.favStoreNote)"
+        }
+        if store.section == .favorite && store.favorites.count > 0 {
+            s += "\n心形已经亮着、这里还是空的，点下面「重新整理收藏」把它们捞回来。"
+        }
+        return s
+    }
+
+    private var emptyDetail: String {
+        if !store.query.isEmpty { return "换个关键词试试，番号或片名都行。" }
+        switch store.section {
+        case .favorite: return "在片子上点心形，就会存到这里。"
+        case .history:  return "点开任何一部片子，这里自动记录，能接着上次的进度看。"
+        case .rank:     return "换个分类看看。"
+        case .local:    return "点「导入」从「文件」里挑片子。"
+        case .home:
+            switch store.category {
+            case .domestic:
+                return "国产这一区收的是你 115 里名字带「国产 / 大陆 / 国内」的文件夹，扫到就自动进来，4K 也留在这儿。\n前提是 115 登着：点下面「去 115 库扫一遍」，登录还活着就直接扫；过期了先在那边重登一次。"
+            case .missav:
+                return "点一下刷新再试；还是空的，说明这次没拉到，过会儿再来。"
+            case .kakaSub:
+                return "这一格收的是你 115 里「电报卡卡欧美中文字幕视频」那个文件夹里的片，别处的片不会混进来。\n去「115 库」点一次同步，扫到就自动进来；目录改名了就把新名字发我，我把规则补上。\n部数比网盘少，就去「115 库」看那行「卡卡目录列出 N 条」的自查，点一下能复制。"
+            case .cloudLada, .cloudLtx, .cloud4k, .cloudOther, .cloud115:
+                if store.hasItemsInCategory {
+                    return "把筛选条切回「全部画质」，片子就出来了。"
+                }
+                return "这批片子来自你在客户端里挂载的 115 目录。先点一下左上角刷新；还是没有，去「115 库」看一眼登录和挂载目录。"
+            default:
+                return "换个分类看看。"
+            }
+        }
+    }
+
+    /// MissAV 无码破解区的实时状态条：上次什么时候核对的、这一轮多了几部、
+    /// 以及一颗「立即检查」。自动更新平时自己跑，这个只是让人看得见它在跑。
+    private var missavLiveBar: some View {
+        HStack(spacing: 9) {
+            Image(systemName: store.missavChecking
+                  ? "arrow.triangle.2.circlepath" : "bolt.horizontal.circle")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(Theme.gold)
+            Text(missavLiveText)
+                .font(.system(size: 12))
+                .foregroundColor(Theme.dim)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button {
+                Task { await store.checkMissAV(force: true) }
+            } label: {
+                Text(store.missavChecking ? "核对中…" : "立即检查")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(store.missavChecking ? Theme.dim : Theme.gold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().stroke(Theme.gold.opacity(store.missavChecking ? 0.2 : 0.55),
+                                                 lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(store.missavChecking)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.gold.opacity(0.16), lineWidth: 1))
+    }
+
+    private static let missavClock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private var missavLiveText: String {
+        if store.missavChecking { return "正在核对 missav 最新无码破解…" }
+        var parts: [String] = []
+        if let at = store.missavCheckedAt {
+            parts.append("上次核对 " + Self.missavClock.string(from: at))
+        }
+        if !store.missavNote.isEmpty { parts.append(store.missavNote) }
+        parts.append(store.missavNewIDs.count > 0
+                     ? "新片 \(store.missavNewIDs.count) 部（带 NEW）"
+                     : "每 3 分钟自己看一次，有新片自动进来")
+        return parts.joined(separator: " · ")
+    }
+
+    private var grid: some View {
+        GeometryReader { geo in
+            // 一列多宽由「封面大小」这档决定（设置 → 主屏封面）。以前写死 190，
+            // 12.9 寸横屏一排挤 7 张，封面太小。
+            let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
+            let gap = cover.gap
+            // 欧美TVB 区：封面整区走横版 16:9（那些片子站上给的本来就是横版剧照），
+            // 列宽也按横版那一档算——同一档横框要比竖框宽，一排比日本区少一张。
+            // 收藏 / 历史 / 排行 / 别的专区一律不动，还是 2:3 竖版。
+            let wideCover = store.section == .home && store.category == .eutvb
+            let columnWidth = wideCover ? cover.wideColumnWidth : cover.columnWidth
+            let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 主页上分类条下面那条「分类名 + 共 N 部」整条不要了（你要求删的
+                    // 就是这一条）。收藏 / 历史 / 排行这几页还留着，用来认页。
+                    if store.section != .home {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(store.sectionTitle)
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundColor(Theme.text)
+                            Text(headerCountText)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Theme.dim.opacity(0.75))
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 26)
+                        .padding(.top, 4)
+                        .padding(.bottom, 14)
+                    }
+
+                    if store.category == .missav && store.section == .home {
+                        missavLiveBar
+                            .padding(.horizontal, 26)
+                            .padding(.bottom, 12)
+                    }
+
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap),
+                                             count: cols),
+                              alignment: .leading,
+                              spacing: 24) {
+                        // 普通列表直接按 id 走，不再 Array(enumerated()) 造一份带序号的临时数组
+                        // ——那是每次重绘都为一千多条各建一个元组，白烧 CPU。
+                        // 只有榜单要序号，而榜单只取前 60 条，代价可以忽略。
+                        if store.section == .rank {
+                            ForEach(Array(renderedItems.enumerated()), id: \.element.id) { idx, item in
+                                VideoCard(item: item,
+                                          coverURL: store.coverURL(for: item, thumb: true),
+                                          record: store.record(for: item),
+                                          isFavorite: store.isFavorite(item),
+                                          titleSize: cover.titleFont,
+                                          coverWide: wideCover,
+                                          brand: wideCover ? BrandMark.badge(for: item) : nil,
+                                          rankNo: idx + 1,
+                                          isNew: store.isNewMissAV(item),
+                                          tapped: {
+                                              store.markMissAVSeen(item)
+                                              selected = item
+                                          },
+                                          onFav: { store.toggleFavorite(item) },
+                                          canRemove: item.source == "115",
+                                          onRemove: {
+                                              let n = CloudLibrary.shared.remove(ids: [item.id])
+                                              guard n > 0 else { return }
+                                              store.refreshCloud()
+                                              ToastHub.shared.show("已从库里移除（网盘文件没动，115 库 → 清理 里能恢复）")
+                                          })
+                            }
+                        } else {
+                            ForEach(renderedItems) { item in
+                                VideoCard(item: item,
+                                          coverURL: store.coverURL(for: item, thumb: true),
+                                          record: store.record(for: item),
+                                          isFavorite: store.isFavorite(item),
+                                          titleSize: cover.titleFont,
+                                          coverWide: wideCover,
+                                          brand: wideCover ? BrandMark.badge(for: item) : nil,
+                                          isNew: store.isNewMissAV(item),
+                                          tapped: {
+                                              store.markMissAVSeen(item)
+                                              selected = item
+                                          },
+                                          onFav: { store.toggleFavorite(item) },
+                                          canRemove: item.source == "115",
+                                          onRemove: {
+                                              let n = CloudLibrary.shared.remove(ids: [item.id])
+                                              guard n > 0 else { return }
+                                              store.refreshCloud()
+                                              ToastHub.shared.show("已从库里移除（网盘文件没动，115 库 → 清理 里能恢复）")
+                                          })
+                            }
+
+                            // 哨兵格：LazyVGrid 只在它快滑进屏幕时才会创建这一格，
+                            // 所以它一出现就说明「快到底了」，这时候才放下一批。
+                            // 不做「一次全渲染」——那一千多条的数据准备和布局记账，
+                            // 在老机器上就是滑起来顿一下的直接原因。
+                            if hiddenItemCount > 0 {
+                                VStack(spacing: 6) {
+                                    ProgressView().scaleEffect(0.6).tint(Theme.gold)
+                                    Text("还有 \(hiddenItemCount) 部，往下滑自己接着加载")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Theme.dim.opacity(0.7))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 18)
+                                .onAppear {
+                                    renderCap = min(renderCap + 150, visibleItems.count)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 26)
+                    .padding(.bottom, 36)
+                }
+            }
+            .refreshable {
+                // 下拉 = 立刻让 missav 那边核对一次，不看 3 分钟的时间窗
+                if store.category == .missav && store.section == .home {
+                    await store.checkMissAV(force: true)
+                } else {
+                    await store.reload()
+                }
+            }
+            .onAppear { CoverStore.shared.claimAll(Array(visibleItems.prefix(80))) }
+            .onChange(of: store.listSignature) { _ in
+                // 以前这里是拿整份 id 数组去比，一千多条每次重绘都重算一遍
+                CoverStore.shared.claimAll(Array(visibleItems.prefix(120)))
+            }
+        }
+    }
+}
+
+// MARK: - 卡片
+
+/// 跟网页主屏的卡片同构：2:3 封面、左上番号、右上画质、右下心形、名称两行、底下一行分类和日期。
+struct VideoCard: View {
+    let item: VideoItem
+    let coverURL: URL?
+    let record: WatchRecord?
+    let isFavorite: Bool
+    /// 番号 + 片名这行的字号。跟着「主屏封面大小」走：封面放大，字也放大一点。
+    var titleSize: CGFloat = 13.5
+    /// 封面用横版框（16:9，欧美区那套）。默认竖版 2:3。
+    var coverWide: Bool = false
+    /// 封面左上角那枚厂牌记号（VIXEN / BLACKED…）。只给欧美TVB 区传，别处传 nil 就什么都不画。
+    var brand: BrandMark.Badge? = nil
+    var rankNo: Int? = nil
+    /// 这一轮新上来的片（MissAV 破解区自动更新标出来的）
+    var isNew: Bool = false
+    let tapped: () -> Void
+    let onFav: () -> Void
+    /// 115 库扫进来的条目才给：长按「从库里移除」（只动本机片单，网盘文件不动）
+    var canRemove: Bool = false
+    var onRemove: () -> Void = {}
+
+    /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
+    /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
+    private var titleLine: Text {
+        let name = item.titleWithoutCode
+        let base = Text(name.isEmpty ? item.displayTitle : name)
+            .font(.system(size: titleSize))
+            .foregroundColor(Theme.text)
+        guard !item.code.isEmpty else { return base }
+        return Text(item.code)
+            .font(.system(size: titleSize, weight: .semibold))
+            .foregroundColor(Theme.gold.opacity(0.92))
+            + Text("  ")
+            + base
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    // 整卡的点击区放在最底下这一层。
+                    // 以前是套在整个 VStack 上的 `.onTapGesture`，它跟封面上那颗心形按钮
+                    // 抢同一块地方：手指点心形偶尔被整卡手势吞掉，心形不变、收藏也没进库，
+                    // 用户看到的就是「点了没反应、收藏页还是空的」。
+                    // 现在封面这一格只有这一层透明视图接点击，心形按钮浮在它上面自己收自己的。
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { tapped() }
+
+                    // 卡片不再挂投影：一屏十几张卡各算一次高斯模糊，滚动时全压在 GPU 上，
+                    // A10X 这种老芯片最吃不消。立体感靠外面那圈一像素描边就够，几乎不要钱。
+                    CardCover(item: item, primary: coverURL,
+                              maxPixel: coverWide ? 760 : 560,
+                              wideFrame: coverWide)
+                        .aspectRatio(coverWide ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
+                        .allowsHitTesting(false)
+
+                    // 左上角原来挂番号，现在番号挪到封面下面那一行（跟 missav 一样），
+                    // 图片上不再重复一遍，画面干净点、也不挡封面。
+                    // 欧美区在这挂一枚厂牌记号（VIXEN / BLACKED / TUSHY RAW…），
+                    // 扫一眼就知道是哪家的片，不用翻到片名那行去找。
+                    // 自动更新留意到的新片在同一行的右边挂 NEW，点开过一次就消。
+                    if brand != nil || isNew {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 5) {
+                                if let brand {
+                                    BrandChip(badge: brand)
+                                }
+                                if isNew {
+                                    Text("NEW")
+                                        .font(.system(size: 10, weight: .heavy))
+                                        .foregroundColor(Color(red: 0.08, green: 0.06, blue: 0.03))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2.5)
+                                        .background(Capsule().fill(Theme.gold))
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(7)
+                    }
+
+                    // 右上：画质 / 中字
+                    VStack {
+                        HStack {
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 4) {
+                                if let badge = item.resolutionBadge {
+                                    Text(badge)
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(Color(red: 0.08, green: 0.06, blue: 0.03))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(RoundedRectangle(cornerRadius: 4)
+                                            .fill(Theme.gold.opacity(0.92)))
+                                }
+                                // 这条播的是中字版：主屏上直接标出来，
+                                // 不用点进去才知道这部有字幕
+                                if item.hasChineseSubtitle {
+                                    Text("中字")
+                                        .font(.system(size: 10, weight: .heavy))
+                                        .foregroundColor(Theme.gold)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color.black.opacity(0.82)))
+                                        .overlay(RoundedRectangle(cornerRadius: 4)
+                                            .stroke(Theme.gold.opacity(0.7), lineWidth: 0.8))
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(7)
+
+                    // 排行榜序号
+                    if let rankNo {
+                        VStack {
+                            HStack {
+                                Text("\(rankNo)")
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundColor(Theme.gold)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.82))
+                                    .clipShape(RoundedCorner(radius: 8, corners: [.bottomRight]))
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    // 底部：时长 + 收藏心形
+                    VStack {
+                        Spacer()
+                        HStack(alignment: .bottom) {
+                            if !item.durationText.isEmpty {
+                                Text(item.durationText)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 3)
+                                        .fill(Color.black.opacity(0.7)))
+                            }
+                            Spacer()
+                            Button(action: onFav) {
+                                Image(systemName: isFavorite ? "heart.fill" : "heart")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(isFavorite ? Theme.gold : Color(white: 0.82))
+                                    .frame(width: 30, height: 30)
+                                    .background(Circle().fill(Color.black.opacity(0.7)))
+                                    .overlay(Circle().stroke(
+                                        isFavorite ? Theme.gold.opacity(0.45) : Color.white.opacity(0.12),
+                                        lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(7)
+
+                    // 观看进度
+                    if let record, record.progress > 0.01 {
+                        VStack {
+                            Spacer()
+                            Rectangle()
+                                .fill(Theme.gold)
+                                .frame(height: 3)
+                                .scaleEffect(x: min(max(record.progress, 0), 1), y: 1, anchor: .leading)
+                        }
+                    }
+                }
+                .overlay(
+                    // 描边只是一根一像素的线，用纯色就够；以前这里是渐变，一千多张卡各算一遍没意义
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Theme.gold.opacity(0.2), lineWidth: 0.9)
+                )
+
+                // 跟 missav 一样：封面下面第一行是番号，紧接着是片名。
+                // 番号用金色，一眼能认出是哪一部；片名里自带的番号先剥掉，不重复显示。
+                titleLine
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(height: 36, alignment: .top)
+                    .contentShape(Rectangle())
+                    .onTapGesture { tapped() }
+
+                HStack(spacing: 8) {
+                    if !item.categoryText.isEmpty {
+                        Text(item.categoryText)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Theme.gold.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    if !item.date.isEmpty {
+                        Text(item.date)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Theme.dim.opacity(0.6))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { tapped() }
+            }
+            .contextMenu {
+                if canRemove {
+                    Button(role: .destructive) { onRemove() } label: {
+                        Label("从库里移除（网盘文件不动）", systemImage: "trash")
+                    }
+                }
+                Button { onFav() } label: {
+                    Label(isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? "heart.slash" : "heart")
+                }
+            }
+            .task(id: item.id) {
+                // 站上没给封面（115 库整批、本地没抽到帧）：进视野就去公开站问一次。
+                // claim 自己幂等，重复问不会重复排队。
+                guard coverURL == nil else { return }
+                CoverStore.shared.claim(item)
+            }
+    }
+}
+
+/// 卡片上那一格封面。
+///
+/// 站上自带封面的（大多数）直接用，什么信号都不订阅，滚动时零额外开销。
+/// 只有「站上没图、等兜底补」的那些才在这一格里盯补图信号：
+/// 补到一张只让这一格重画，主屏那一千多张卡不再跟着整屏重算。
+struct CardCover: View {
+    let item: VideoItem
+    let primary: URL?
+    /// 按目标尺寸解码的像素上限。竖版 560 够用；横版框更宽，给到 760。
+    var maxPixel: Int = 560
+    /// 框是横的（欧美区）：里面放竖版海报要居中，别裁。
+    var wideFrame: Bool = false
+
+    var body: some View {
+        if let primary {
+            // 站上这张图挂了也去问一次兜底，跟以前一样；这一支不订阅补图信号，
+            // 所以大多数卡片滚动时一点额外开销都没有
+            //
+            // 卡片宽 170～330pt，用不着 800×1200 的原图：按 560px 解，一张 0.8MB 变 0.2MB。
+            // 标题在封面下面，封面自己那层渐晕也去掉——一屏四十张卡，省的是四十次合成。
+            CoverImage(url: primary, corner: 12, fallback: item.displayTitle,
+                       vignette: false,
+                       onPrimaryFail: { CoverStore.shared.claim(item) },
+                       maxPixel: maxPixel,
+                       tallFit: wideFrame)
+        } else {
+            WaitingCover(item: item, maxPixel: maxPixel, wideFrame: wideFrame)
+        }
+    }
+}
+
+private struct WaitingCover: View {
+    let item: VideoItem
+    var maxPixel: Int = 560
+    var wideFrame: Bool = false
+    @State private var local: URL?
+
+    var body: some View {
+        CoverImage(url: local, corner: 12, fallback: item.displayTitle,
+                   vignette: false,
+                   onPrimaryFail: { CoverStore.shared.claim(item) },
+                   maxPixel: maxPixel,
+                   tallFit: wideFrame)
+            .onAppear { local = CoverStore.shared.cover(for: item) }
+            .onReceive(CoverStore.shared.$rev) { _ in
+                let u = CoverStore.shared.cover(for: item)
+                if u != local { local = u }
+            }
+    }
+}
+
+/// 顶栏那颗搜索框。
+///
+/// 单独立出来，就是为了让打字的时候只有这一小块重画：
+/// 文字存在它自己的 @State 里，往全局状态送的只是「停手之后的结果」。
+/// 以前它直接绑 store.query，按一个键整屏连几千条卡一起重算，A10X 上肉眼可见地卡。
+struct SearchFieldBar: View {
+    @EnvironmentObject var store: AppStore
+    @State private var text: String = ""
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(Theme.dim)
+            TextField("搜番号 / 片名 / 女优，如 SSIS-001", text: $text)
+                .font(.system(size: 15))
+                .foregroundColor(Theme.text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .submitLabel(.search)
+                .onChange(of: text) { v in
+                    store.setQuery(v)
+                }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    store.setQuery("")
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(Theme.dim)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Color.white.opacity(0.07), lineWidth: 1)
+        )
+        .onAppear { text = store.query }
+        // 别处把搜索清掉（空状态那颗按钮）时，把框里的字也跟着清掉
+        .onChange(of: store.appliedQuery.isEmpty) { empty in
+            if empty, !text.isEmpty { text = "" }
+        }
+    }
+}
+
+/// 只给一角做圆角
+struct RoundedCorner: Shape {
+    var radius: CGFloat
+    var corners: UIRectCorner
+
+    func path(in rect: CGRect) -> Path {
+        let p = UIBezierPath(roundedRect: rect,
+                             byRoundingCorners: corners,
+                             cornerRadii: CGSize(width: radius, height: radius))
+        return Path(p.cgPath)
+    }
+}
+
+/// 设置页的外壳：先把底铺上，等弹层动画走完再让真正的设置页出场。
+/// 目的只有一个——别让「弹层动画」和「设置页首次布局」同时压在主线程上。
+/// 老 iPad 上这两件事撞一起，主线程一堵，系统就当 App 卡死了。
+struct SettingsCover: View {
+    @EnvironmentObject var store: AppStore
+    @State private var ready = false
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            if ready {
+                SettingsView()
+                    .environmentObject(store)
+            }
+        }
+        .task {
+            if !ready {
+                // 等弹层动画基本走完再建设置页（260ms 差不多）
+                try? await Task.sleep(nanoseconds: 260_000_000)
+                ready = true
+            }
+        }
+    }
+}

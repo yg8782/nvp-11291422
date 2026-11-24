@@ -1,0 +1,1556 @@
+import Foundation
+import SwiftUI
+import Combine
+
+/// 主屏视图：跟网页夜匣顶栏那几个入口一一对应
+enum HomeSection: String, CaseIterable, Identifiable {
+    case home, favorite, history, rank
+    /// 本地库：不只是一格片单，是一整页面板（占用 / 按番号对缺口 / 只留本地开关）
+    case local
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home:     return "片库"
+        case .favorite: return "收藏"
+        case .history:  return "历史"
+        case .rank:     return "排行"
+        case .local:    return "本地库"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .home:     return "square.grid.2x2"
+        case .favorite: return "heart"
+        case .history:  return "clock.arrow.circlepath"
+        case .rank:     return "chart.bar"
+        case .local:    return "internaldrive"
+        }
+    }
+}
+
+/// 全局状态：片单、分类、搜索、收藏、观看记录。
+@MainActor
+final class AppStore: ObservableObject {
+    @Published var items: [VideoItem] = [] { didSet { invalidateFilter() } }
+    @Published var loading = false
+    @Published var errorText: String?
+    @Published var lastUpdated: String = ""
+
+    @Published var category: VaultCategory = .latest {
+        didSet {
+            // 换专区就把画质 / 厂牌这两个筛选清掉。
+            // 以前它们会跟着带过去：在别的区点了「1080P」，再点进「115·4K无码」，
+            // 里面全是 4K，被 1080P 一筛就是 0 部，看着像「这一区没有片」。
+            if oldValue != category {
+                if quality != .all { quality = .all }
+                if !studio.isEmpty { studio = "" }
+                if !actress.isEmpty { actress = "" }
+            }
+            invalidateFilter()
+            // 切进 MissAV 区、搜索框里又有词：让站上现搜一遍（别的区不搜）
+            kickMissavSearch(appliedQuery)
+        }
+    }
+    /// 输入框里正在打的字。
+    ///
+    /// 故意不是 @Published：它被 TextField 直接绑在全局状态上，
+    /// 每按一个键都会发一次「对象变了」的通知 —— 整屏（连同几千条网格）跟着重算一遍，
+    /// 这才是打字卡的真正原因。现在打字只动输入框自己那一小块，
+    /// 停手之后由 appliedQuery 通知全屏刷一次。
+    private(set) var query: String = ""
+    /// 真正拿去筛的那份关键词（停手之后才更新）
+    @Published private(set) var appliedQuery: String = ""
+    private var queryDebounce: Task<Void, Never>?
+
+    /// 输入框往这边送字
+    func setQuery(_ s: String) {
+        guard query != s else { return }
+        query = s
+        scheduleQueryApply()
+    }
+
+    /// 主屏当前视图：片库 / 收藏 / 历史 / 排行
+    @Published var section: HomeSection = .home {
+        didSet {
+            // 收藏 / 历史这两页不认主屏的搜索词。
+            // 以前搜完切过来，心形明明亮着，这一页却空的——搜的词还在筛，
+            // 谁也想不到是搜索框还在起作用，只当收藏丢了。切过来就把它清掉。
+            if oldValue != section, section == .favorite || section == .history {
+                if !query.isEmpty { setQuery("") }
+                if !appliedQuery.isEmpty {
+                    appliedQuery = ""
+                    missavSearchTask?.cancel()
+                    missavSearching = false
+                    missavHitQuery = ""
+                }
+            }
+            invalidateFilter()
+        }
+    }
+    /// 筛选条
+    @Published var quality: QualityFilter = .all { didSet { invalidateFilter() } }
+    @Published var studio: String = "" { didSet { invalidateFilter() } }
+    /// 女优筛选（日本区三个专区的自动识别结果）
+    @Published var actress: String = "" { didSet { invalidateFilter() } }
+
+    @Published var favorites: Set<String> = [] { didSet { invalidateFilter() } }
+    @Published var history: [String: WatchRecord] = [:] { didSet { invalidateFilter() } }
+
+    /// 收藏卡片的快照：id → 那张卡的字段。
+    ///
+    /// 收藏页以前只拿 favorites 里的 id 去 `items` 里捞，可 XXXClub 片墙、各专区里
+    /// 那批卡本来就不在 `items`（它们不是站上的片单），于是心形点了有反应、
+    /// 收藏页永远显示「还没有收藏」——v301~v304 一直是这个毛病。
+    /// 现在收藏那一刻把整张卡存下来，主库认不到就用它兜底。
+    private var favCards: [String: VideoItem] = [:]
+
+    /// 收藏到底存成什么样了，直接摆到收藏页上。
+    /// 以前这事完全是黑箱：心形亮了、收藏页空着，只能靠猜。现在数字摆在明面上。
+    var favHealth: String {
+        var s = "收藏 \(favorites.count) 条 · 卡片快照 \(favCards.count) 张"
+        // 顺带把盘上那份文件的情况说出来：文件在不在、多大。
+        // 出问题的时候这三个数一比，就知道是没存上、存了没读出来、还是存了读出来了但没铺到页面上。
+        if let attr = try? FileManager.default.attributesOfItem(atPath: favFileURL.path),
+           let bytes = attr[.size] as? Int {
+            s += " · 文件 \(max(1, bytes / 1024))K"
+        } else {
+            s += " · 文件还没生成"
+        }
+        return s
+    }
+    /// 上一次收藏写盘/读盘出的错。非空时收藏页会照实显示。
+    @Published var favStoreNote: String = ""
+
+    private let favKey = "nv.favorites"
+    private let favCardKey = "nv.favCards"
+    private let histKey = "nv.history"
+    private var didLoadOnce = false
+
+    /// 收藏的真正载体：一个 JSON 文件（Documents/nv-favorites.json）。
+    ///
+    /// 以前存在 UserDefaults 里，两处都很脆：
+    ///   · 快照是 `[String: [String: Any]]` 嵌套字典，靠 JSONSerialization 来回转，
+    ///     一旦某条字段被桥接成意外的类型，整批快照就静默变成空字典（try? 吞掉），
+    ///     收藏页于是永远「还没有收藏」；
+    ///   · UserDefaults 本身写失败也不报错。
+    /// 现在换成写文件：真正的原子写 + 读失败会把原因摆到界面上，不再静默丢。
+    private var favFileURL: URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return dir.appendingPathComponent("nv-favorites.json")
+    }
+
+    /// 筛选结果的缓存。以前主屏每重绘一次就把一千多条全量 filter + sort 三四遍
+    /// （标题栏数字、筛选条数字、网格本身各问一遍），滚动时这个开销是卡顿的主要来源之一。
+    /// 现在只在真正影响筛选的东西变了之后重算一次。
+    private var filterCache: [VideoItem] = []
+    private var filterDirty = true
+    /// 本地封面文件的「在不在」也缓存一下：以前每张卡每帧都去碰一次文件系统
+    private var localCoverExists: [String: Bool] = [:]
+    /// 列表签名（主屏靠它判断要不要重新排队补封面）
+    private(set) var listSignature: String = ""
+
+    /// 每条片子「可搜索的那一大串字」的缓存。
+    /// 拼这串字要连着做六七次拼接 + 小写化，八千条就是几百万次字符操作；
+    /// 打完一次就存着，下次按键只做 contains，快一到两个数量级。
+    private struct SearchHay { let hay: String; let flat: String }
+    private var searchHayCache: [String: SearchHay] = [:]
+
+    /// 站上抓回来的原始片单（本地片每次重建时保留它）
+    private var remoteItems: [VideoItem] = []
+    /// 本地视频（Files 导入 / 拷进 App 的）
+    @Published var localItems: [VideoItem] = [] { didSet { invalidateFilter() } }
+    private var localSub: AnyCancellable?
+    /// 欧美 8 大厂周更入库变动
+    private var weeklySub: AnyCancellable?
+    /// XXXClub 片墙变动（那几格的封面是上那儿借的，缓存要跟着作废）
+    private var xcSub: AnyCancellable?
+
+    /// 主库最近一次重算完的片单快照。
+    ///
+    /// 主库这个对象是 NightVaultApp 里 `@StateObject` 建出来的那一份，**没有单例**；
+    /// XXXClub 判定「这部片是不是已经在本地（「欧美TVB」区）下好了」时又必须读主库，
+    /// 所以每趟 `rebuild()` 完在这儿留一份最近的给它读。
+    /// （v306 里那儿直接写了 `AppStore.shared.items`，编不过，v307 改成正路。）
+    private(set) static var librarySnapshot: [VideoItem] = []
+
+    init() {
+        loadPrefs()
+        missavNewIDs = Set(UserDefaults.standard.stringArray(forKey: Self.missavNewIDKey) ?? [])
+        // 免登录索引：Lada / LTX 番号一命中就直接给直链，点开就能播
+        FreeSource.shared.loadBundled()
+        localItems = LocalLibrary.shared.items
+        localSub = LocalLibrary.shared.$items
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] list in
+                guard let self else { return }
+                self.localItems = list
+                self.rebuild()
+            }
+        // 欧美 8 大厂周更离线完的片：入库那一刻就刷进主屏，不用等冷启动
+        weeklySub = NotificationCenter.default.publisher(for: .nvWeeklyChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.rebuild() }
+        // XXXClub 片墙变了：欧美TVB / Melissa / Jessi 那几格的封面是上那儿借的，
+        // 缓存的地址得作废重算，不然新片一直借不到图、老片也换不了图。
+        xcSub = NotificationCenter.default.publisher(for: .nvXxxClubChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.coverURLCache.removeAll(keepingCapacity: true)
+                self.coverURLNil.removeAll(keepingCapacity: true)
+                // 片墙上下完一条：它就成了能直接播的 115 直链，得并进主库
+                // （「欧美TVB」区），并进来的同时片墙那侧会把对应卡撤掉。
+                self.rebuild()
+                self.objectWillChange.send()
+            }
+    }
+
+    /// 站上带官方海报的条目，按片名前两个词建索引：
+    /// 用来给「自己 115 库里同一部片、但换了 pickcode 的那份」借海报
+    private struct PosterHit {
+        let id: String
+        let tokens: [String]
+        let cover: String
+        let source: String
+        /// 这条海报来源片自己的标签。「卡卡欧美中文字幕」靠目录标签归区，
+        /// 判断要不要被吸收时必须同时看两边，缺这个字段编译直接过不去。
+        let tags: [String]
+    }
+
+    private static func posterIndex(_ list: [VideoItem]) -> [String: [PosterHit]] {
+        var idx: [String: [PosterHit]] = [:]
+        for it in list {
+            guard it.coverPath.hasPrefix("/") else { continue }
+            let t = CoverStore.titleTokens(it.title)
+            guard t.count >= 2 else { continue }
+            let k = t.prefix(2).joined(separator: " ")
+            idx[k, default: []].append(PosterHit(id: it.id, tokens: t,
+                                                 cover: it.coverPath, source: it.source,
+                                                 tags: it.tags))
+        }
+        return idx
+    }
+
+    private static func posterMatch(_ it: VideoItem,
+                                    index: [String: [PosterHit]]) -> (PosterHit, Double)? {
+        let t = CoverStore.titleTokens(it.title)
+        guard t.count >= 2 else { return nil }
+        let k = t.prefix(2).joined(separator: " ")
+        var best: (PosterHit, Double)?
+        for h in index[k] ?? [] {
+            let sim = CoverStore.titleSimilarity(t, h.tokens)
+            guard sim >= 0.7 else { continue }
+            if best == nil || sim > best!.1 { best = (h, sim) }
+        }
+        return best
+    }
+
+    /// 远程片单 / 115 自动片库 / 本地视频 合并成一份
+    private func rebuild() {
+        // 周更抓进来的那批，如果 115 库扫描也扫到了同一个文件（同一个 pickcode），
+        // 以 115 库那条为基础，但把「欧美TVB / 厂牌 / 4K」这些标补上——
+        // 否则它在厂区里就成了普通 115 片，用户根本找不到。
+        var weeklyByID: [String: VideoItem] = [:]
+        for w in StudioWeekly.shared.items { weeklyByID[w.id] = w }
+        let cloudItems = CloudLibrary.shared.videoItems.map { raw -> VideoItem in
+            guard let w = weeklyByID[raw.id] else { return raw }
+            return Self.mergedTags(raw, w.tags)
+        }
+
+        // 同一个 pickcode 在「站上片单」和「115 库扫描」里各有一条时，以前直接把 115 那条丢掉。
+        // 于是它只能按站上的老标签出现——后来才按目录加的「卡卡欧美中文字幕」这类格子
+        // 会整整少掉这批片：网盘里 44 条，客户端只剩站上没有的那十几条。
+        // 现在合成一条：卡片继续用站上那条（有官方封面 / 干净片名），标签和画质取并集。
+        var cloudByID: [String: VideoItem] = [:]
+        for c in cloudItems where cloudByID[c.id] == nil { cloudByID[c.id] = c }
+
+        var merged = remoteItems.filter { !Self.isJunkEntry($0) }.map { it -> VideoItem in
+            guard let c = cloudByID[it.id] else { return it }
+            return Self.mergedEntry(it, with: c)
+        }
+        var ids = Set(merged.map { $0.id })
+
+        // 115 库里的同一部片常常是另一个 pickcode（重新离线/换过分目录），
+        // 站上那一条有官方海报，自己这一条封面是空的 —— 以前两边各占一张卡，
+        // 结果就是「有图的那张在站上、黑的那张是自己的」，整屏看着全是黑卡。
+        // 现在按片名认同一部片：把官方海报借过来，几乎一模一样的两张卡只留一张。
+        let posters = Self.posterIndex(merged)
+        // 哪些是「卡卡欧美中文字幕」那一格的片，按 id 先算好。
+        // 这里只用 VideoItem 自己的 tags 和 PosterHit 的 id（从第一版就有的两个东西），
+        // 不再直接摸 PosterHit 里后加的字段 —— 那种「用的人改了、定义没同步」的包，
+        // 一编译就是整包挂掉（v260 就栽在这上头）。
+        let kakaIDs = Set(merged.filter { $0.tags.contains(VideoItem.kakaTag) }.map { $0.id })
+        var absorb = Set<String>()
+
+        for raw in cloudItems where !ids.contains(raw.id) && !Self.isJunkEntry(raw) {
+            var it = raw
+            if let (hit, sim) = Self.posterMatch(raw, index: posters) {
+                if it.coverPath.isEmpty { it = it.withCoverPath(hit.cover) }
+                // 「卡卡欧美中文字幕」那一格按 115 目录收，一条就是一张卡：
+                // 不参与这里的同片吸收（否则跟站上那部片认成同一部就被吞掉一张），
+                // 也不去吞别人。网盘 44 条，这一格就该是 44 张。
+                let kaka = raw.tags.contains(VideoItem.kakaTag) || kakaIDs.contains(hit.id)
+                if !kaka, sim >= 0.9, hit.source == "115", raw.source == "115" {
+                    absorb.insert(hit.id)
+                }
+            }
+            merged.append(it)
+            ids.insert(it.id)
+        }
+        if !absorb.isEmpty { merged.removeAll { absorb.contains($0.id) } }
+        for it in localItems where !ids.contains(it.id) {
+            merged.append(it)
+            ids.insert(it.id)
+        }
+        // 欧美 8 大厂周更：磁力 → 115 离线下完的那批。
+        // 它们本身就是 115 文件（id = pickcode），所以直接走已有直链播放，
+        // 不额外占一份空间，也不用等站上片单更新。
+        for it in StudioWeekly.shared.items where !ids.contains(it.id) {
+            merged.append(it)
+            ids.insert(it.id)
+        }
+        // XXXClub 里点开下的那批：下完就是 115 直链（id = pickcode），
+        // 也并进主库 —— 它们就是 8 大厂 4K，本来就该出现在「欧美TVB」区。
+        // 并进来之后，XXXClub 片墙那侧会把它们撤下来，改由
+        // 「本地已下载完成 · 已收进「欧美TVB」区」那条提示交代去处。
+        for it in XxxClub.shared.playableItems where !ids.contains(it.id) {
+            merged.append(it)
+            ids.insert(it.id)
+        }
+        // 兜底：「卡卡欧美中文字幕」这一格是 115 里那个目录的镜像，
+        // 网盘里扫到几条，这里就必须能铺出几张卡。上面几道合并
+        // （同 pickcode、封面相识吸收、欧美按厂牌+日期归并）只要有一道
+        // 把某一条吞掉，就在这儿按 pickcode 补回来 —— 44 条不能变成 41 张。
+        var present = Set(merged.map { $0.id })
+        for it in cloudItems where it.tags.contains(VideoItem.kakaTag) {
+            if present.insert(it.id).inserted { merged.append(it) }
+        }
+        let sameContent = (merged.count == items.count
+                           && merged.first?.id == items.first?.id
+                           && merged.last?.id == items.last?.id)
+        items = merged
+        searchHayCache.removeAll(keepingCapacity: true)
+        // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
+        // 于是「刚下完的那部」要等下一次刷新才从片墙撤下来。
+        Self.librarySnapshot = merged
+        // 主库变了就说一声：XXXClub 片墙靠这条信号重算「哪些片已经在本地下好了」，
+        // 已经下好的从片墙撤下来、改成「本地已下载完成」（v306）。
+        NotificationCenter.default.post(name: .nvLibraryChanged, object: nil)
+
+        // 片单实际没变就别再来一遍：清封面地址缓存、八千条重新排队补图、
+        // 走一遍周更/占位图体检——这几步以前每次刷新都会跑，
+        // 启动那几秒里 refreshCloud 会被连着调三四次，等于白烧三四遍 CPU。
+        if sameContent { return }
+
+        // 没封面的那些（115 库整批生来是空的、本地没抽到帧）自动排进后台补图队列，
+        // 一串一串慢慢来，不挡你看片；顺带走一遍每日 / 每周的更新节奏
+        coverURLCache.removeAll(keepingCapacity: true)
+        coverURLNil.removeAll(keepingCapacity: true)
+        let coverScope = merged
+        CoverStore.shared.claimAll(coverScope)
+        CoverStore.shared.sweepIfNeeded(coverScope)
+        // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
+        // 卡片上就永远是黑的/糊的
+        CoverStore.shared.refreshOfficialPosters(coverScope)
+        // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
+        CoverStore.shared.purgeBlanksIfNeeded()
+    }
+
+    /// 给一条片子补标签（不改别的字段）。周更入库和 115 库扫到的同一部片靠它合流。
+    static func mergedTags(_ item: VideoItem, _ extra: [String]) -> VideoItem {
+        var tags = item.tags
+        for t in extra where !tags.contains(t) { tags.append(t) }
+        let json: [String: Any] = [
+            "id": item.id, "title": item.title, "fname": item.fileName, "code": item.code,
+            "cover": item.coverPath, "date": item.date, "tags": tags, "res": item.res,
+            "play": item.playPath, "embed": item.embedURL, "source": item.source,
+            "label": item.label, "dur": item.duration, "page": item.pageURL,
+            "actress": item.actress, "actressAll": item.actressAll
+        ]
+        return VideoItem(json: json) ?? item
+    }
+
+    /// 两个画质字段里取高的那个（4K > 1080 > 720 > 空）。
+    /// 认法跟 VideoItem.qualityRank 一套口径：写 4K / 2160 / UHD 都算 4K。
+    static func betterRes(_ a: String, _ b: String) -> String {
+        func rank(_ s: String) -> Int {
+            let t = s.uppercased()
+            if t.contains("4K") || t.contains("2160") || t.contains("UHD") { return 3 }
+            if t.contains("1080") { return 2 }
+            if t.contains("720") { return 1 }
+            return 0
+        }
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        return rank(b) > rank(a) ? b : a
+    }
+
+    /// 同一个 pickcode 的两条记录合成一条：站上那条留标题 / 封面（官方图），
+    /// 标签和画质取两边的并集。卡卡这类「按 115 目录归区」的专区全靠标签，
+    /// 少了这一步，网盘扫到的片只要有同一个 pickcode 在站上，就进不了那一格。
+    static func mergedEntry(_ item: VideoItem, with cloud: VideoItem) -> VideoItem {
+        var tags = item.tags
+        for t in cloud.tags where !tags.contains(t) { tags.append(t) }
+        // 画质别盲目留站上那条：站上写 1080、网盘里那份其实是 4K 的情况不少见
+        // （重新离线换过版本）。欧美TVB 现在只收 4K，取错的这一条就直接被筛没了。
+        let res = Self.betterRes(item.res, cloud.res)
+        let json: [String: Any] = [
+            "id": item.id, "title": item.title, "fname": item.fileName, "code": item.code,
+            "cover": item.coverPath, "date": item.date, "tags": tags, "res": res,
+            "play": item.playPath, "embed": item.embedURL, "source": item.source,
+            "label": item.label, "dur": item.duration, "page": item.pageURL,
+            "actress": item.actress, "actressAll": item.actressAll
+        ]
+        return VideoItem(json: json) ?? item
+    }
+
+    /// 115 网盘里混进片单的非视频条目：.nfo / 截图 / 种子 / 「Scene 1 - xxx mp4 jpg」这种。
+    /// 它们没有封面，pickcode 也不是视频文件，点开一定播不动，
+    /// 以前就是这么把欧美区和女优专区糊成一屏黑卡的。
+    static func isJunkEntry(_ it: VideoItem) -> Bool {
+        guard it.source == "115" else { return false }
+        // 「卡卡欧美中文字幕」那一格按 115 目录收，扫盘阶段只列视频文件，
+        // 这里不必再按标题后缀剔一遍 —— 字幕组的文件名常带「 .mp4 jpg」这种尾巴，
+        // 按下面那几条判就成了图片被丢掉
+        if it.tags.contains(VideoItem.kakaTag) { return false }
+        let t = it.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return true }
+        for ext in [".nfo", ".jpg", ".jpeg", ".png", ".srt", ".ass", ".torrent", ".url", ".txt"]
+        where t.hasSuffix(ext) { return true }
+        for tail in [" nfo", " jpg", " jpeg", " png", " torrent", " srt"] where t.hasSuffix(tail) { return true }
+        if t.contains(" mp4 jpg") || t.contains(" mp4 png") { return true }
+        if t.contains(" torrent") { return true }
+        if t.hasPrefix("scene ") && t.contains(" mp4") { return true }
+        return false
+    }
+
+    func refreshLocal() {
+        localCoverExists.removeAll()
+        LocalLibrary.shared.refresh()
+    }
+
+    /// 本地封面在不在（带缓存，刷新本地片时整体清掉重算）
+    private func localCoverExistsCached(_ path: String) -> Bool {
+        if let hit = localCoverExists[path] { return hit }
+        let exists = FileManager.default.fileExists(atPath: path)
+        localCoverExists[path] = exists
+        return exists
+    }
+
+    /// 115 片单变了（比如启动时把包内清单铺上、或同步完）之后，
+    /// 不用重新联网取片单，直接把手上这份重建一次就行。
+    func refreshCloud() {
+        rebuild()
+    }
+
+    // MARK: - MissAV 无码破解 · 实时更新
+
+    /// 这一轮新冒出来的番号（卡片上挂 NEW）
+    @Published var missavNewCodes: Set<String> = []
+    /// 新片的条目 id（站上原来就有、这次变新的也包进来）
+    @Published var missavNewIDs: Set<String> = []
+    /// 正在站点上核对
+    @Published var missavChecking = false
+    /// 上一次检查的结论，人话，主屏直接显示
+    @Published var missavNote = ""
+    /// 上一次真正拉过的时间
+    @Published var missavCheckedAt: Date?
+    /// 这次是不是真去拉了（false = 时间窗内，没必要跟用户说"检查过"）
+    @Published var missavFetched = false
+
+    private static let missavNewIDKey = "nv.msv.feed.newids"
+    private var missavWatch: Task<Void, Never>?
+    /// feed 这次的排列顺序（站点最新的在最前）。MissAV 区按它排，
+    /// 新上来的片子才会出现在最上面，而不是沉到一千多条的后面去。
+    private var missavFeedOrder: [String] = []
+
+    // MARK: - MissAV 站内现搜
+
+    /// 拿关键词去 missav 站上现搜回来的条目。
+    /// 本地片单只有「站上那份 + 最近几页」，老片按番号在本地永远搜不出来；
+    /// 这一批就是补那部分：站上「无码破解」版块有的，新旧都能搜到。
+    @Published var missavHits: [VideoItem] = [] { didSet { invalidateFilter() } }
+    @Published var missavSearching = false
+    /// 最近一次站内搜索用的是什么词（空 = 还没搜过）
+    private(set) var missavHitQuery: String = ""
+    private var missavSearchTask: Task<Void, Never>?
+
+    /// 在 missav 专区按关键词搜一次（其它专区不触发，免得白撞站）
+    private func kickMissavSearch(_ raw: String) {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard section == .home, category == .missav, q.count >= 3 else {
+            if !missavHits.isEmpty { missavHits = [] }
+            missavSearching = false
+            missavHitQuery = ""
+            return
+        }
+        missavSearchTask?.cancel()
+        missavSearching = true
+        missavHitQuery = q
+        missavSearchTask = Task { @MainActor [weak self] in
+            let hits = await MissAVSearch.shared.search(q)
+            guard let self, !Task.isCancelled else { return }
+            guard self.appliedQuery == q || self.query == q else { return }
+            self.missavHits = hits
+            self.missavSearching = false
+        }
+    }
+
+    /// 这部是不是这一轮新上来的（只在 MissAV 破解区用）
+    func isNewMissAV(_ item: VideoItem) -> Bool {
+        item.source == "missav" && missavNewIDs.contains(item.id)
+    }
+
+    /// 用户点开过了：NEW 角标消掉，别一直挂着
+    func markMissAVSeen(_ item: VideoItem) {
+        guard missavNewIDs.contains(item.id) else { return }
+        missavNewIDs.remove(item.id)
+        missavNewCodes.remove(item.code)
+        UserDefaults.standard.set(Array(missavNewIDs), forKey: Self.missavNewIDKey)
+    }
+
+    /// 去 missav 核对一次无码破解列表。force = 用户自己点刷新 / 下拉刷新。
+    /// - Parameter silent: 后台轮询时为 true，不闪「检查中」，也不弹提示
+    func checkMissAV(force: Bool, silent: Bool = false) async {
+        guard !missavChecking else { return }
+        missavChecking = true
+        if !silent { missavNote = "正在让 missav 那边核对新片…" }
+        defer { missavChecking = false }
+
+        let upd = await MissAVFeed.check(force: force)
+        missavFetched = upd.fetched
+        if upd.fetched { missavCheckedAt = upd.at }
+        if silent, !upd.fetched {
+            // 时间窗内：什么都不用说，别每隔 3 分钟就闪一行字
+        } else {
+            missavNote = upd.note
+        }
+        guard !upd.items.isEmpty else { return }
+        if upd.fetched {
+            missavFeedOrder = upd.items.map { FreeSource.norm($0.code) }.filter { !$0.isEmpty }
+            invalidateFilter()
+        }
+        mergeMissAV(upd.items, newCodes: upd.newCodes)
+    }
+
+    private func mergeMissAV(_ fresh: [VideoItem], newCodes: [String]) {
+        var ids = Set(remoteItems.map { $0.id })
+        var codes = Set(remoteItems.map { FreeSource.norm($0.code) })
+        var add: [VideoItem] = []
+        for it in fresh {
+            let key = FreeSource.norm(it.code)
+            if ids.contains(it.id) || (!key.isEmpty && codes.contains(key)) { continue }
+            add.append(it)
+            ids.insert(it.id)
+            if !key.isEmpty { codes.insert(key) }
+        }
+        if !add.isEmpty {
+            remoteItems.append(contentsOf: add)
+            rebuild()
+        }
+        guard !newCodes.isEmpty else { return }
+        let freshCodes = Set(newCodes)
+        var marked = missavNewIDs
+        for it in remoteItems where it.source == "missav" && freshCodes.contains(it.code) {
+            marked.insert(it.id)
+        }
+        missavNewIDs = marked
+        missavNewCodes.formUnion(freshCodes)
+        UserDefaults.standard.set(Array(marked), forKey: Self.missavNewIDKey)
+    }
+
+    /// 停在 MissAV 区时的后台轮询：每 3 分钟自己去核对一次。
+    /// 进后台就随任务一起停，不会在你看别的片时也在那儿刷站点。
+    func startMissAVWatch() {
+        guard missavWatch == nil else { return }
+        missavWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(MissAVFeed.pollInterval * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                await self.checkMissAV(force: false, silent: true)
+            }
+        }
+    }
+
+    func stopMissAVWatch() {
+        missavWatch?.cancel()
+        missavWatch = nil
+    }
+
+    // MARK: - 片单
+
+    func loadIfNeeded() async {
+        guard !didLoadOnce else { return }
+        didLoadOnce = true
+        await reload()
+    }
+
+    func reload() async {
+        guard !loading else { return }
+        loading = true
+        errorText = nil
+        defer { loading = false }
+
+        do {
+            let list = try await VaultAPI.fetchLibrary(base: Defaults.site)
+            self.remoteItems = list
+            // 站上本来就带免登录源的那批（missav 破解 / lada / ltx / 4K 档），
+            // 按番号并进免登录索引：115 库里能对上的就不用登 115 了
+            FreeSource.shared.ingest(list)
+            LocalLibrary.shared.refresh()
+            rebuild()
+            self.lastUpdated = DateFormatter.localizedString(from: Date(),
+                                                             dateStyle: .none,
+                                                             timeStyle: .short)
+
+            // MissAV 无码破解自动更新：源站最新几页里站上还没有的番号，补进本地片单。
+            // 列表页不给直链，播放器会开内核现抓，所以不带 play 也能播。
+            Task { @MainActor in
+                await self.checkMissAV(force: false)
+            }
+        } catch {
+            self.errorText = (error as? LocalizedError)?.errorDescription ?? "连不上站点"
+            // 站点连不上也要把手上的东西铺出来
+            if items.isEmpty {
+                rebuild()
+            }
+        }
+    }
+
+    var base: String { VaultAPI.normalize(Defaults.site) }
+
+    /// 封面图床。站上的封面文件（/eu /jdb /msv /cnph）原样放在这一台，
+    /// 客户端取图只认这里，不再问主站要静态图。
+    /// 走 SiteConfig：图床换域名在设置页改，不用重装
+    static var coverHost: String { SiteConfig.base("cover.hosts") }
+
+    /// 封面地址也缓存。以前每重绘一次就要对一千多条各跑一遍 URLComponents 解析 + 拼版本参数，
+    /// 滚动/补图期间这是笔实打实的开销。补图进度（rev）一变就整体作废重算。
+    private var coverURLCache: [String: URL] = [:]
+    private var coverURLNil: Set<String> = []
+    private var coverURLRev = -1
+    private var coverURLBase = ""
+
+    /// - Parameter thumb: 列表卡片要的是小图（站上每张封面旁边都放了一份 360px 的 `_s`），
+    ///   一屏三十张就是 0.7MB 对 2.2MB 的差别；详情页要原图，别糊。
+    func coverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
+        let rev = CoverStore.shared.rev
+        if rev != coverURLRev || coverURLBase != base {
+            coverURLCache.removeAll(keepingCapacity: true)
+            coverURLNil.removeAll(keepingCapacity: true)
+            coverURLRev = rev
+            coverURLBase = base
+        }
+        let key = thumb ? "s|" + item.id : item.id
+        if let hit = coverURLCache[key] { return hit }
+        if coverURLNil.contains(key) { return nil }
+        let r = computeCoverURL(for: item, thumb: thumb)
+        if let r { coverURLCache[key] = r } else { coverURLNil.insert(key) }
+        return r
+    }
+
+    /// 站上的封面路径换成小图路径：/eu/abc.jpg -> /eu/abc_s.jpg。
+    /// 只动自家站的相对路径，外链（jdbstatic 那种）原样走。
+    private static func thumbed(_ raw: URL) -> URL {
+        let path = raw.path
+        guard path.hasSuffix(".jpg"), !path.hasSuffix("_s.jpg") else { return raw }
+        guard var comps = URLComponents(url: raw, resolvingAgainstBaseURL: false) else { return raw }
+        comps.path = String(path.dropLast(4)) + "_s.jpg"
+        return comps.url ?? raw
+    }
+
+    private func computeCoverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
+        if item.source == "local" {
+            // 本地视频先认自己抽出来的那帧；没抽到（或文件被删了）就走公开站兜底
+            // 注意：别在这里直接 fileExists —— 列表里每张卡每帧都会问一次，一千多张就是每帧上千次系统调用
+            if !item.coverPath.isEmpty, localCoverExistsCached(item.coverPath) {
+                return URL(fileURLWithPath: item.coverPath)
+            }
+            return CoverStore.shared.cover(for: item)
+        }
+        // 欧美TVB / Melissa Stratton / Jessi Rae 这几格：封面优先用 XXXClub 片墙上那张。
+        // 这些区放的就是片墙那批片下完进 115 之后的样子，两边用同一张原图才不割裂；
+        // 片墙上没有这部（或者它也没图）就走下面的老路，不硬凑。
+        if Self.wantsXxxClubCover(item), let borrowed = Self.xxxClubCover(item) {
+            return borrowed
+        }
+        // 站上自带的封面优先，别拿外站图把 javdb 原图顶掉。
+        // 自家站的相对路径（/eu/ /jdb/ /msv/ /cnph/）改从图床取：路径一模一样、只换域名。
+        // 主站那台机房对外拿静态图会被回落成首页（拿回来是一段 HTML，解不出图 = 满屏黑卡），
+        // 图床这一台是单独放的，实测 image/jpeg 正常。
+        if item.coverPath.hasPrefix("/"),
+           let hosted = URL(string: Self.coverHost + item.coverPath) {
+            return Self.withCoverRev(thumb ? Self.thumbed(hosted) : hosted)
+        }
+        if let raw = VaultAPI.absolute(item.coverPath, base: base) {
+            // 外链封面（磁力站搬来的那张）：原样读。那是别人的 CDN，随手加参数有可能被拒。
+            if item.coverPath.lowercased().hasPrefix("http") { return raw }
+            let u = thumb && item.coverPath.hasPrefix("/") ? Self.thumbed(raw) : raw
+            return Self.withCoverRev(u)
+        }
+        // 生来没图的（115 库整批、本地没抽到帧）：走免账号兜底
+        if let fallback = CoverStore.shared.cover(for: item) {
+            return fallback
+        }
+        guard let raw = VaultAPI.absolute(item.coverPath, base: base) else { return nil }
+        return Self.withCoverRev(raw)
+    }
+
+    /// 哪些格子去 XXXClub 片墙借封面：欧美片全算——欧美大厂、欧美TVB、欧美 4K，
+    /// 以及 Melissa Stratton / Jessi Rae 这两格（她们本来就是从欧美片里挑出来的）。
+    /// 片墙上没这部就借不到，照自己的老路兜底，不会硬凑一张别片的图。
+    /// 「卡卡欧美中文字幕」按 115 目录收，不掺和。
+    private static func wantsXxxClubCover(_ item: VideoItem) -> Bool {
+        if item.tags.contains(VideoItem.kakaTag) { return false }
+        return item.isWesternContent
+    }
+
+    /// 去 XXXClub 片墙上借同一部片的封面（只认外链原图，别的形态当作没借到）
+    private static func xxxClubCover(_ item: VideoItem) -> URL? {
+        guard let raw = XxxClub.shared.cover(title: item.title,
+                                             studio: item.studio,
+                                             date: item.date),
+              raw.lowercased().hasPrefix("http"),
+              let u = URL(string: raw) else { return nil }
+        return u
+    }
+
+    /// 设置页「关于」里那一行：欧美区有多少条真能从片墙借到封面。
+    /// 「封面还是原来的样子」这种问题，看这两个数就能分清是根本没命中，
+    /// 还是命中了但图没刷过来——不用再靠猜。
+    var coverBorrowSummary: String {
+        var hit = 0
+        var miss = 0
+        for it in items where Self.wantsXxxClubCover(it) {
+            if Self.xxxClubCover(it) != nil { hit += 1 } else { miss += 1 }
+        }
+        guard hit + miss > 0 else { return "库里没有欧美片" }
+        return "借到 \(hit) 张 · 没借到 \(miss) 张"
+    }
+
+    /// 带一个版本参数：补过图的地址跟旧地址不是同一个键，
+    /// 免得 CDN 上那份「图还没传上去时留下的空页面」被一直交回来
+    private static func withCoverRev(_ raw: URL) -> URL {
+        guard var comps = URLComponents(url: raw, resolvingAgainstBaseURL: false) else { return raw }
+        var qs = comps.queryItems ?? []
+        qs.removeAll { $0.name == "v" }
+        qs.append(URLQueryItem(name: "v", value: Defaults.coverRev))
+        comps.queryItems = qs
+        return comps.url ?? raw
+    }
+
+    func playURL(for item: VideoItem) -> URL? {
+        if item.source == "local" {
+            return URL(fileURLWithPath: item.playPath)
+        }
+        guard item.isNativePlayable else { return nil }
+        return VaultAPI.absolute(item.playPath, base: base)
+    }
+
+    // MARK: - 筛选
+
+    func invalidateFilter() {
+        filterDirty = true
+    }
+
+    /// 搜索词去抖。停手 0.22 秒之后才把关键词交给筛选；
+    /// 清空则当场生效（点那个小叉、或者切专区时不该还等半秒）。
+    private func scheduleQueryApply() {
+        queryDebounce?.cancel()
+        let target = query
+        if target.isEmpty {
+            missavSearchTask?.cancel()
+            missavSearching = false
+            missavHitQuery = ""
+            if !missavHits.isEmpty { missavHits = [] }
+            if appliedQuery != target {
+                invalidateFilter()
+                appliedQuery = target
+            }
+            return
+        }
+        if appliedQuery == target { return }
+        queryDebounce = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.appliedQuery != target else { return }
+            self.invalidateFilter()
+            self.appliedQuery = target
+            // MissAV 专区：停手之后就顺带让站上现搜一遍，把本地没有的老片补出来
+            self.kickMissavSearch(target)
+        }
+    }
+
+    /// 主屏当前要铺出来的那批片。带缓存：内容没变就直接返回上一次算好的。
+    var visibleList: [VideoItem] {
+        filtered()
+    }
+
+    func filtered() -> [VideoItem] {
+        if !filterDirty { return filterCache }
+        let list = computeFiltered()
+        filterCache = list
+        // 签名便宜，用来判断主屏要不要重新排队补封面
+        listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
+        filterDirty = false
+        return list
+    }
+
+    private func computeFiltered() -> [VideoItem] {
+        // 本地片单 + MissAV 站内现搜出来的那批。
+        // 现搜的条目不写进 items（那会污染缓存、统计和去重），只在这一条计算里合并：
+        // 搜索时能出来、点开能播（它带着片源页路径，走的还是 missav 取流链）。
+        var pool = items
+        if section == .home, !missavHits.isEmpty {
+            let known = Set(items.map { JavCode.matchKey($0.code) })
+            let extra = missavHits.filter {
+                let k = JavCode.matchKey($0.code)
+                return !k.isEmpty && !known.contains(k)
+            }
+            if !extra.isEmpty { pool = extra + items }
+        }
+        var list: [VideoItem]
+
+        switch section {
+        case .home:
+            list = pool.filter { category.matches($0, favorites: favorites) }
+        case .favorite:
+            list = favoriteItems()
+        case .history:
+            let ids = history.sorted { $0.value.updated > $1.value.updated }.map { $0.key }
+            // 别用 uniqueKeysWithValues：主库要是有两条 id 撞上，那一下是直接崩，不是少显示一条
+            var map: [String: VideoItem] = [:]
+            map.reserveCapacity(items.count)
+            for it in items where map[it.id] == nil { map[it.id] = it }
+            list = ids.compactMap { map[$0] }
+        case .rank:
+            list = items.sorted { $0.date > $1.date }
+        case .local:
+            // 本地库那一页自己算（占用、缺口、排序都在 LocalVaultView 里），
+            // 这里只保证「有多少部」这个数对得上。
+            list = localItems.sorted { $0.date > $1.date }
+        }
+
+        let raw = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 搜番号 = 硬条件：番号对得上就直接在全库里捞，不再先在「当前分区」里筛一遍。
+        // 以前是在当前分区的结果上再过滤，于是同一部片在 LTX 区搜不到落在 4K 区的那份，
+        // 在 Lada 区也搜不到 115 里那份——「番号对了却搜不出来」就是这么来的。
+        var codeHit = false
+        if !raw.isEmpty {
+            if section == .home, let key = JavCode.queryCode(raw) {
+                let hits = pool.filter { JavCode.matchKey($0.code) == key }
+                if !hits.isEmpty {
+                    list = hits.sorted { a, b in
+                        let ua = (a.res.uppercased().contains("4K") || a.playPath.contains("/4k/")) ? 0 : 1
+                        let ub = (b.res.uppercased().contains("4K") || b.playPath.contains("/4k/")) ? 0 : 1
+                        if ua != ub { return ua < ub }
+                        if a.date != b.date { return a.date > b.date }
+                        return a.title < b.title
+                    }
+                    // 站上现搜出来的那条（本地片单里没有的）排最前：
+                    // 用户是拿番号现查的，第一眼就该看到「站上有这部」
+                    if !missavHits.isEmpty {
+                        let ids = Set(missavHits.map { $0.id })
+                        list = list.filter { ids.contains($0.id) } + list.filter { !ids.contains($0.id) }
+                    }
+                    codeHit = true
+                }
+            }
+            if !codeHit {
+                list = list.filter { matches($0, query: raw) }
+                // 全库前缀兜底：只打了半个番号（SSIS-0），或者这部片落在别的分区
+                if list.isEmpty, section == .home, let key = JavCode.queryCode(raw) {
+                    list = pool.filter { JavCode.matchKey($0.code).hasPrefix(key) }
+                }
+            }
+        }
+
+        // 画质、厂牌筛选跟网页主屏的筛选条一致；历史里不筛，避免看完的片子被藏掉。
+        // 收藏页也不筛：用户亲手点了心形，就不该因为筛选条还停在别的档位而看不见。
+        // 番号硬命中的那次不筛画质——库里只剩 4K 一份时，筛着 1080P 就又把它藏没了。
+        if section != .history, section != .favorite, !codeHit {
+            list = list.filter { quality.matches($0) }
+            if section == .home && (category == .western || category == .eutvb) && !studio.isEmpty {
+                list = list.filter { $0.studio == studio }
+            }
+            if section == .home && !actress.isEmpty {
+                list = list.filter { $0.actressAll.contains(actress) || $0.actress == actress }
+            }
+        }
+
+        // 卡卡欧美中文字幕：按发行/上架日期 新 → 旧，最新的顶在最左边
+        if section == .home && category == .kakaSub {
+            list = Self.sortedNewerFirst(list)
+        }
+
+        // 女优专区（Melissa / Jessi）：4K 排前面，其余按日期
+        if section == .home && (category == .melissa || category == .jessi) {
+            // 比较器里别现算：一次排序几万次比较，每次都 uppercased() + 拼一遍字符串，
+            // A10X 上光这一步就能顿半秒。先把「是不是 4K」「日期键」算好，比较只做整数比。
+            var uhd: [String: Bool] = [:]
+            var dk: [String: Int] = [:]
+            for it in list where dk[it.id] == nil {
+                uhd[it.id] = it.res.uppercased().contains("4K")
+                dk[it.id] = Self.dateKey(it.date)
+            }
+            list.sort { a, b in
+                let ua = (uhd[a.id] ?? false) ? 0 : 1
+                let ub = (uhd[b.id] ?? false) ? 0 : 1
+                if ua != ub { return ua < ub }
+                let ka = dk[a.id] ?? 0
+                let kb = dk[b.id] ?? 0
+                if ka != kb { return ka > kb }
+                return a.title < b.title
+            }
+        }
+
+        // 欧美大厂 / 欧美TVB：
+        //   · 没选厂牌时先按 8 家厂商的顺序归堆（Blacked、Tushy、Vixen… 不混着铺）
+        //   · 每一家自己的专区里，一律按发行/上架日期 新 → 旧 从左到右排
+        // 以前欧美大厂那格是站上原顺序，翻半天找不到新片；欧美TVB 排过，但没管选中厂牌之后。
+        if section == .home && (category == .western || category == .eutvb) {
+            // 整区一条时间轴：一律按厂商发行日期 新 → 旧。
+            // 以前没选厂牌时是先按 8 家归堆、堆内再按日期，翻起来像八条互不相干的时间线；
+            // 现在就是一条：最新那部不管哪家都在最前面。选中某一家时自然是这家自己的时间轴。
+            if studio.isEmpty {
+                // 日期键先算一遍：一次排序几万次比较，每次都去扫日期字符串太亏。
+                // 同一天的两部按厂牌顺序兜底，再按片名，保证每次打开顺序都一模一样。
+                var rank: [String: Int] = [:]
+                for (i, name) in VideoItem.studios.enumerated() { rank[name] = i }
+                var st: [String: String] = [:]
+                var dk: [String: Int] = [:]
+                for it in list where dk[it.id] == nil {
+                    st[it.id] = it.studio
+                    dk[it.id] = Self.dateKey(Self.releaseDate(it))
+                }
+                list.sort { a, b in
+                    let ka = dk[a.id] ?? 0
+                    let kb = dk[b.id] ?? 0
+                    if ka != kb { return ka > kb }
+                    let ia = rank[st[a.id] ?? ""] ?? 99
+                    let ib = rank[st[b.id] ?? ""] ?? 99
+                    if ia != ib { return ia < ib }
+                    return a.title < b.title
+                }
+            } else {
+                // 选中了某一家（那就是这家厂商的专区）：按日期新→旧
+                list = Self.sortedNewerFirst(list)
+            }
+        }
+
+        // MissAV 无码破解区：整区按发行日期 新 → 旧。
+        // 片单本身来自 missav 站「无码流出」板块（每条都带 /cn/<番号>-uncensored-leak），
+        // 所以这里跟欧美区一样按日期倒序就对了；具体排序放在去重之后做，
+        // 免得「刚抓来的那几页硬顶到最前」把老片压在中间。
+
+        // 所有专区统一去重：同一部片从站上、115 库、javdb、missav 各进来一份，
+        // 在同一个专区里只留一条，别一样的东西铺两遍
+        //
+        // 「卡卡欧美中文字幕」例外：这一格就是 115 里那个文件夹的镜像，
+        // 网盘里有几条就铺几张卡。以前这里照样按「厂牌 + 日期 + 词表」合并，
+        // 44 条进来只剩 41 条 —— 扫盘、入库都对，卡在最后这一步。
+        if section == .home && category == .kakaSub {
+            UserDefaults.standard.set(list.count, forKey: CloudLibrary.kakaShownKey)
+        } else {
+            list = dedupe(list)
+        }
+
+        // MissAV 无码破解区：去重之后统一按发行日期 新 → 旧
+        if section == .home && category == .missav {
+            list = Self.sortedByRelease(list, feedOrder: missavFeedOrder)
+        }
+        return list
+    }
+
+    /// 一条搜索词能不能命中这部片。
+    ///
+    /// 两路都试：
+    ///   · 原文包含（片名、番号、标签、女优、片源分类）
+    ///   · 抹掉分隔符后再比一次 —— 日本片名里夹着全角空格、连字符，
+    ///     输「SSIS 001」也要能对上「SSIS-001」
+    /// 多个词时要求全部命中，顺序无关。
+    /// 带缓存的版本：那串「可搜索的字」每条只拼一次，之后按键就只做 contains。
+    private func matches(_ item: VideoItem, query: String) -> Bool {
+        let cached = searchHay(item)
+        let tokens = query.lowercased()
+            .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" || $0 == "/" })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return true }
+        return tokens.allSatisfy { t in
+            if cached.hay.contains(t) { return true }
+            let ft = t.filter { $0.isLetter || $0.isNumber }
+            return !ft.isEmpty && cached.flat.contains(ft)
+        }
+    }
+
+    private func searchHay(_ item: VideoItem) -> SearchHay {
+        if let hit = searchHayCache[item.id] { return hit }
+        var hay = item.title.lowercased() + " " + item.code.lowercased()
+        hay += " " + item.label.lowercased() + " " + item.fileName.lowercased()
+        hay += " " + item.actress.lowercased() + " " + item.tags.joined(separator: " ").lowercased()
+        hay += " " + item.actressAll.joined(separator: " ").lowercased()
+        if !item.code.isEmpty { hay += " " + JavCode.matchKey(item.code).lowercased() }
+        let made = SearchHay(hay: hay, flat: hay.filter { $0.isLetter || $0.isNumber })
+        // 片单一般一万条以内，一条两百来个字符，整体几 MB 封顶；
+        // 真超了就整体丢掉重来，绝不无限涨
+        if searchHayCache.count > 14_000 { searchHayCache.removeAll(keepingCapacity: true) }
+        searchHayCache[item.id] = made
+        return made
+    }
+
+    /// 同一部片只留一条，留画质最高、体积最大、有封面的那条；
+    /// 判不出身份的（identityKey 是空串）一律原样留着，绝不乱并。
+    private func dedupe(_ list: [VideoItem]) -> [VideoItem] {
+        dedupeWestern(dedupeByIdentity(list))
+    }
+
+    private func dedupeByIdentity(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        var out: [VideoItem] = []
+        out.reserveCapacity(list.count)
+        var pos: [String: Int] = [:]
+        pos.reserveCapacity(list.count)
+        for it in list {
+            let k = it.identityKey
+            if k.isEmpty {
+                out.append(it)
+                continue
+            }
+            if let at = pos[k] {
+                if Self.keepBetter(it, than: out[at]) { out[at] = it }
+            } else {
+                pos[k] = out.count
+                out.append(it)
+            }
+        }
+        return out
+    }
+
+    /// 欧美片没有番号，同一部片 4K、1080P 各占一张卡（片名写法还不一样，
+    /// 「blacked 26 10 05 …」和「Blacked · 2026.10.05 · …」认不出来）。
+    /// 这里按「厂牌 + 片名里的发行日期 + 词表」再认一遍，同一部片只留画质最高的那条。
+    /// 只在欧美片之间做：日本片有番号，走上面那条路就够了。
+    private func dedupeWestern(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+
+        var infos: [Int: WesternScene.Info] = [:]
+        var groups: [String: [Int]] = [:]
+        // 七大厂的片 + 115 里扫出来的欧美片（Brazzers / RickysRoom / 按日期命名那批）
+        // 一起进去重；日本片有番号，走上面那条路就够了
+        for (i, it) in list.enumerated() where Self.westernLike(it) {
+            let info = WesternScene.info(it.displayTitle)
+            infos[i] = info
+            // 桶 = 厂牌（认不出就用 studio，再不行用第一个实词）+ 发行日期，
+            // 组里再靠词表判（没日期就只能靠片名逐词对上，绝不乱并）
+            groups[WesternScene.bucket(info, studio: it.studio), default: []].append(i)
+        }
+        guard groups.contains(where: { $0.value.count > 1 }) else { return list }
+
+        var drop = Set<Int>()
+        var coverFix: [Int: String] = [:]
+
+        for (_, idxs) in groups where idxs.count > 1 {
+            var clusters: [[Int]] = []
+            for i in idxs {
+                guard let a = infos[i] else { continue }
+                var placed = false
+                for ci in clusters.indices {
+                    guard let b = infos[clusters[ci][0]] else { continue }
+                    let dated = (a.date != nil && b.date != nil)
+                    if WesternScene.same(a, b, dated: dated) {
+                        clusters[ci].append(i)
+                        placed = true
+                        break
+                    }
+                }
+                if !placed { clusters.append([i]) }
+            }
+
+            for c in clusters where c.count > 1 {
+                var keep = c[0]
+                for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep]) {
+                    keep = i
+                }
+                for i in c where i != keep {
+                    drop.insert(i)
+                    // 留下的那条没封面就把被并掉那条的官方海报借过来，别让卡片变黑
+                    if list[keep].coverPath.isEmpty, !list[i].coverPath.isEmpty {
+                        coverFix[keep] = list[i].coverPath
+                    }
+                }
+            }
+        }
+
+        guard !drop.isEmpty else { return list }
+        return list.enumerated().compactMap { (i, it) -> VideoItem? in
+            if drop.contains(i) { return nil }
+            if let cover = coverFix[i], it.coverPath.isEmpty { return it.withCoverPath(cover) }
+            return it
+        }
+    }
+
+    /// 这条该不该按「欧美片」去重。
+    ///
+    /// 以前只看 `isWesternContent`（= 认得出七大厂 studio，或者带「欧美」标），
+    /// 115 里扫出来的那批散片厂牌是小站（Familyxxx / FilthyMassage / JeshByJesh…），
+    /// studio 是空的 → 整组被跳过，同一部片的 4K 和 1080P 就各占一张卡。
+    /// 现在补一条：片名是「厂牌/日期 + 拉丁片名」的也算欧洲片，只要是拉丁片名、
+    /// 没有中日文字符、也不是日式番号。日式番号那条正则挡在前面，不会把日本片卷进来。
+    static func westernLike(_ it: VideoItem) -> Bool {
+        if it.isWesternContent { return true }
+        let t = it.displayTitle
+        guard !WesternScene.hasCJK(t) else { return false }
+        if WesternStudio.hasJapaneseCode(t) { return false }
+        return WesternScene.isWestern(t)
+    }
+
+    /// 日期新 → 旧（欧美厂商专区用）。
+    ///
+    /// 站上日期是 `2024-03-29`，115 那批常常写成 `23 10 14`、`2023.10.14`，也有空的。
+    /// 统一拍成 yyyymmdd 再比：两位年份补成 20xx，空日期当 0 沉到最后，
+    /// 绝不能让没日期的片排在最前面冒充新片。
+    /// 当前年份：只在启动时问一次 Calendar（「月份-日期」这种日期要拿它补年份）
+    private static let currentYear: Int = Calendar.current.component(.year, from: Date())
+
+    /// 按「发行日期 新 → 旧」整表排一次。
+    /// 以前是把 dateKey 塞在比较器里现算——一次排序几万次比较，
+    /// 每次都扫一遍日期字符串、四位日期还要问一次 Calendar（系统里最慢的调用之一）。
+    /// 现在每条只算一次，之后比较全是整数。
+    private static func sortedNewerFirst(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        var keys: [String: Int] = [:]
+        keys.reserveCapacity(list.count)
+        for it in list where keys[it.id] == nil { keys[it.id] = dateKey(releaseDate(it)) }
+        return list.sorted { a, b in
+            let ka = keys[a.id] ?? 0
+            let kb = keys[b.id] ?? 0
+            if ka != kb { return ka > kb }
+            return a.title < b.title
+        }
+    }
+
+    /// MissAV 无码破解区：按发行日期 新 → 旧。
+    ///
+    /// 这一区的片单全部来自 missav 站「无码流出」板块，每条都带发行日期，
+    /// 所以整区能干净地按日期倒序铺。
+    /// 同一天的两部（板块里很常见）按板块列表里谁在前（= 刚抓的那页优先），
+    /// 最后按番号兜底——保证每次打开顺序都一模一样，不会抖。
+    private static func sortedByRelease(_ list: [VideoItem], feedOrder: [String]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        var rank: [String: Int] = [:]
+        for (i, c) in feedOrder.enumerated() where rank[c] == nil { rank[c] = i }
+        var keys: [String: Int] = [:]
+        keys.reserveCapacity(list.count)
+        for it in list where keys[it.id] == nil { keys[it.id] = dateKey(it.date) }
+        return list.sorted { a, b in
+            let ka = keys[a.id] ?? 0
+            let kb = keys[b.id] ?? 0
+            if ka != kb { return ka > kb }
+            let ra = rank[FreeSource.norm(a.code)] ?? Int.max
+            let rb = rank[FreeSource.norm(b.code)] ?? Int.max
+            if ra != rb { return ra < rb }
+            return a.code < b.code
+        }
+    }
+
+    /// 这条片的「厂商发行日期」。
+    ///
+    /// 站上片单里的欧美片自带日期（`2024-03-29`）；从 115 扫进来的那批 date 是空的
+    /// （扫盘阶段只认文件、不认日期），但厂商发布时文件名本身就带发行日
+    /// （`Blacked.24.11.15.xxx.2160p`、`Tushy 2024-11-15 ...`）。
+    /// 欧美区要按发行日期从新到旧铺，就得先把这些从片名里认回来，
+    /// 否则一整屏 115 片全是 0 分日期、挤在最后按片名顺序糊一堆，看着就是乱的。
+    private static func releaseDate(_ it: VideoItem) -> String {
+        let raw = it.date.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty, dateKey(raw) > 0 { return raw }
+        if let d = dateFromName(it.displayTitle) { return d }
+        if let d = dateFromName(it.fileName) { return d }
+        return raw
+    }
+
+    /// 欧美片名里常见三种写法，按可靠性从高到低认：
+    ///   1. 四位年：`2024-11-15` / `2024.11.15` / `2024_11_15` / `2024 11 15`
+    ///   2. 两位年：`24.11.15` / `24-11-15`（那年补成 20xx）
+    ///   3. 连写八位：`20241115`；连写六位：`241115`
+    /// 月日都要落在真实范围内，`2160p`、`1080`、`x264` 这些数字不会被误认成日期。
+    private static let dateRegexes: [NSRegularExpression] = {
+        let pats = [
+            "(?<![0-9])(20[0-9]{2})[-._ ](0?[1-9]|1[0-2])[-._ ](0?[1-9]|[12][0-9]|3[01])(?![0-9])",
+            "(?<![0-9])(1[5-9]|2[0-9]|3[0-5])[-._ ](0?[1-9]|1[0-2])[-._ ](0?[1-9]|[12][0-9]|3[01])(?![0-9])",
+            "(?<![0-9])(20[0-9]{2})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?![0-9])",
+            "(?<![0-9])(1[5-9]|2[0-9]|3[0-5])(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?![0-9])"
+        ]
+        return pats.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    private static func dateFromName(_ raw: String) -> String? {
+        guard raw.count >= 6, !dateRegexes.isEmpty else { return nil }
+        let ns = raw as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        for (i, re) in dateRegexes.enumerated() {
+            guard let m = re.firstMatch(in: raw, options: [], range: full),
+                  m.numberOfRanges >= 4 else { continue }
+            var y = Int(ns.substring(with: m.range(at: 1))) ?? 0
+            let mo = Int(ns.substring(with: m.range(at: 2))) ?? 0
+            let d = Int(ns.substring(with: m.range(at: 3))) ?? 0
+            if y < 100 { y += 2000 }   // 两位年（24 / 241115 这种）补成 20xx
+            guard y >= 1990, (1...12).contains(mo), (1...31).contains(d) else { continue }
+            return String(format: "%04d-%02d-%02d", y, mo, d)
+        }
+        return nil
+    }
+
+    private static func dateKey(_ raw: String) -> Int {
+        let digits = raw.filter { $0.isNumber }
+        guard !digits.isEmpty else { return 0 }
+        if digits.count >= 8 { return Int(digits.prefix(8)) ?? 0 }
+        if digits.count == 6 { return Int("20" + digits) ?? 0 }
+        // 只有「月日」四位的（11-21 这种）：按当年补成 8 位，
+        // 不然周更新片会被当成 1121 排到 2024 年的片后面
+        if digits.count == 4,
+           let m = Int(digits.prefix(2)), let d = Int(digits.suffix(2)),
+           (1...12).contains(m), (1...31).contains(d) {
+            // 年份取一次就够，别在每次比较里都问一遍 Calendar
+            return currentYear * 10000 + m * 100 + d
+        }
+        return Int(digits) ?? 0
+    }
+
+    /// 冲突时谁留下：画质最高 > 体积最大（同画质里码率高） > 有封面 > 能直接播。
+    /// 欧美区那些 4K / 1080P 成对的重复卡，就是靠这条只留 4K 那份。
+    private static func keepBetter(_ a: VideoItem, than b: VideoItem) -> Bool {
+        // sample / 预告片段不是完整的片，永远让位给完整那份
+        let sa = WesternScene.isSample(title: a.displayTitle)
+        let sb = WesternScene.isSample(title: b.displayTitle)
+        if sa != sb { return sb }
+        // 中字能顶掉一档画质：4K 原版 vs 1080P 中字版，留中字那份。
+        // 这套客户端只为看片，中文字幕比多那一档清晰度值钱；差两档以上才让位给画质。
+        if a.hasBuiltInCNSub != b.hasBuiltInCNSub {
+            let qa = a.qualityRank, qb = b.qualityRank
+            if a.hasBuiltInCNSub {
+                if qa + 1 >= qb { return true }
+            } else if qb + 1 >= qa {
+                return false
+            }
+            return a.hasBuiltInCNSub
+        }
+        if a.qualityRank != b.qualityRank { return a.qualityRank > b.qualityRank }
+        if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+        if a.coverPath.isEmpty != b.coverPath.isEmpty { return !a.coverPath.isEmpty }
+        if a.playPath.isEmpty != b.playPath.isEmpty { return !a.playPath.isEmpty }
+        return false
+    }
+
+    /// 当前分类下不考虑画质/搜索，本来有多少部。
+    /// 用来区分「这一类真没片」和「片在、只是被筛选/搜索滤掉了」——两种情况提示不能一样。
+    var hasItemsInCategory: Bool {
+        guard section == .home else { return false }
+        return items.contains { category.matches($0, favorites: favorites) }
+    }
+
+    /// 筛选条里的大厂：固定七家，顺序跟网页一样
+    /// 当前分类下出现最多的女优，给筛选条用
+    var actressesInLibrary: [String] {
+        guard section == .home else { return [] }
+        var cnt: [String: Int] = [:]
+        for it in items where category.matches(it, favorites: favorites) {
+            for a in (it.actressAll.isEmpty ? [it.actress] : it.actressAll) where !a.isEmpty {
+                cnt[a, default: 0] += 1
+            }
+        }
+        return cnt.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(24).map { $0.key }
+    }
+
+    var studiosInLibrary: [String] {
+        // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
+        // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
+        let only4K = section == .home && category == .eutvb && VaultCategory.eutvbOnly4K
+        return VideoItem.studios.filter { name in
+            items.contains { it in
+                it.studio == name && (!only4K || it.is4KQuality)
+            }
+        }
+    }
+
+    var sectionTitle: String {
+        switch section {
+        case .home:    return category.title
+        case .favorite: return "我的收藏"
+        case .history: return "观看历史"
+        case .rank:    return "新片榜"
+        case .local:   return "本地库"
+        }
+    }
+
+    func count(for category: VaultCategory) -> Int {
+        items.filter { category.matches($0, favorites: favorites) }.count
+    }
+
+    /// 最近看过的，按时间倒序
+    func recentlyWatched(limit: Int = 20) -> [VideoItem] {
+        let ids = history.sorted { $0.value.updated > $1.value.updated }.map { $0.key }
+        let map = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        return ids.compactMap { map[$0] }.prefix(limit).map { $0 }
+    }
+
+    // MARK: - 收藏 / 记录
+
+    func isFavorite(_ item: VideoItem) -> Bool { favorites.contains(item.id) }
+
+    func toggleFavorite(_ item: VideoItem) {
+        let removing = favorites.contains(item.id)
+        if removing {
+            favorites.remove(item.id)
+            favCards.removeValue(forKey: item.id)
+        } else {
+            favorites.insert(item.id)
+            // 整张卡一起存下来：片墙 / 专区那批不在主库里，只留 id 收藏页就是空的
+            favCards[item.id] = item
+        }
+        saveFavoriteStore()
+        // 点了必须有个准话：心形在封面上很小，没反馈就分不清是没点上还是没存上
+        ToastHub.shared.show(removing ? "已取消收藏" : "已收藏 · 在「我的收藏」里")
+    }
+
+    /// 收藏页的数据。
+    ///
+    /// 取数顺序跟以前反过来了：以前是「先去主库捞，捞不到才看快照」，
+    /// 主库一重组（下完的片 id 变了、片墙撤卡、扫盘换了 pickcode），收藏就整批消失。
+    /// 现在**快照就是收藏本身** —— 收藏那一刻存下的整张卡，主库认得到就换成能播的那条，
+    /// 认不到原样摆着。只要点过心形，这一页就一定看得见它。
+    private func favoriteItems() -> [VideoItem] {
+        guard !favorites.isEmpty || !favCards.isEmpty else { return [] }
+        var out: [VideoItem] = []
+        var seen = Set<String>()
+
+        for id in favorites {
+            // 1) 快照优先
+            if let snap = favCards[id] {
+                // 下完的片会从「磁力卡」变成 115 上的另一条（pickcode 变了），
+                // 按片名回主库认一遍，认到就把能播的那条摆上来
+                let card = Self.liveMatch(snap, in: items) ?? snap
+                if seen.insert(id).inserted { out.append(card) }
+                continue
+            }
+            // 2) 主库里有同一条
+            if let it = items.first(where: { $0.id == id }) {
+                if seen.insert(id).inserted { out.append(it) }
+                continue
+            }
+            // 3) 老版本（v304 及以前）只留了 id：片墙那张卡按 infohash 现找回来
+            if id.hasPrefix("xc:") {
+                let h = String(id.dropFirst(3)).lowercased()
+                if let r = XxxClub.shared.records.first(where: { $0.infohash.lowercased() == h }),
+                   let card = XxxClub.makeCard(r, filtered: false) {
+                    if seen.insert(id).inserted { out.append(card) }
+                }
+            }
+        }
+
+        // 快照里有、ids 里没有的（数据半残、或者老版本只写了一半）：也摆出来，别丢
+        for (id, snap) in favCards where !favorites.contains(id) {
+            if seen.insert(id).inserted { out.append(snap) }
+        }
+
+        out.sort { $0.date > $1.date }
+        return out
+    }
+
+    /// 收藏自检：把 ids 和卡片快照对齐。
+    ///
+    /// 三种残缺都补：
+    ///   · 有 id 没快照 → 去主库 / 片墙记录里按 id、infohash、片名找回来
+    ///   · 有快照没 id → 把 id 补进 favorites（否则心形显示没收藏、收藏页却有片）
+    ///   · 收藏的 id 是下完前的磁力卡 id，主库那条 id 已经变了 → 留着快照，播放时走 liveMatch
+    @discardableResult
+    func repairFavorites() -> String {
+        var fixedCards = 0
+        var fixedIDs = 0
+
+        for id in favorites where favCards[id] == nil {
+            if let it = items.first(where: { $0.id == id }) {
+                favCards[id] = it
+                fixedCards += 1
+                continue
+            }
+            if id.hasPrefix("xc:") {
+                let h = String(id.dropFirst(3)).lowercased()
+                if let r = XxxClub.shared.records.first(where: { $0.infohash.lowercased() == h }),
+                   let card = XxxClub.makeCard(r, filtered: false) {
+                    favCards[id] = card
+                    fixedCards += 1
+                }
+            }
+        }
+
+        for id in favCards.keys where !favorites.contains(id) {
+            // 快照的 id 可能跟收藏键不同（下完以后重建过），以收藏键为准
+            favorites.insert(id)
+            fixedIDs += 1
+        }
+
+        saveFavoriteStore()
+        if fixedCards == 0 && fixedIDs == 0 {
+            favStoreNote = ""
+            return "收藏都齐了：\(favHealth)"
+        }
+        let note = "修好了：补回 \(fixedCards) 张卡片 · 补回 \(fixedIDs) 条收藏"
+        favStoreNote = note
+        invalidateFilter()
+        return note
+    }
+
+    /// 快照那条片在主库里有没有同一部。比的是「去掉标点、小写」的前 24 个字符，
+    /// 片名被截断（`... Jessi Rae Anal Craving J...`）对完整的也能认上。
+    private static func liveMatch(_ snap: VideoItem, in pool: [VideoItem]) -> VideoItem? {
+        let key = flatTitle(snap.title)
+        guard key.count >= 12 else { return nil }
+        let head = String(key.prefix(24))
+        var found: VideoItem?
+        for it in pool where it.isNativePlayable {
+            let k = flatTitle(it.title)
+            if k.count < 12 { continue }
+            if k.hasPrefix(head) || head.hasPrefix(String(k.prefix(24))) {
+                if found == nil || it.source != "local" { found = it }
+                if it.source == "115" { return it }
+            }
+        }
+        return found
+    }
+
+    private static func flatTitle(_ s: String) -> String {
+        s.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    func record(for item: VideoItem) -> WatchRecord? { history[item.id] }
+
+    func updateProgress(_ item: VideoItem, position: Double, duration: Double) {
+        guard duration > 0 else { return }
+        // 快看完了就当看完，别下次续播到片尾
+        let pos = position >= duration - 8 ? 0 : position
+        history[item.id] = WatchRecord(position: pos, duration: duration, updated: Date())
+        saveHistory()
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        saveHistory()
+    }
+
+    // MARK: - 持久化
+
+    private func loadPrefs() {
+        loadFavoriteStore()
+        // 老版本存下的收藏没有快照：片墙那批下次进收藏页时按 infohash 现找回来
+        if let data = UserDefaults.standard.data(forKey: histKey),
+           let map = try? JSONDecoder().decode([String: WatchRecord].self, from: data) {
+            history = map
+        }
+    }
+
+    /// 收藏的读：文件优先，UserDefaults 只当迁移来源。
+    private func loadFavoriteStore() {
+        var ids = Set<String>()
+        var cards: [String: VideoItem] = [:]
+        var readFromFile = false
+
+        if let data = try? Data(contentsOf: favFileURL) {
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                readFromFile = true
+                if let arr = obj["ids"] as? [String] {
+                    ids.formUnion(arr)
+                } else if let arr = obj["ids"] as? [Any] {
+                    for v in arr { if let s = v as? String { ids.insert(s) } }
+                }
+                if let raw = obj["cards"] as? [String: Any] {
+                    for (k, v) in raw {
+                        guard let dict = v as? [String: Any] else { continue }
+                        if let it = VideoItem(json: dict) { cards[k] = it }
+                    }
+                }
+            } else {
+                favStoreNote = "收藏文件读不出来，先用本地缓存顶上"
+            }
+        }
+
+        // 迁移 / 兜底：老版本在 UserDefaults 里那份
+        if let data = UserDefaults.standard.data(forKey: favKey),
+           let set = try? JSONDecoder().decode(Set<String>.self, from: data) {
+            ids.formUnion(set)
+            if !readFromFile { favStoreNote = "已从旧存储迁回 \(set.count) 条收藏" }
+        }
+        if let data = UserDefaults.standard.data(forKey: favCardKey),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            // 注意这里逐层取，不写 `as? [String: [String: Any]]`：
+            // 那种嵌套泛型桥接偶尔整批失败，一失败就是「收藏页全空」。
+            for (k, v) in obj {
+                guard let dict = v as? [String: Any] else { continue }
+                if cards[k] == nil, let it = VideoItem(json: dict) { cards[k] = it }
+            }
+        }
+
+        // 最后一条后路：JSON 和 UserDefaults 都空着，但那份纯文本还在 → 按它把 id 捞回来。
+        if ids.isEmpty,
+           let txt = try? String(contentsOf: favMirrorURL, encoding: .utf8) {
+            let lines = txt.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            let back = lines.filter { !$0.isEmpty }
+            if !back.isEmpty {
+                ids.formUnion(back)
+                favStoreNote = "从备份清单捞回 \(back.count) 条收藏，正在补卡片"
+            }
+        }
+
+        favorites = ids
+        favCards = cards
+    }
+
+    /// 和 JSON 并排再存一份最朴素的：一行一个收藏 id。
+    /// 它不是给人看的，是留条后路——JSON 那份万一被写坏，凭这份还能把 id 全捞回来。
+    private var favMirrorURL: URL {
+        favFileURL.deletingLastPathComponent().appendingPathComponent("nv-favorites.txt")
+    }
+
+    /// 收藏的写：整份写文件（原子替换），UserDefaults 再留一份给老版本兜底。
+    private func saveFavoriteStore() {
+        let payload: [String: Any] = [
+            "ids": Array(favorites),
+            "cards": favCards.mapValues { $0.snapshot }
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            favStoreNote = "收藏序列化失败（这一条没法存）"
+            return
+        }
+        do {
+            try data.write(to: favFileURL, options: [.atomic])
+            if favStoreNote.hasPrefix("收藏") { favStoreNote = "" }
+        } catch {
+            favStoreNote = "收藏写盘失败：\(error.localizedDescription)"
+        }
+        try? favorites.sorted().joined(separator: "\n").write(to: favMirrorURL, atomically: true, encoding: .utf8)
+        // 老格式也同步一份，两个版本互相切换时不至于丢
+        if let d = try? JSONEncoder().encode(favorites) {
+            UserDefaults.standard.set(d, forKey: favKey)
+        }
+        if let legacy = try? JSONSerialization.data(withJSONObject: favCards.mapValues { $0.snapshot }) {
+            UserDefaults.standard.set(legacy, forKey: favCardKey)
+        }
+    }
+
+    private func saveHistory() {
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: histKey)
+        }
+    }
+}
+
+extension Notification.Name {
+    /// 主库（片单 + 115 库 + 周更 + 本地）重算完了。
+    /// XXXClub 片墙靠它知道「哪部片已经在本地下好了」，从而把对应卡片撤下来。
+    static let nvLibraryChanged = Notification.Name("nv.library.changed")
+}

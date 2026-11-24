@@ -1,0 +1,666 @@
+import Foundation
+import Combine
+
+/// 欧美 8 大厂 · 每周自动上新。
+///
+/// 一条龙：磁力站按厂抓新片（只要 4K，没有才退 1080）→ 丢进 115 云下载 →
+/// 下完拿到文件 → 生成卡片，进「欧美TVB」区，点开就是 115 直链播放。
+///
+/// 触发方式：App 打开 / 回到前台时检查一次，距上次满 7 天才真跑。
+/// 之所以不做后台常驻：iOS 的后台会被系统掐，写个「后台跑」等于骗人。
+/// 前台跑最稳，一部片从提交到能播通常十几分钟到几小时（看 115 的离线速度）。
+@MainActor
+final class StudioWeekly: ObservableObject {
+
+    static let shared = StudioWeekly()
+
+    // MARK: - 对外状态（界面直接读）
+
+    @Published private(set) var running = false
+    @Published private(set) var phase = ""
+    @Published private(set) var lastNote = ""
+    /// 已提交 / 已完成的片
+    @Published private(set) var records: [Record] = []
+    /// 能进片库的（已经有 115 文件 id 的）
+    @Published private(set) var items: [VideoItem] = []
+    /// 最近一次检查新增了几部
+    @Published private(set) var lastNewCount = 0
+
+    struct Record: Codable, Identifiable {
+        var infohash: String
+        var title: String
+        var studio: String
+        var quality: String
+        var date: String
+        var magnet: String
+        var submittedAt: Double
+        /// 0 已提交 · 1 下载中 · 2 已完成 · -1 失败
+        var status: Int
+        /// 115 那边完成后的文件 id（pickcode）。
+        /// 老版本这里存的是 cid（纯数字），播不了——靠 harvest / 「修复入库」重解析成真 pickcode。
+        var fileID: String
+        /// 网盘里那个文件的真名（字幕匹配、卡片显示都靠它）
+        var fname: String? = nil
+        /// 磁力站详情页上那张封面大图的地址。
+        /// 有了它，欧美这批入库后封面直接就能显示；老记录没有这个字段，走「补封面」补。
+        var cover: String? = nil
+        var note: String
+
+        var id: String { infohash }
+        var done: Bool { status == 2 && !fileID.isEmpty }
+
+        var statusText: String {
+            if done { return "可播放" }
+            if status == -1 { return "失败" }
+            if status == 1 { return "下载中" }
+            return "排队中"
+        }
+    }
+
+    // MARK: - 配置
+
+    private enum Key {
+        static let enabled = "nv.weekly.enabled"
+        static let site = "nv.weekly.site"
+        static let template = "nv.weekly.template"
+        static let interval = "nv.weekly.interval"
+        static let studios = "nv.weekly.studios"
+        static let allow4K = "nv.weekly.allow4k"
+        static let allow1080 = "nv.weekly.allow1080"
+        static let cid = "nv.weekly.cid"
+        static let maxPerRun = "nv.weekly.max"
+        static let lastCheck = "nv.weekly.lastCheck"
+        static let records = "nv.weekly.records"
+        static let intervalMigrated = "nv.weekly.intervalMigrated"
+    }
+
+    static var enabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Key.enabled) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Key.enabled)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Key.enabled) }
+    }
+
+    /// 磁力站地址（原始输入，可以逗号/换行分隔写多个）。
+    /// 这类站三天两头换域名，写死一个等于每次换域名就得升一次客户端，所以做成可改 + 可配多个；
+    /// 但「内置那一份」永远在 MagnetSites 里兜底：输入框被清空、或者手打串了，都会回落过去。
+    static var siteRaw: String {
+        get { SiteConfig.raw("xxxclub.hosts") }
+        set {
+            SiteConfig.set("xxxclub.hosts", newValue)
+            // 老键清掉：只留一份配置，不然设置页「恢复内置」之后地址还是老的
+            UserDefaults.standard.removeObject(forKey: Key.site)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    /// 拆成地址列表。抓的时候按顺序逐个试，第一个能出片的就是这次的源。
+    static var sites: [String] {
+        SiteConfig.values("xxxclub.hosts")
+    }
+
+    /// 每个站验证过的搜索路径模板（站不同路径不同，「测一下」时会自动试出来）
+    static var templates: [String: String] {
+        get {
+            guard let d = UserDefaults.standard.data(forKey: Key.template),
+                  let m = try? JSONDecoder().decode([String: String].self, from: d) else { return [:] }
+            return m
+        }
+        set {
+            if let d = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(d, forKey: Key.template)
+            }
+        }
+    }
+
+    /// 界面上显示用的：第一个站的模板
+    static var template: String {
+        get { templates[normalized(sites.first ?? "")] ?? "" }
+        set {
+            var m = templates
+            let key = normalized(sites.first ?? "")
+            m[key] = newValue
+            templates = m
+        }
+    }
+
+    static func normalized(_ raw: String) -> String {
+        guard let u = MagnetCrawler.normalizeBase(raw) else { return raw }
+        return u.absoluteString
+    }
+
+    /// 隔多久检查一次（天）。默认 1 天 = 每次打开 App 看到的是「今天的新片」。
+    ///
+    /// 以前默认 7 天，8 家厂一周下来攒二三十部，打开时还得等满 7 天才跑，
+    /// 表现就是「新片老不来」。抓取本身走站上列表 + 只对要的那几条开详情页，
+    /// 一天一次不会把站打懵。
+    /// 老版本存过「7」（那是当时的默认值，不是用户选的）→ 升上来时迁一次到 1 天。
+    static var intervalDays: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: Key.interval)
+            if !UserDefaults.standard.bool(forKey: Key.intervalMigrated) {
+                UserDefaults.standard.set(true, forKey: Key.intervalMigrated)
+                if v == 0 || v == 7 {
+                    UserDefaults.standard.set(1, forKey: Key.interval)
+                    return 1
+                }
+            }
+            return v <= 0 ? 1 : v
+        }
+        set { UserDefaults.standard.set(max(1, newValue), forKey: Key.interval) }
+    }
+
+    /// 8 大厂。跟主屏「欧美TVB」那排厂商筛选同一份（VideoItem.studios）。
+    static var studios: [String] {
+        get { UserDefaults.standard.stringArray(forKey: Key.studios) ?? VideoItem.studios }
+        set { UserDefaults.standard.set(newValue, forKey: Key.studios) }
+    }
+
+    /// 只收 4K。「欧美TVB」这一区的定位就是 8 大厂的新片 + 4K，所以默认只抓 4K，
+    /// 不再拿 1080 兜底——否则抓一部 1080 进来，这一区（只放 4K）里又看不见它，
+    /// 白白在 115 里占一份空间。想放宽就在设置里自己打开下面那条。
+    static var allow4K: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Key.allow4K) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Key.allow4K)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Key.allow4K) }
+    }
+
+    /// 没有 4K 时收 1080P。默认关（v291 起）。
+    static var allow1080: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Key.allow1080) == nil { return false }
+            return UserDefaults.standard.bool(forKey: Key.allow1080)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Key.allow1080) }
+    }
+
+    /// 离线保存目录（"0" = 网盘根目录）
+    static var saveCid: String {
+        get { UserDefaults.standard.string(forKey: Key.cid) ?? "0" }
+        set { UserDefaults.standard.set(newValue, forKey: Key.cid) }
+    }
+
+    /// 一次最多提交几个任务（一次丢几十个进去容易被风控）
+    static var maxPerRun: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: Key.maxPerRun)
+            return v <= 0 ? 24 : v
+        }
+        set { UserDefaults.standard.set(max(1, min(80, newValue)), forKey: Key.maxPerRun) }
+    }
+
+    static var lastCheck: Double {
+        get { UserDefaults.standard.double(forKey: Key.lastCheck) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.lastCheck) }
+    }
+
+    // MARK: - 初始化
+
+    private init() {
+        records = Self.loadRecords()
+        rebuildItems()
+    }
+
+    private static func loadRecords() -> [Record] {
+        guard let d = UserDefaults.standard.data(forKey: Key.records),
+              let list = try? JSONDecoder().decode([Record].self, from: d) else { return [] }
+        return list
+    }
+
+    private func save() {
+        if let d = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(d, forKey: Key.records)
+        }
+        rebuildItems()
+    }
+
+    private func rebuildItems() {
+        var out: [VideoItem] = []
+        for r in records where r.done {
+            guard let it = Self.makeItem(r) else { continue }
+            out.append(it)
+        }
+        items = out.sorted { $0.date > $1.date }
+    }
+
+    private static func makeItem(_ r: Record) -> VideoItem? {
+        guard !r.fileID.isEmpty else { return nil }
+        var tags = ["欧美TVB", "周更"]
+        if !r.studio.isEmpty { tags.append(r.studio) }
+        if !r.quality.isEmpty { tags.append(r.quality) }
+        if r.quality == "4K" { tags.append("4K") }
+        let json: [String: Any] = [
+            "id": r.fileID,
+            "title": r.title,
+            "fname": r.fname ?? "",
+            "code": "",
+            "cover": r.cover ?? "",
+            "date": r.date,
+            "tags": tags,
+            "res": r.quality,
+            "play": "",
+            "page": "",
+            "source": "115",
+            "label": "欧美TVB",
+            "dur": 0
+        ]
+        return VideoItem(json: json)
+    }
+
+    // MARK: - 概览文案
+
+    var overview: String {
+        let last = Self.lastCheck
+        guard last > 0 else { return "还没跑过" }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        let when = f.string(from: Date(timeIntervalSince1970: last))
+        let doneCount = records.filter { $0.done }.count
+        let wait = records.filter { !$0.done && $0.status >= 0 }.count
+        return "上次检查 \(when) · 已入库 \(doneCount) 部 · 离线中 \(wait) 部"
+    }
+
+    var dueNow: Bool {
+        guard Self.enabled else { return false }
+        let last = Self.lastCheck
+        if last <= 0 { return true }
+        return Date().timeIntervalSince1970 - last >= Double(Self.intervalDays) * 86400
+    }
+
+    // MARK: - 触发
+
+    /// App 打开 / 回前台时调。没到期就只把没下完的收割一下，绝不空跑抓取。
+    func checkIfDue() async {
+        guard Self.enabled else { return }
+        if dueNow { await runNow() }
+        else { await harvest() }
+    }
+
+    func runNow() async {
+        guard !running else { return }
+        guard Self.enabled else { lastNote = "周更已经关掉了"; return }
+        guard Cloud115OfflineSelf.canRun else {
+            lastNote = "115 还没登录，先登上网盘再跑"
+            return
+        }
+
+        running = true
+        defer { running = false }
+        lastNote = ""
+        let before = records.count
+
+        // ① 抓
+        phase = "去站点抓 8 大厂的新片…"
+        let hits = await fetchAll()
+
+        // ② 挑没提交过的
+        let known = Set(records.map { $0.infohash })
+        var fresh = hits.filter { !known.contains($0.infohash) }
+        fresh.sort { a, b in
+            if a.is4K != b.is4K { return a.is4K }
+            return a.date > b.date
+        }
+        fresh = Array(fresh.prefix(Self.maxPerRun))
+
+        if fresh.isEmpty {
+            Self.lastCheck = Date().timeIntervalSince1970
+            lastNewCount = 0
+            phase = ""
+            lastNote = hits.isEmpty
+                ? "站点这次没给新片（或抓取没通，看下面的自测）"
+                : "抓到的都已经在库里了"
+            return
+        }
+
+        // ③ 提交 115 云下载
+        var okCount = 0
+        var failNote = ""
+        for (i, h) in fresh.enumerated() {
+            phase = "提交到 115 云下载 \(i + 1)/\(fresh.count)…"
+            let r = await Cloud115Offline.shared.submit(magnet: h.magnet, cid: Self.saveCid)
+            if r.ok {
+                okCount += 1
+                records.append(Record(infohash: h.infohash, title: h.title,
+                                      studio: h.studio, quality: h.quality, date: h.date,
+                                      magnet: h.magnet,
+                                      submittedAt: Date().timeIntervalSince1970,
+                                      status: 0, fileID: "", cover: h.cover.isEmpty ? nil : h.cover,
+                                      note: ""))
+            } else {
+                failNote = r.note
+                // 同一个错连撞三个就别再打了，容易把账号打成风控
+                if i >= 2 && okCount == 0 { break }
+            }
+            save()
+        }
+
+        Self.lastCheck = Date().timeIntervalSince1970
+        lastNewCount = records.count - before
+        phase = ""
+        if okCount > 0 {
+            lastNote = "抓到 \(fresh.count) 部，已提交 \(okCount) 部到 115，下完自动进「欧美TVB」"
+        } else {
+            lastNote = "抓到了但没提交成功：" + (failNote.isEmpty ? "115 那边没接" : failNote)
+        }
+        save()
+    }
+
+    /// 按厂逐个搜。网页内核只有一个，串行抓，慢一点但稳。
+    private func fetchAll() async -> [MagnetHit] {
+        let crawler = MagnetCrawler()
+        crawler.onPhase = { [weak self] s in self?.phase = s }
+        let list = Self.studios
+        var all: [MagnetHit] = []
+
+        for base in Self.sites {
+            let key = Self.normalized(base)
+            var tpl = Self.templates[key] ?? ""
+
+            // 这个站还没验证过搜索路径：先自适应一次
+            if tpl.isEmpty {
+                phase = "连 \(key) 试搜索路径…"
+                let r = await crawler.probe(base: base, query: "Blacked", budget: 75)
+                if r.ok {
+                    tpl = r.template
+                    var m = Self.templates
+                    m[key] = tpl
+                    Self.templates = m
+                } else {
+                    lastNote = "\(key) 抓不动：" + r.note
+                    continue
+                }
+            }
+
+            var got: [MagnetHit] = []
+            for (idx, studio) in list.enumerated() {
+                phase = "抓 \(studio)（\(idx + 1)/\(list.count)）…"
+                for q in MagnetParse.queries(for: studio) {
+                    let hits = await crawler.search(base: base, template: tpl, query: q,
+                                                    studios: Self.studios,
+                                                    allow4K: Self.allow4K,
+                                                    allow1080: Self.allow1080,
+                                                    maxDetail: 6, budget: 50)
+                    let good = hits.filter {
+                        MagnetParse.accept($0, studios: Self.studios,
+                                            allow4K: Self.allow4K, allow1080: Self.allow1080)
+                    }
+                    got.append(contentsOf: good)
+                    if !good.isEmpty { break }   // 这个词能出东西就不用再换写法
+                }
+            }
+            if !got.isEmpty {
+                all = got
+                break          // 第一个有货的站就用它，别再多跑
+            }
+            lastNote = "\(key) 这次一部都没抓到"
+        }
+        return MagnetParse.dedupeByTitle(all)
+    }
+
+    /// 设置页「测一下」：按候选模板挨个试，第一个能出磁力的记下来。
+    /// 返回一句人话结论。
+    func probeSite(query: String = "Blacked") async -> String {
+        phase = "正在测站点…"
+        defer { phase = "" }
+        let crawler = MagnetCrawler()
+        guard let base = Self.sites.first else { return "先填一个站点地址" }
+        let r = await crawler.probe(base: base, query: query, budget: 75)
+        if r.ok {
+            Self.template = r.template
+            let s = r.hits.first?.studio ?? ""
+            let q = r.hits.first?.quality ?? ""
+            let two = MagnetSiteProfile.from(template: r.template).needsDetail
+                ? "（列表页 → 详情页 两段式）" : ""
+            return "通了：拿到 \(r.hits.count) 条磁力\(two)，路径 \(r.template)"
+                + (s.isEmpty ? "" : "；第一条是 \(s) \(q)")
+        }
+        return r.note
+    }
+
+    /// 收割：查 115 任务，完成的那批拿文件 id，生成卡片。
+    ///
+    /// 这里最关键的一步不是「拿到 id」，而是**把 id 变成能播的 pickcode**：
+    /// 115 的任务回包给的是文件/目录 cid（纯数字），取流只认 pickcode。
+    /// 上一版直接把 cid 当 pickcode 存进卡片，结果就是「离线完成了、卡片也在、点开播不了」。
+    func harvest() async {
+        guard Cloud115OfflineSelf.canRun else { return }
+        guard !records.isEmpty else { return }
+        let tasks = await Cloud115Offline.shared.tasks()
+        var changed = false
+        var byHash: [String: Cloud115OfflineTask] = [:]
+        for t in tasks { byHash[t.infohash] = t }
+
+        if !tasks.isEmpty {
+            // 一次最多解析几条：每解析一条都要问 115 两三次，一口气修几十条会被风控
+            var budget = 6
+
+            for i in records.indices {
+                let r = records[i]
+                guard let t = byHash[r.infohash] else { continue }
+                if t.failed {
+                    if records[i].status != -1 {
+                        records[i].status = -1
+                        records[i].note = t.note
+                        changed = true
+                    }
+                    continue
+                }
+                // 任务自己带了真 pickcode 就先用它，否则用原始 id（cid）去解析
+                let raw = (t.pickcode?.isEmpty == false ? t.pickcode! : t.fileID)
+                let finished = (t.status == 2 || t.percent >= 100)
+                guard finished, !raw.isEmpty else {
+                    if t.status == 1, records[i].status != 1 {
+                        records[i].status = 1
+                        changed = true
+                    }
+                    continue
+                }
+                // 已经是真 pickcode 的不用再解析
+                if records[i].status == 2, Cloud115.looksLikePickcode(records[i].fileID) { continue }
+                guard budget > 0 else { continue }
+                budget -= 1
+                let name = t.name.isEmpty ? r.title : t.name
+                if await resolveRecord(i, rawID: raw, name: name) { changed = true }
+            }
+        }
+
+        // 老记录自愈：上一版已经标成「可播放」、但存的是 cid 的那批，
+        // 就算 115 任务列表里对不上，也照修一次——不然它们永远点开就是播不了。
+        let broken = records.indices.filter {
+            records[$0].status == 2
+                && !Cloud115.looksLikePickcode(records[$0].fileID)
+                && byHash[records[$0].infohash] == nil
+        }
+        for i in broken.prefix(6) {
+            let name = records[i].fname ?? records[i].title
+            if await resolveRecord(i, rawID: records[i].fileID, name: name) { changed = true }
+        }
+
+        if changed {
+            lastNote = "新入库 \(records.filter { $0.done }.count) 部"
+            save()
+            NotificationCenter.default.post(name: .nvWeeklyChanged, object: nil)
+        }
+    }
+
+    /// 把一条记录的 115 id 解析成真正能播的 pickcode，并把真文件名带回来。
+    /// 返回 true = 这条现在能播了。
+    @discardableResult
+    private func resolveRecord(_ idx: Int, rawID: String, name: String) async -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, records.indices.contains(idx) else { return false }
+
+        var pc = id
+        if !Cloud115.looksLikePickcode(id) {
+            guard let real = await Cloud115.shared.pickcode(from: id, name: name) else {
+                records[idx].status = 1
+                records[idx].note = "115 给的还是目录/任务号，没解析出视频文件，下次再试"
+                return false
+            }
+            pc = real
+        }
+        // 校验一遍：115 说这条 id 取不到视频，就别标「可播放」
+        guard await Cloud115.shared.videoReady(pickcode: pc) else {
+            records[idx].status = 1
+            records[idx].note = "115 那边这条文件还取不到（可能还在转移 / 刚离线完没入库），下次再试"
+            return false
+        }
+
+        records[idx].fileID = pc
+        records[idx].status = 2
+        records[idx].note = ""
+        if let n = await Cloud115.shared.fileName(pickcode: pc), !n.isEmpty {
+            records[idx].fname = n
+        } else if records[idx].fname == nil, !name.isEmpty {
+            records[idx].fname = name
+        }
+        return true
+    }
+
+    /// 给已经入库、但没存封面的那批补封面。
+    ///
+    /// 磁力站的详情页上本来就有这部片的封面图，回站上按片名搜一次就能拿回来。
+    /// 这比拿片名去公开站瞎猜准得多——欧美这批片名里一堆 `Scene 4`、日期、组名，
+    /// 公开站基本搜不到，之前就是这么一张张变成占位卡的。
+    /// 一次补多少由调用方给，中间隔一下，别把站刷烦。
+    func backfillCovers(max count: Int = 8) async -> String {
+        guard !records.isEmpty else { return "库里还没片，先抓一轮再补封面" }
+        let targets = records.indices.filter { (records[$0].cover ?? "").isEmpty }
+        guard !targets.isEmpty else { return "库里的片都已经带封面了（新抓的会自己带）" }
+
+        guard let base = Self.sites.first else { return "先填一个站点地址" }
+        let key = Self.normalized(base)
+        var tpl = Self.templates[key] ?? ""
+        let crawler = MagnetCrawler()
+        crawler.onPhase = { [weak self] s in self?.phase = s }
+
+        if tpl.isEmpty {
+            phase = "连 \(key) 试搜索路径…"
+            let r = await crawler.probe(base: base, query: "Blacked", budget: 75)
+            if r.ok {
+                tpl = r.template
+                var m = Self.templates
+                m[key] = tpl
+                Self.templates = m
+            } else {
+                phase = ""
+                return "\(key) 抓不动：" + r.note
+            }
+        }
+
+        var fixed = 0
+        let batch = Array(targets.prefix(max(1, count)))
+        for (n, i) in batch.enumerated() {
+            phase = "补封面 \(n + 1)/\(batch.count)…"
+            if n > 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
+            let full = records[i].fname ?? records[i].title
+            let q = Self.shortQuery(full)
+            let hits = await crawler.search(base: base, template: tpl, query: q,
+                                            studios: records[i].studio.isEmpty ? [] : [records[i].studio],
+                                            allow4K: true, allow1080: true,
+                                            maxDetail: 2, budget: 45)
+            guard let cover = hits.first(where: { !$0.cover.isEmpty })?.cover else { continue }
+            records[i].cover = cover
+            fixed += 1
+            save()
+        }
+        phase = ""
+        if fixed > 0 {
+            NotificationCenter.default.post(name: .nvWeeklyChanged, object: nil)
+            lastNote = "补封面：这次补到 \(fixed) 张，还有 \(targets.count - fixed) 条没找到"
+        } else {
+            lastNote = "补封面：这 \(batch.count) 条在站上都没找到封面"
+        }
+        return lastNote
+    }
+
+    /// 搜索用的短词。片名太长（几十个词、还带 Scene 号和组名）站上搜不到，取前四个有意义的词。
+    private static func shortQuery(_ title: String) -> String {
+        let words = title.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
+        let junk: Set<String> = ["2160p", "1080p", "4k", "uhd", "x264", "x265", "h264", "h265",
+                                 "web", "webrip", "webdl", "hdr", "dv", "aac", "scene",
+                                 "mp4", "mkv", "com", "www"]
+        let keep = words.filter { w in
+            let l = w.lowercased()
+            if l.count < 2 || junk.contains(l) { return false }
+            return !(l.allSatisfy { $0.isNumber } && l.count <= 4)   // 纯日期/分辨率碎片
+        }
+        let q = keep.prefix(4).joined(separator: " ")
+        return q.isEmpty ? String(title.prefix(40)) : q
+    }
+
+    /// 设置页那个「修复已入库」按钮：把库里所有「存的是 cid」的记录重解析一遍。    /// 一次最多修 12 条，中间隔一下，别把号打进 115 的风控。
+    func repairLibrary() async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，先登上网盘再修" }
+        let targets = records.indices.filter {
+            !records[$0].fileID.isEmpty && !Cloud115.looksLikePickcode(records[$0].fileID)
+        }
+        guard !targets.isEmpty else {
+            return "入库的 \(records.filter { $0.done }.count) 条都已经是真的文件 id，没有要修的"
+        }
+        var ok = 0, fail = 0
+        for (n, i) in targets.prefix(12).enumerated() {
+            if n > 0 { try? await Task.sleep(nanoseconds: 600_000_000) }
+            let name = records[i].fname ?? records[i].title
+            if await resolveRecord(i, rawID: records[i].fileID, name: name) { ok += 1 } else { fail += 1 }
+        }
+        if ok > 0 {
+            save()
+            NotificationCenter.default.post(name: .nvWeeklyChanged, object: nil)
+        }
+        lastNote = "修复入库：成功 \(ok) 条，未解析 \(fail) 条"
+        if fail > 0 {
+            return "修好 \(ok) 条，还有 \(fail) 条没解析出来（115 那边可能还没转移完，或者网盘里文件名跟片名对不上）。再过一会儿点一次。"
+        }
+        return "修好 \(ok) 条，现在都能直接播了"
+    }
+
+    /// 用片名去 115 里找文件，拿到 pickcode。
+    private func findPickcode(title: String) async -> String? {
+        let words = title.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init).filter { $0.count >= 3 }
+        let key = words.prefix(3).joined(separator: " ")
+        guard key.count >= 3 else { return nil }
+        guard let files = try? await Cloud115.shared.searchFiles(keyword: key, limit: 60) else { return nil }
+        let flatKey = MagnetParse.flatLower(title)
+        for f in files {
+            let flat = MagnetParse.flatLower(f.name)
+            guard flat.count > 8 else { continue }
+            // 前后各 24 个字符能对上就算同一部（文件常有 -XXXCLUB 后缀）
+            if flat.contains(String(flatKey.prefix(24))) || flatKey.contains(String(flat.prefix(24))) {
+                return f.id
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 手动
+
+    /// 设置页的「清掉失败记录」
+    func dropFailed() {
+        records.removeAll { $0.status == -1 }
+        save()
+    }
+
+    /// 设置页的「清空周更入库」（只清本地清单，不动你网盘里的文件）
+    func clearAll() {
+        records.removeAll()
+        Self.lastCheck = 0
+        save()
+    }
+}
+
+/// Cloud115 那边能不能跑的轻量判断（登录态 + 没在冷却）
+enum Cloud115OfflineSelf {
+    static var canRun: Bool {
+        Cloud115.shared.isLoggedIn && Cloud115.wafRemaining <= 0
+    }
+}
+
+extension Notification.Name {
+    /// 周更库变了：主屏重算一次
+    static let nvWeeklyChanged = Notification.Name("nv.weekly.changed")
+}

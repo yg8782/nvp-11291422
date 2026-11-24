@@ -1,0 +1,525 @@
+import Foundation
+
+/// 一部片子。字段来源是站上的 home-data.json，类型不完全统一，
+/// 所以这里统一按宽松方式解析，缺字段也不至于整条丢掉。
+struct VideoItem: Identifiable, Hashable {
+    let id: String
+    let title: String
+    /// 这部片在网盘里那个文件的名字（含扩展名）。
+    /// 站上的 title 是加工过的名字，跟真实文件常常对不上；拿真名去比对才不会认错片。
+    /// 空 = 这一条不是从网盘文件来的，或者还没问到。
+    let fileName: String
+    let code: String
+    let coverPath: String
+    let date: String
+    let tags: [String]
+    let res: String
+    let playPath: String
+    let embedURL: String
+    let source: String
+    let label: String
+    let duration: Int
+    /// 片源页地址（missav 这类外站源换地址时要用到）
+    let pageURL: String
+    /// 女优（自动识别出来的，分类和筛选都靠它）
+    let actress: String
+    /// 一部片挂多个女优时全列出来
+    let actressAll: [String]
+    /// 文件体积（字节）。同一部片有 4K/1080P 两条时，同画质里留体积大的那份（码率高）。
+    /// 0 = 站上没给。
+    let sizeBytes: Int
+
+    /// 有站内直链，可以走 libmpv 原生解码
+    var isNativePlayable: Bool { !playPath.isEmpty }
+
+    /// 画质档位：2160p/4K = 3，1080P = 2，720P = 1，认不出 = 0。
+    /// res 字段偶尔是空的，所以退回片名里找一遍。
+    var qualityRank: Int {
+        let hay = (res + " " + title).uppercased()
+        if hay.contains("4K") || hay.contains("2160") || hay.contains("UHD") { return 3 }
+        if hay.contains("1080") || hay.contains("FHD") { return 2 }
+        if hay.contains("720") { return 1 }
+        return 0
+    }
+
+    /// 换一张封面（同一部片在 115 里可能是另一个 pickcode，站上那份才有官方海报）
+    func withCoverPath(_ path: String) -> VideoItem {
+        let json: [String: Any] = [
+            "id": id, "title": title, "fname": fileName, "code": code, "cover": path, "date": date,
+            "tags": tags, "res": res, "play": playPath, "embed": embedURL,
+            "source": source, "label": label, "dur": duration, "page": pageURL,
+            "actress": actress, "actressAll": actressAll, "size": sizeBytes
+        ]
+        return VideoItem(json: json) ?? self
+    }
+
+    /// 把这条卡存成一份字典。收藏快照用它 —— 片墙 / 专区里那批卡不在主片库里，
+    /// 只存 id 的话收藏页永远捞不到。
+    var snapshot: [String: Any] {
+        ["id": id, "title": title, "fname": fileName, "code": code, "cover": coverPath,
+         "date": date, "tags": tags, "res": res, "play": playPath, "embed": embedURL,
+         "source": source, "label": label, "dur": duration, "page": pageURL,
+         "actress": actress, "actressAll": actressAll, "size": sizeBytes]
+    }
+
+    /// 只有外站页面，只能内嵌播放
+    var isEmbedOnly: Bool { playPath.isEmpty && !embedURL.isEmpty }
+
+    /// 角标：4K / 1080P / 中字
+    var resolutionBadge: String? {
+        if res.uppercased().contains("4K") { return "4K" }
+        if res.uppercased().contains("1080") { return "1080P" }
+        return nil
+    }
+
+    var hasChineseSubtitle: Bool {
+        tags.contains { $0.contains("中字") || $0.contains("中文字幕") }
+    }
+
+    /// 真 4K：res、标签、片名、站内路径任一说得出 4K 就算。
+    /// 「欧美 4K」这类按画质分的区靠它，不能只看 res 一个字段（115 转过来的条目常常 res 是空的）。
+    var is4KQuality: Bool {
+        if qualityRank == 3 { return true }
+        if tags.contains("4K") { return true }
+        return playPath.lowercased().contains("/4k/")
+    }
+
+    /// 这部片自己带着中文字幕（中字译本 / 内嵌字幕），不是开播后去网上找的外挂字幕。
+    ///
+    /// 两路认：
+    ///   · 115 扫盘时已经按文件名/所在目录打过「中字」标
+    ///   · 片名 / 真实文件名里写着中字标记（中字、简中、繁中、内嵌字幕、chs、cht…）
+    ///
+    /// 只认「确实是中文字幕」的写法，纯英文字幕（sub / eng sub）不算，
+    /// 词表跟 115 那边同一份（CloudLibrary.hasCNMark），不另起一套。
+    var hasBuiltInCNSub: Bool {
+        if hasChineseSubtitle { return true }
+        if CloudLibrary.hasCNMark(title) { return true }
+        return CloudLibrary.hasCNMark(fileName)
+    }
+
+    /// 「卡卡欧美中文字幕」这一格的标签：115 里那个文件夹扫进来的每一条都挂这个
+    static let kakaTag = "卡卡欧美中文字幕"
+
+    /// 「LTX&LADA 合集」这一格的标签：115 里那个合集文件夹下的每一条都挂这个
+    static let packTag = "115·LTX&LADA合集"
+
+    /// 圈定的七家欧美大厂。Slayed、Vixen Plus 已经去掉，不参与任何分组。
+    static let studios = ["Blacked", "Blacked Raw", "Tushy", "Tushy Raw",
+                          "Vixen", "Deeper", "Milfy", "Wifey"]
+
+    /// 这部片属于哪家厂。识别不出来就是空。
+    var studio: String {
+        let hay = (title + " " + label + " " + tags.joined(separator: " ") + " " + code).lowercased()
+        if hay.contains("slayed") { return "" }
+        if hay.contains("vixenplus") || hay.contains("vixen plus") || hay.contains("vixen+") { return "" }
+        if hay.contains("blackedraw") || hay.contains("blacked raw") || hay.contains("blacked-raw") { return "Blacked Raw" }
+        if hay.contains("tushyraw") || hay.contains("tushy raw") || hay.contains("tushy-raw") { return "Tushy Raw" }
+        if hay.contains("blacked") { return "Blacked" }
+        if hay.contains("tushy") { return "Tushy" }
+        if hay.contains("vixen") { return "Vixen" }
+        if hay.contains("deeper") { return "Deeper" }
+        if hay.contains("milfy") { return "Milfy" }
+        if hay.contains("wifey") { return "Wifey" }
+        return ""
+    }
+
+    /// 这条是不是欧美片。
+    ///
+    /// 七大厂的片靠 `studio` 就认出来了；115 网盘里那批（Brazzers、RickysRoom、
+    /// 还有一堆按「厂牌 + 日期」命名的散片）没有番号也没有厂牌标签，
+    /// 由扫网盘那一步打上「欧美」标，这里一并收进来，欧美区才装得全。
+    var isWesternContent: Bool {
+        !studio.isEmpty || tags.contains("欧美")
+    }
+
+    /// 分类副标题，跟网页主屏卡片下面那行一样
+    var categoryText: String {
+        // 自动识别出来的女优优先显示，比技术标签有用
+        if !actress.isEmpty { return actress }
+        if !label.isEmpty { return label }
+        if let t = tags.first(where: { !$0.contains("1080") && !$0.contains("4K") && !$0.contains("中字") }) {
+            return t
+        }
+        return ""
+    }
+
+    var durationText: String {
+        guard duration > 0 else { return "" }
+        let h = duration / 3600
+        let m = (duration % 3600) / 60
+        let s = duration % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%d:%02d", m, s)
+    }
+
+    /// 去重用的身份：同一部片不管从站上、115 库、javdb 还是 missav 进来，这个键都一样。
+    /// 认不出来的是空串，空串不参与去重（宁可不合并，也不把两部片并成一部）。
+    var identityKey: String { CoverStore.identityKey(code: code, title: displayTitle) }
+
+    var displayTitle: String {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? code : t
+    }
+
+    /// 片名里已经带着番号时剥掉。
+    /// 115 那批转存名本来就是「番号 + 片名」（`SSIS-001 長いタイトル…`），
+    /// 卡片上番号已经单独显示一次，这里再去一遍才不重复。
+    var titleWithoutCode: String {
+        var t = displayTitle
+        guard !code.isEmpty else { return t }
+        let up = t.uppercased()
+        let variants = [
+            code,
+            code.replacingOccurrences(of: "-", with: " "),
+            code.replacingOccurrences(of: "-", with: ""),
+            JavCode.matchKey(code),
+            JavCode.matchKey(code).replacingOccurrences(of: "-", with: ""),
+        ]
+        for v in variants where !v.isEmpty {
+            if up.hasPrefix(v.uppercased()) {
+                t = String(t.dropFirst(v.count))
+                break
+            }
+        }
+        return t.trimmingCharacters(in: CharacterSet(charactersIn: " -_·|[]()【】"))
+    }
+
+    var coverURLString: String {
+        coverPath
+    }
+
+    init?(json: [String: Any]) {
+        guard let id = json["id"] as? String, !id.isEmpty else { return nil }
+        self.id = id
+        self.title = (json["title"] as? String) ?? ""
+        self.fileName = (json["fname"] as? String) ?? (json["file_name"] as? String) ?? ""
+        self.code = (json["code"] as? String) ?? ""
+        self.coverPath = (json["cover"] as? String) ?? ""
+        self.date = (json["date"] as? String) ?? ""
+        self.tags = (json["tags"] as? [String]) ?? []
+        self.res = (json["res"] as? String) ?? ""
+        self.playPath = (json["play"] as? String) ?? ""
+        self.embedURL = (json["embed"] as? String) ?? ""
+        self.source = (json["source"] as? String) ?? ""
+        self.label = (json["label"] as? String) ?? ""
+        self.duration = VideoItem.parseDuration(json["dur"])
+        self.pageURL = (json["page"] as? String) ?? ""
+        self.actress = (json["actress"] as? String) ?? ""
+        self.actressAll = (json["actressAll"] as? [String]) ?? (((json["actress"] as? String) ?? "").isEmpty ? [] : [(json["actress"] as? String)!])
+        self.sizeBytes = VideoItem.parseSize(json["size"])
+    }
+
+    private static func parseSize(_ raw: Any?) -> Int {
+        if let n = raw as? Int { return max(0, n) }
+        if let d = raw as? Double { return max(0, Int(d)) }
+        if let s = raw as? String { return max(0, Int(s) ?? 0) }
+        return 0
+    }
+
+    private static func parseDuration(_ raw: Any?) -> Int {
+        if let n = raw as? Int { return max(0, n) }
+        if let d = raw as? Double { return max(0, Int(d)) }
+        if let s = raw as? String {
+            let parts = s.split(separator: ":").compactMap { Int($0) }
+            guard !parts.isEmpty else { return 0 }
+            var total = 0
+            for p in parts { total = total * 60 + p }
+            return total
+        }
+        return 0
+    }
+}
+
+/// 分类。匹配规则贴着站上真实数据来，不瞎猜。
+enum VaultCategory: String, CaseIterable, Identifiable {
+    case latest
+    case western
+    case star
+    case jasna
+    case lada
+    case ltx
+    case lada4k
+    case ltx4k
+    case missav
+    case wumaweb
+    case cloudLada
+    case cloudLtx
+    case cloud4k
+    case cloudOther
+    case domestic
+    case cloud115
+    case eu4k
+    /// 115 里「电报卡卡欧美中文字幕视频」那个文件夹的资源，单独一格
+    case kakaSub
+    /// 115 里「LTX与LADA无码破解合集」那个文件夹的资源，单独一格
+    case ltxLadaPack
+    case eutvb
+    /// XXXClub：磁力站的 4K 片墙，点一下走 115 离线，下完直接播
+    case xxxclub
+    case melissa
+    case jessi
+    case milfy
+    case local
+    case favorite
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .latest:      return "最新上架"
+        case .western:     return "欧美大厂"
+        case .star:        return "知名女优"
+        case .jasna:       return "Jasna 无码破解"
+        case .lada:        return "Lada 破解"
+        case .ltx:         return "LTX 无码破解"
+        case .lada4k:      return "Lada 4K 原档"
+        case .ltx4k:       return "LTX 4K 原档"
+        case .missav:      return "MissAV 无码破解"
+        case .wumaweb:       return "全网无码"
+        case .cloudLada:   return "115·Lada"
+        case .cloudLtx:    return "115·LTX"
+        case .cloud4k:     return "115·4K无码"
+        case .cloudOther:  return "115·无码破解"
+        case .domestic:    return "国产"
+        case .cloud115:    return "115 库"
+        case .eu4k:        return "欧美 4K"
+        case .kakaSub:     return "卡卡欧美中文字幕"
+        case .ltxLadaPack: return "LTX&LADA 合集"
+        case .eutvb:       return "欧美TVB"
+        case .xxxclub:     return "XXXClub 在线"
+        case .melissa:     return "Melissa Stratton"
+        case .jessi:       return "Jessi Rae"
+        case .milfy:       return "MILFY"
+        case .local:       return "本地视频"
+        case .favorite:    return "我的收藏"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .latest:      return "sparkles"
+        case .western:     return "globe.americas"
+        case .star:        return "star.circle.fill"
+        case .jasna:       return "flame.fill"
+        case .lada:        return "flame"
+        case .ltx:         return "bolt"
+        case .lada4k:      return "4k.tv"
+        case .ltx4k:       return "4k.tv"
+        case .missav:      return "film.stack"
+        case .wumaweb:       return "globe.asia.australia"
+        case .cloudLada:   return "cloud"
+        case .cloudLtx:    return "cloud.bolt"
+        case .cloud4k:     return "cloud.fill"
+        case .cloudOther:  return "cloud.fill"
+        case .domestic:    return "flag"
+        case .cloud115:    return "icloud"
+        case .eu4k:        return "4k.tv"
+        case .kakaSub:     return "captions.bubble"
+        case .ltxLadaPack: return "square.stack.3d.up"
+        case .eutvb:       return "tv"
+        case .xxxclub:     return "bolt.horizontal"
+        case .melissa:     return "sparkles.rectangle.stack"
+        case .jessi:       return "flame.fill"
+        case .milfy:       return "crown.fill"
+        case .local:       return "folder.badge.plus"
+        case .favorite:    return "heart.fill"
+        }
+    }
+
+    /// 欧美TVB 这一区只收 4K（默认开）。
+    ///
+    /// 这一区的定位就是「8 大厂的新片、画质 4K」，所以默认只留 4K。
+    /// 留一个开关不是为了宽松，是给「4K 还没下全」的时候一个退路：
+    /// 离线那批还在 115 里排队时，这一区不至于空着。
+    /// 开关在主屏这一区顶上那一行（周更条）里，一键切。
+    static var eutvbOnly4K: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "nv.eutvb.only4k") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "nv.eutvb.only4k")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "nv.eutvb.only4k") }
+    }
+
+    /// 收藏要看外部状态，单独处理
+    func matches(_ item: VideoItem, favorites: Set<String>) -> Bool {
+        switch self {
+        case .latest:
+            return true
+        case .western:
+            // 七大厂 + 115 网盘里扫出来的欧美片（Brazzers / RickysRoom / 按日期命名那批）
+            return item.isWesternContent
+        case .star:
+            // 站上预先筛过的那批：人气白人女优 + 熟女，黑人和大码的已经剔掉了
+            return item.tags.contains("知名女优")
+        case .jasna:
+            // 日本区两大源之一：非 LTX 的那批无码破解（站上打的 Jasna 标）
+            if item.tags.contains("Jasna无码破解") { return true }
+            return !item.tags.contains("LTX无码破解")
+                && !item.tags.contains("LTX") && !item.tags.contains("LTX4K")
+                && !item.playPath.contains("/ltx/")
+                && item.tags.contains { $0.contains("无码破解") }
+                && !item.tags.contains { $0.contains("欧美") }
+        case .lada:
+            return item.tags.contains("Lada") || item.playPath.contains("/lada")
+        case .ltx:
+            // 日本区两大源之一：LTX 系（含 LTX 4K）
+            return item.tags.contains("LTX无码破解")
+                || item.tags.contains("LTX") || item.tags.contains("LTX4K")
+                || item.playPath.contains("/ltx/")
+        case .lada4k:
+            return item.tags.contains("Lada4K")
+        case .ltx4k:
+            return item.tags.contains("LTX4K")
+        case .missav:
+            return item.source == "missav" || item.tags.contains("MissAV")
+        case .wumaweb:
+            // 全网无码专区：javmix モザイク除去 / javtiful Uncensored 这些公开专区抓来的
+            return item.source == "wumaweb" || item.tags.contains("全网无码")
+        case .cloudLada:
+            return item.tags.contains("115·Lada")
+        case .cloudLtx:
+            return item.tags.contains("115·LTX")
+        case .cloud4k:
+            return item.tags.contains("115·4K无码")
+        case .cloudOther:
+            return item.tags.contains("115·无码破解")
+        case .domestic:
+            return item.tags.contains("国产")
+        case .cloud115:
+            return item.source == "115"
+        case .eu4k:
+            // 欧美 4K：欧美片里所有真 4K。
+            // 以前只认老库迁移时补的「欧美4K」标签，站上那 800 多部 4K 全被挡在外面，
+            // 这一格基本是空的；现在直接按画质判。
+            return item.isWesternContent && item.is4KQuality
+        case .kakaSub:
+            // 卡卡欧美中文字幕：收的是 115 里「电报卡卡欧美中文字幕视频」那个文件夹的资源。
+            // 扫网盘时按目录名给每一条打标，这里只认这个标——别区的片不会混进来。
+            return item.tags.contains(VideoItem.kakaTag)
+        case .ltxLadaPack:
+            // LTX&LADA 合集：115 里那个合集文件夹的镜像。
+            // 扫网盘时整块目录给了这个标，这里只认它——别的区的片不会混进来。
+            return item.tags.contains(VideoItem.packTag)
+        case .eutvb:
+            // 欧美TVB = 8 大厂的新片专区，只放 4K。
+            //
+            // 以前这格是「标签里有 欧美TVB / MILFY 就收」，于是 115 扫进来的普通欧美片、
+            // 别家厂牌、1080 的、甚至没厂牌的散片全挤在这儿，翻起来跟「欧美大厂」那格没区别。
+            // 现在只认两件事：认得出这 8 家里的哪一家 + 是 4K。
+            //   · 厂牌用的是 item.studio（片名 / 目录名 / 标签 / 厂牌字段四路认，跟筛选条同一套）
+            //   · 4K 用的是 is4KQuality（res 字段 + 4K 标签 + 4K 播放路径，三路认）
+            // Slayed / Vixen Plus 照旧不算（studio 本来就返回空）。
+            guard !item.studio.isEmpty else { return false }
+            if VaultCategory.eutvbOnly4K { return item.is4KQuality }
+            return true
+        case .xxxclub:
+            // 这一区不吃商品库：片全在 XxxClub 自己的片墙里，主屏用专门页面渲染。
+            // 这里返回 false 是为了别让 store 那边的筛选把它当普通区算一遍。
+            return false
+        case .melissa:            // 115 网盘里她的全部资源：4K 与 1080 都收。
+            // 同一部片多版本在库里由 reconcile 归并成一条（中字 > 画质 > 体积），
+            // 所以这里不再按 1080 挡，否则只有 1080 的新作会整条看不见。
+            return item.tags.contains("Melissa Stratton")
+        case .jessi:
+            return item.tags.contains("Jessi Rae")
+        case .milfy:
+            return item.tags.contains("MILFY") || item.label.uppercased() == "MILFY"
+        case .local:
+            return item.source == "local"
+        case .favorite:
+            return favorites.contains(item.id)
+        }
+    }
+}
+
+/// 主屏筛选条里的画质
+enum QualityFilter: String, CaseIterable, Identifiable {
+    case all
+    case uhd
+    case fhd
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部画质"
+        case .uhd: return "4K"
+        case .fhd: return "1080P"
+        }
+    }
+
+    func matches(_ item: VideoItem) -> Bool {
+        switch self {
+        case .all: return true
+        case .uhd:
+            return item.res.uppercased().contains("4K") || item.playPath.contains("/4k/")
+        case .fhd:
+            let hay = (item.res + " " + item.title + " " + item.tags.joined(separator: " ")).lowercased()
+            return hay.contains("1080") || hay.contains("fhd")
+        }
+    }
+}
+
+/// 观看记录
+struct WatchRecord: Codable, Hashable {
+    var position: Double
+    var duration: Double
+    var updated: Date
+
+    var progress: Double {
+        guard duration > 0.5 else { return 0 }
+        return min(1, max(0, position / duration))
+    }
+}
+
+// MARK: - 本地视频
+
+extension VideoItem {
+    /// 本地文件（Files 导入 / Filza 拷进来的）转成片单条目
+    init?(local url: URL, thumb: String? = nil) {
+        let base = url.deletingPathExtension().lastPathComponent
+        guard !base.isEmpty else { return nil }
+
+        let hay = base.lowercased()
+        var res = ""
+        if hay.contains("2160") || hay.contains("4k") || hay.contains("uhd") {
+            res = "4K"
+        } else if hay.contains("1080") || hay.contains("fhd") {
+            res = "1080P"
+        } else if hay.contains("720") {
+            res = "720P"
+        }
+
+        var title = base.replacingOccurrences(of: "_", with: " ")
+                      .replacingOccurrences(of: ".", with: " ")
+        title = title.replacingOccurrences(of: "  ", with: " ")
+        if title.count > 90 { title = String(title.prefix(90)) + "…" }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mdate = (attrs?[.modificationDate] as? Date) ?? Date()
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+
+        var tags = ["本地"]
+        if !res.isEmpty { tags.append(res) }
+
+        self.id = "local:" + LocalLibrary.stableKey(url.path)
+        self.title = title
+        self.fileName = url.lastPathComponent
+        self.code = ""
+        self.coverPath = thumb ?? ""
+        self.date = df.string(from: mdate)
+        self.tags = tags
+        self.res = res
+        self.playPath = url.path
+        self.embedURL = ""
+        self.source = "local"
+        self.label = "本地"
+        self.duration = 0
+        self.pageURL = ""
+        self.actress = ""
+        self.actressAll = []
+        self.sizeBytes = (attrs?[.size] as? Int) ?? 0
+    }
+}

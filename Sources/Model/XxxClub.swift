@@ -1,0 +1,1973 @@
+import Foundation
+import Combine
+
+/// XXXClub 专区。
+///
+/// 这个站只是磁力索引，没有能直接播的流。所以这里的「在线看」是这么走的：
+/// 点一张卡 → 把它的 magnet 丢进 115 云下载 → 后台轮询 → 下完解析出 pickcode →
+/// 立刻用现成的 115 直链播放链开播。用户感觉就是「点开就看」，其实后台在下。
+///
+/// 为什么不自己内嵌 BT：libtorrent 那套要 C++ 桥接，发热掉电明显，tracker/DHT 也得自己扛，
+/// 体验大概率不如 115；而 115 的登录态本来就在用户设备上，播放链一行都不用重写。
+@MainActor
+final class XxxClub: ObservableObject {
+
+    static let shared = XxxClub()
+
+    // MARK: - 对外状态
+
+    @Published private(set) var records: [Record] = []
+    /// 片墙（records 转成 VideoItem：可播的 source=115，还没下的 source=xxxclub）
+    @Published private(set) var cards: [VideoItem] = []
+    @Published private(set) var running = false
+    @Published private(set) var phase = ""
+    @Published private(set) var lastNote = ""
+    /// 站点体检的结果（点「查站」才有）。一行一个页面，抓不到片时照着看是哪种情况。
+    @Published private(set) var diag: [String] = []
+    /// 下完该自动开播的那一条（视图听完自己清掉）
+    @Published var readyItem: VideoItem? = nil
+    /// 搜索栏里那次搜索的词（空 = 没在搜索态，显示整面片墙）
+    @Published private(set) var searchKeyword = ""
+    /// 上次搜索命中的 infohash（按搜索结果的顺序）
+    @Published private(set) var searchHashes: [String] = []
+    /// 上次搜索是「找人」时，这个人名在站上的标准写法（空 = 不是找人 / 认不出来）
+    @Published private(set) var searchName = ""
+    /// 站上「关键词沾边、但不是这个人」的有多少条（默认不显示，只在说明里报个数）
+    @Published private(set) var searchFiltered = 0
+    /// 还有下一页可翻（界面上「再搜几页」跟着这个显示）
+    @Published private(set) var canSearchMore = false
+    /// 翻页用的现场：站点地址 / 模板 / 下一页地址 / 这轮用的几种写法
+    private var searchSiteBase = ""
+    private var searchTemplate = ""
+    private var searchNextURL: String?
+    private var searchQueries: [String] = []
+    /// 上次合并留下的映射：落选的种子 hash → 片墙上留下的那条 hash
+    /// 搜索结果按 hash 回查，合并后要跟着换，否则搜出来的卡片会凭空少几张。
+    private var lastAlias: [String: String] = [:]
+
+    /// 主库（「欧美TVB」区）刷新通知：那边一变，片墙就重算一次「哪些已经在本地下好了」
+    private var libSub: AnyCancellable?
+
+    /// 片墙上「已经在本地（欧美TVB 区）下好、115 直链能播」的那批。
+    ///
+    /// 用户的口径：8 大厂的新片只要在「欧美TVB」区已经下好、转成 115 直链了，
+    /// 就不该再留在 XXXClub 的片墙上当「点开就下」，而应该给一句汉字提示
+    /// 「本地已下载完成」，片子本身归到「欧美TVB」区去看。
+    /// 这份列表就是那条提示的数据来源，也是提示清单里点开直接播的那一条。
+    @Published private(set) var localDone: [XxxClubLocalDone] = []
+
+    /// 片墙的厂牌筛选：空 = 全部，否则只看这一家。
+    /// 片墙是混排的（按厂轮转，免得一家刷满屏），想看「某一家这几天上了什么」靠这个。
+    @Published var boardStudio: String = ""
+
+    /// 片墙上 8 大厂各几部。固定按 8 家的顺序列，**没货的也列出来写 0** ——
+    /// 少的那家就是要补的那家，别让它从界面上悄悄消失（v308 就是这样：
+    /// 8 家只出 3 家的片，用户根本看不出另外 5 家是一条没有，还是被筛掉了）。
+    func studioCounts() -> [XxxClubStudioCount] {
+        var m: [String: Int] = [:]
+        for c in cards where !c.studio.isEmpty { m[c.studio, default: 0] += 1 }
+        return VideoItem.studios.map { XxxClubStudioCount(studio: $0, count: m[$0] ?? 0) }
+    }
+
+    /// 已经下好的那批记录的 infohash。
+    /// 片墙渲染时拿它再挡一道 —— 顶栏说「N 部已下载」，墙上就不许还挂着那几条。
+    @Published private(set) var localDoneHashes: Set<String> = []
+
+    struct Record: Codable, Identifiable {
+        var infohash: String
+        var title: String
+        var magnet: String
+        var cover: String
+        /// "4K" / "1080P" / ""（站上 4K 分类给的就是 4K，标题不写也按 4K 算）
+        var quality: String
+        var studio: String
+        /// yyyy-MM-dd（从片名里认的，认不出就是空）
+        var date: String
+        var size: String
+        var page: String
+        /// 详情页上的演员。空 = 站上没写，那这部就不进演员合集。
+        var cast: [String]? = nil
+        /// 0 没提交 · 1 离线中 · 2 可播 · -1 失败
+        var status: Int
+        /// 真 pickcode（可播才填）
+        var fileID: String
+        /// 网盘里那个文件的真名
+        var fname: String? = nil
+        /// 点过「现在就看」：下完自动开播
+        var wanted: Bool
+        var submittedAt: Double
+        var note: String
+
+        var id: String { infohash }
+        var done: Bool { status == 2 && !fileID.isEmpty }
+        var people: [String] { cast ?? [] }
+    }
+
+    // MARK: - 配置
+
+    private enum Key {
+        static let records = "nv.xc.records"
+        static let lastFeed = "nv.xc.lastFeed"
+        static let page = "nv.xc.page"
+        static let only4K = "nv.xc.only4k"
+        static let onlyStudios = "nv.xc.onlyStudios"
+    }
+
+    /// 这一区默认只收 4K（用户的口径：只要 4K，别的不要）
+    static var only4K: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Key.only4K) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Key.only4K)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Key.only4K)
+            XxxClub.shared.rebuildCards()
+        }
+    }
+
+    /// 这一区默认只看这 8 家（用户的口径：欧美区只收 8 大厂 4K）。
+    /// 名单跟主屏「欧美TVB」厂商筛选、磁力解析里的厂牌表是同一份，不另起一套。
+    static let bigStudios: Set<String> = Set(MagnetParse.studioAliases.map { $0.name })
+
+    /// 只看 8 大厂。默认开：站上 4K 最新那批混着各种工作室，
+    /// 全倒进片墙会变成「什么片都有」，开着一趟就只留认得出厂牌的那几部。
+    static var onlyStudios: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Key.onlyStudios) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Key.onlyStudios)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Key.onlyStudios)
+            XxxClub.shared.rebuildCards()
+        }
+    }
+
+    static func isBigStudio(_ name: String) -> Bool {
+        !name.isEmpty && bigStudios.contains(name)
+    }
+
+    /// 这条记录属于哪家厂。
+    ///
+    /// 抓下来时写的 `studio` 可能是空串（列表页没给厂牌），也可能写法不标准；
+    /// 而片名里几乎一定写着厂牌。只认 `r.studio` 的结果是：
+    /// 8 家厂的新片抓进来 8 部，被「只看 8 大厂」这道筛掉 5 部，
+    /// 片墙上只剩认得出厂牌的那一家 —— 看着就像「别的厂根本没新片」。
+    /// 所以这里统一：先看 `studio`，认不出就从片名 / 真名里认。
+    static func studioName(_ r: Record) -> String {
+        let raw = r.studio.trimmingCharacters(in: .whitespaces)
+        if bigStudios.contains(raw) { return raw }
+        var hay = r.title
+        if let f = r.fname, !f.isEmpty { hay += " " + f }
+        let parsed = MagnetParse.studio(hay)
+        if !parsed.isEmpty { return parsed }
+        return raw
+    }
+
+    static var lastFeed: Double {
+        get { UserDefaults.standard.double(forKey: Key.lastFeed) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.lastFeed) }
+    }
+
+    private static var page: Int {
+        get { max(1, UserDefaults.standard.integer(forKey: Key.page)) }
+        set { UserDefaults.standard.set(max(1, newValue), forKey: Key.page) }
+    }
+
+    /// 本地最多留多少条（可播的和提交过的一条都不丢，只裁还没动过的）
+    private static let maxRecords = 600
+    /// 每一趟最多抓多少条详情页（多一条就多一次页面加载，抓太狠会被站拉黑）
+    ///
+    /// 注意这里是「条」不是「页」：`perRun` 只管这一趟进多少个详情页，
+    /// 翻页由「再抓一批」往后推（`Self.page + 1`），本身没有页数上限。
+    /// 开了「只看 8 大厂」就多进几个详情页——站上 4K 最新那批里杂牌占多数，
+    /// 只取 24 条的话筛完可能只剩两三部，看着像没抓到。
+    /// 44 是 v300 提的：同一部片的多个版本会合并成一条，多进几条才凑得出几张不同的卡。
+    private static var perRun: Int { onlyStudios ? 44 : 26 }
+
+    /// 搜索一趟最多取几条详情页。搜索结果用户是当场等着的，别拖太久。
+    private static let searchDetail = 14
+
+    // MARK: - 初始化
+
+    private init() {
+        let raw = Self.load()
+        let collapsed = Self.collapse(raw)
+        records = collapsed.kept.sorted(by: Self.newer)
+
+        // 老记录里厂牌字段可能是空的（抓的时候列表页没给），片名里其实写着厂牌。
+        // 这里一次性补齐：否则「只看 8 大厂」会把这些片全挡在片墙外，
+        // 看着就像「别的厂根本没抓到新片」。
+        var fixed = false
+        for i in records.indices where !Self.bigStudios.contains(records[i].studio) {
+            let n = Self.studioName(records[i])
+            if !n.isEmpty, n != records[i].studio {
+                records[i].studio = n
+                fixed = true
+            }
+        }
+        rebuildCards()
+        // 老版本只按 hash 去重，库里可能已经躺着同片的多条；这次启动顺手合掉
+        if fixed || records.count != raw.count { persist() }
+        // 主库（「欧美TVB」区）刷新以后重算一次「哪些已经在本地下好了」：
+        // 那边新下完一部，这边的片墙就要把对应那张撤下来、改成一句「本地已下载完成」。
+        libSub = NotificationCenter.default.publisher(for: .nvLibraryChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshLocalDone() }
+        // 主库可能已经有数据了（从主屏切进来时），先对齐一次；
+        // 主库还没加载完也没关系，它加载完会发 .nvLibraryChanged 再对齐。
+        refreshLocalDone()
+    }
+
+    private static func load() -> [Record] {
+        guard let d = UserDefaults.standard.data(forKey: Key.records),
+              let list = try? JSONDecoder().decode([Record].self, from: d) else { return [] }
+        return list.sorted(by: newer)
+    }
+
+    private func save() {
+        persist()
+        // 记录变了（新抓的片 / 状态变了）先重认一遍「哪些已经在本地下好」，
+        // 再重建片墙 —— 顺序反了就会出现「明明已经下完，片墙还挂着『点开就下』」。
+        refreshLocalDone()
+        rebuildCards()
+    }
+
+    /// 只落盘、不重算卡片（初始化里用，那时卡片刚建过一遍）
+    private func persist() {
+        if let d = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(d, forKey: Key.records)
+        }
+    }
+
+    // MARK: - 片墙
+
+    /// 记录 → 卡片。可播的走 115（点开就是现成的直链播放），
+    /// 还没下的留在 xxxclub 这一路（点一下才开始离线）。
+    private func rebuildCards() {
+        // 只按日期倒序的话，一家厂牌一晚上连发几部，整屏就全是它
+        // （TushyRaw 连着四张，看着像重复，其实是四部不同的片）。
+        // 这里先按厂牌分桶，再轮流取：第一屏天然是各家最新一条。
+        let pairs = records.compactMap { r -> (studio: String, card: VideoItem)? in
+            guard let c = Self.makeCard(r) else { return nil }
+            return (Self.studioBucket(r), c)
+        }
+        cards = Self.spreadStudios(pairs)
+        rebuildCoverIndex()
+    }
+
+    // MARK: - 本地已下载（「欧美TVB」区里已经有 115 直链的）
+
+    /// 主库里这条算不算「本地已经下好、能直接播」：
+    /// 走 115 直链（id 就是 pickcode）+ 认得出是哪家大厂。
+    ///
+    /// 画质不在这里挡：「欧美TVB」那个「只收 4K」是给人临时放宽用的开关，
+    /// 「已经下载完成」这件事不该跟着它变。
+    static func isLocalPlayable(_ it: VideoItem) -> Bool {
+        it.source == "115" && !it.id.isEmpty && !it.studio.isEmpty
+    }
+
+    /// 判定表：片墙记录 → 主库里那条能直接播的 115 条目。
+    /// 做成 static 是因为 `makeCard` 也是 static，而它在 init 里就会被调到
+    /// （那时 `shared` 还没造好，走单例会把自己绕进去）。
+    private static var localByHash: [String: VideoItem] = [:]
+    /// 第一道：厂牌 + 日期 + 片名主体（两边写法一致时直接命中）
+    private static var localKeyIndex: [String: [(tokens: [String], item: VideoItem)]] = [:]
+    /// 第二道：相邻词对 + 长单词（兜住两边词序、日期写法都不一样的情况）
+    private static var localPairIndex: [String: [Int]] = [:]
+    private static var localPool: [(tokens: [String], item: VideoItem)] = []
+    /// 第三道：厂牌 + **从名字里抠出来的**发行日期。
+    ///
+    /// 115 条目自带的 `date` 是扫盘那一刻的文件修改时间，跟发行日期能差好几个月，
+    /// 拿它去对「同厂同一天」永远对不上 —— 这里一律从片名 / 真名里解析。
+    private static var localStudioDateIndex: [String: [(tokens: [String], item: VideoItem)]] = [:]
+
+    /// 没对上的那几部：片墙顶上那句提示点开能看「哪部没认出来、为什么」。
+    /// 不猜、不静默 —— 认不出来就让用户看得见，别让他对着「怎么还在墙上」干瞪眼。
+    /// 它跟 localDone 是一对，都由这个对象发通知驱动界面；写成 static 的话
+    /// 视图里 `club.matchMisses` 编译不过（v311 云端就炸在这里）。
+    @Published private(set) var matchMisses: [XxxClubMatchMiss] = []
+
+    static func isLocalDone(_ r: Record) -> Bool {
+        localByHash[r.infohash] != nil
+    }
+
+    /// 给视图用的最后一道闸：哪怕 cards 因为时序还没重建，也能把已下载的挡在片墙外。
+    static func isLocalDone(hash: String) -> Bool {
+        localByHash[hash] != nil
+    }
+
+    /// 片墙这条对应的主库条目（「欧美TVB」区里那条能直接播的）
+    static func localItem(for hash: String) -> VideoItem? {
+        localByHash[hash]
+    }
+
+    // MARK: - 比对用的词与日期
+
+    /// 只说明「怎么说话」不说明「哪一部」的词。留在里面只会把相似度拉垮或者搅晕。
+    private static let matchStop: Set<String> = [
+        "and", "the", "with", "for", "her", "his", "into", "from", "out", "off",
+        "xxx", "full", "scene", "part", "vol", "new", "hot"
+    ]
+
+    /// 片名 → 用来比对的词（去掉单个字母、纯数字、停用词）
+    private static func matchTokens(_ s: String) -> [String] {
+        guard !s.isEmpty else { return [] }
+        return CoverStore.titleTokens(s).filter { t in
+            if t.count < 2 { return false }
+            if t.allSatisfy({ $0.isNumber }) { return false }
+            return !matchStop.contains(t)
+        }
+    }
+
+    /// 统一成 `yyyy-MM-dd`。已经是这个写法的直接收下，其余丢给 MagnetParse 去认。
+    private static func normDay(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        if t.count == 10 {
+            let c = Array(t)
+            if c[4] == "-", c[7] == "-" { return t }
+        }
+        return MagnetParse.date(t)
+    }
+
+    /// 这部片的发行日期：从片名里解析，其次真名。
+    /// **不用 `item.date`** —— 那是 115 里文件的修改时间，不是发行日期。
+    private static func issueDate(_ it: VideoItem) -> String {
+        let a = normDay(it.title)
+        if !a.isEmpty { return a }
+        let b = normDay(it.fileName)
+        if !b.isEmpty { return b }
+        // 标题和真名里都抠不出日期时，只能退到扫盘时那个时间 —— 聊胜于无，
+        // 但只在前两步都空的时候才用（否则「厂牌+日期」那道会被它带偏）。
+        return normDay(it.date)
+    }
+
+    private static func issueDate(_ r: Record) -> String {
+        let a = normDay(r.title)
+        if !a.isEmpty { return a }
+        return normDay(r.date)
+    }
+
+    private static func studioOf(_ r: Record) -> String {
+        MagnetParse.flatLower(studioName(r))
+    }
+
+    /// 主库里那批「能直接播的 8 大厂片」→ 三套索引。
+    ///
+    /// 为什么不止一套：站上抓来的片名是 `Tushy 26 11 22 Jessi Rae …`，
+    /// 115 库里同名那部可能是 `Tushy · 2026.11.22 · Jessi Rae …`，
+    /// 也可能是 `Sonya Marmelade`（厂牌写在目录上、名字被砍得很短）。
+    /// 只按「厂牌 + 日期 + 前两个词」定桶，第二种直接对不上。
+    private static func rebuildLocalIndex(_ lib: [VideoItem]) {
+        var keyIdx: [String: [(tokens: [String], item: VideoItem)]] = [:]
+        var pairIdx: [String: [Int]] = [:]
+        var dateIdx: [String: [(tokens: [String], item: VideoItem)]] = [:]
+        var pool: [(tokens: [String], item: VideoItem)] = []
+
+        for it in lib {
+            // 词取「片名」和「真名」里词多的那份：115 那条 title 常常是扫盘加工名，
+            // 真名反而更接近站上的写法（反过来也一样，所以两个都看）。
+            let nt = matchTokens(it.title)
+            let nf = matchTokens(it.fileName)
+            let tokens = nf.count > nt.count ? nf : nt
+
+            let studio = MagnetParse.flatLower(it.studio)
+            let day = issueDate(it)
+
+            let key = filmKey(title: it.displayTitle, studio: it.studio,
+                              date: day, fallback: it.id)
+            let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            let head = parts.isEmpty ? "" : String(parts[0])
+            let body = parts.count > 2 ? String(parts[2]) : ""
+            let keyTokens = body.isEmpty ? [] : body.split(separator: "-").map(String.init)
+            keyIdx[head + "|" + keyTokens.prefix(2).joined(separator: "-"), default: []]
+                .append((keyTokens, it))
+
+            if !studio.isEmpty, !day.isEmpty {
+                dateIdx[studio + "|" + day, default: []].append((tokens, it))
+            }
+
+            if tokens.count >= 2 {
+                let at = pool.count
+                pool.append((tokens, it))
+                for k in pairKeys(tokens) { pairIdx[k, default: []].append(at) }
+            }
+        }
+        localKeyIndex = keyIdx
+        localPairIndex = pairIdx
+        localStudioDateIndex = dateIdx
+        localPool = pool
+    }
+
+    /// 两边的厂牌都认得出、而且不是同一家 → 一定不是同一部片。
+    ///
+    /// 站上「Tushy 26 11 02 Jessi Rae First Timer」和 115 里
+    /// 「Blacked · 2026.10.01 · Jessi Rae First Timer」片名主体一样，
+    /// 但那是两家厂的两部片；只按片名认会把它们并成一部，
+    /// 于是片墙上那部还没下的会被误判成「已经下好」直接消失。宁可不认，也不能认错。
+    private static func studioCompatible(_ r: Record, _ item: VideoItem) -> Bool {
+        let a = studioOf(r)
+        let b = MagnetParse.flatLower(item.studio)
+        if a.isEmpty || b.isEmpty { return true }
+        return a == b
+    }
+
+    /// 片墙上这条，在主库里能不能找到「已经下好、能直接播」的同一部片。
+    private static func matchLocal(_ r: Record) -> VideoItem? {
+        guard !localPool.isEmpty || !localKeyIndex.isEmpty || !localStudioDateIndex.isEmpty else {
+            return nil
+        }
+
+        let q = matchTokens(r.title)
+        let rDate = issueDate(r)
+        let rStudio = studioOf(r)
+
+        // 一、厂牌 + 日期 + 片名主体全对上（最硬的一道）。
+        //     两边都用**归一后的发行日期**拼 key —— 索引那边也是这么拼的，
+        //     直接用 `filmKey(r)` 的话，记录里的日期写法一变就整条对不上。
+        let key = filmKey(title: r.title,
+                          studio: r.studio.isEmpty ? MagnetParse.studio(r.title) : r.studio,
+                          date: rDate,
+                          fallback: r.infohash)
+        let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let head = parts.isEmpty ? "" : String(parts[0])
+        let body = parts.count > 2 ? String(parts[2]) : ""
+        let tokens = body.isEmpty ? [] : body.split(separator: "-").map(String.init)
+        let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+        for c in localKeyIndex[lead] ?? [] where sameFilm(c.tokens, tokens) {
+            if studioCompatible(r, c.item) { return c.item }
+        }
+
+        // 二、厂牌 + 发行日期：同一家厂同一天发的片，库里就这一条 → 直接认。
+        //     这一步专门兜「115 那边名字只剩演员名」的情况：
+        //     站上 `TushyRaw 26 11 22 Sonya Marmelade Swing And Sweat`，
+        //     115 里那条只叫 `Sonya Marmelade`，靠词对永远凑不够，但厂牌和日期是死的。
+        if !rDate.isEmpty, !rStudio.isEmpty {
+            let bucket = localStudioDateIndex[rStudio + "|" + rDate] ?? []
+            if bucket.count == 1 { return bucket[0].item }
+            if bucket.count > 1 {
+                var best: (item: VideoItem, score: Double)?
+                for c in bucket {
+                    let s = coverage(q, c.tokens)
+                    let score = q.isEmpty ? 0 : Double(s.hits) / Double(max(1, min(q.count, c.tokens.count)))
+                    if best == nil || score > best!.score { best = (c.item, score) }
+                }
+                // 同厂同一天挂着好几部（4K/1080 两条也算），挑名字最像的那条；
+                // 一点都对不上就不硬认，免得把没下的片吞掉。
+                if let b = best, b.score >= 0.5 { return b.item }
+            }
+        }
+
+        // 三、词对覆盖：谁把厂牌放前面、谁把人名放前面都能撞上
+        guard q.count >= 2, !localPool.isEmpty else { return nil }
+        var cands = Set<Int>()
+        for k in pairKeys(q) {
+            for i in localPairIndex[k] ?? [] { cands.insert(i) }
+        }
+        guard !cands.isEmpty else { return nil }
+
+        var best: (item: VideoItem, score: Double)?
+        for i in cands {
+            let c = localPool[i]
+            guard studioCompatible(r, c.item) else { continue }
+            // 分母取两边较短的那个：115 那边名字常被砍短（只剩「演员 + 一句话」），
+            // 拿站上长标题的总词数当分母，明明同一部也永远过不了线（v308 就死在这）。
+            let cov = coverage(q, c.tokens)
+            let back = coverage(c.tokens, q)
+            let smaller = min(q.count, c.tokens.count)
+            let need = min(3, smaller)
+            guard cov.hits >= need, back.hits >= need else { continue }
+            let score = max(cov.score, back.score)
+            guard score >= 0.66 else { continue }
+            // 候选只有一两个词（`Sonya Marmelade` 这种）时，必须再有日期做旁证：
+            // 否则同一位演员的两部不同片只对上人名就被并成一部。
+            if smaller < 3 {
+                guard !rDate.isEmpty, rDate == issueDate(c.item) else { continue }
+            }
+            if best == nil || score > best!.score { best = (c.item, score) }
+        }
+        return best?.item
+    }
+
+    /// 某条片墙记录「为什么没认出来」：库里最像的那条 + 差在哪。
+    /// 只给片墙顶上那张诊断卡用，不影响判定本身。
+    private static func diagnoseMiss(_ r: Record) -> XxxClubMatchMiss {
+        let q = matchTokens(r.title)
+        let rDate = issueDate(r)
+        let rStudio = studioOf(r)
+
+        if localPool.isEmpty {
+            return XxxClubMatchMiss(infohash: r.infohash, title: r.title,
+                                    studio: r.studio, date: r.date,
+                                    bestTitle: "", bestStudio: "", score: 0,
+                                    reason: "主库里没扫到能直接播的 115 条目（可能还没加载完，或这部的厂牌没认出来）")
+        }
+
+        var best: (tokens: [String], item: VideoItem, score: Double)?
+        for c in localPool {
+            guard !q.isEmpty else { break }
+            let cov = coverage(q, c.tokens)
+            let back = coverage(c.tokens, q)
+            let score = max(cov.score, back.score)
+            if best == nil || score > best!.score { best = (c.tokens, c.item, score) }
+        }
+        guard let b = best else {
+            return XxxClubMatchMiss(infohash: r.infohash, title: r.title,
+                                    studio: r.studio, date: r.date,
+                                    bestTitle: "", bestStudio: "", score: 0,
+                                    reason: "片名里挑不出可比的词")
+        }
+
+        let bStudio = MagnetParse.flatLower(b.item.studio)
+        if !rStudio.isEmpty, !bStudio.isEmpty, rStudio != bStudio {
+            return XxxClubMatchMiss(infohash: r.infohash, title: r.title,
+                                    studio: r.studio, date: r.date,
+                                    bestTitle: b.item.title, bestStudio: b.item.studio,
+                                    score: b.score,
+                                    reason: "厂牌不同：站上是「\(r.studio.isEmpty ? rStudio : r.studio)」，115 里像的那条是「\(b.item.studio)」")
+        }
+        if b.score < 0.5 {
+            return XxxClubMatchMiss(infohash: r.infohash, title: r.title,
+                                    studio: r.studio, date: r.date,
+                                    bestTitle: b.item.title, bestStudio: b.item.studio,
+                                    score: b.score,
+                                    reason: "115 里没有名字接近的；最像的一条相似度 \(Int(b.score * 100))%")
+        }
+        let bDate = issueDate(b.item)
+        return XxxClubMatchMiss(infohash: r.infohash, title: r.title,
+                                studio: r.studio, date: r.date,
+                                bestTitle: b.item.title, bestStudio: b.item.studio,
+                                score: b.score,
+                                reason: "名字像但没过线：相似度 \(Int(b.score * 100))%，站上日期 \(rDate.isEmpty ? "没认出来" : rDate)，115 里那条日期 \(bDate.isEmpty ? "没认出来" : bDate)")
+    }
+
+    /// 重算「哪些片已经在本地下好了」。
+    ///
+    /// 主库（「欧美TVB」区）那条一变就调一次：新下完一部 → 片墙上对应那张撤下来，
+    /// 顶栏那条「本地已下载完成」的数字跟着涨一格。
+    func refreshLocalDone() {
+        // 主库那份片单读的是 AppStore 每次重算后留下的快照（它没有单例，
+        // 这里是 App 启动时建的唯一那一个 `@StateObject`，只能这么拿）。
+        let lib = AppStore.librarySnapshot.filter { Self.isLocalPlayable($0) }
+        Self.rebuildLocalIndex(lib)
+
+        var byHash: [String: VideoItem] = [:]
+        var out: [XxxClubLocalDone] = []
+        var misses: [XxxClubMatchMiss] = []
+        for r in records {
+            guard byHash[r.infohash] == nil else { continue }
+            if let item = Self.matchLocal(r) {
+                byHash[r.infohash] = item
+                out.append(XxxClubLocalDone(infohash: r.infohash,
+                                     title: r.title,
+                                     studio: r.studio.isEmpty ? item.studio : r.studio,
+                                     date: r.date.isEmpty ? item.date : r.date,
+                                     cover: r.cover.isEmpty ? item.coverPath : r.cover,
+                                     item: item))
+            } else if misses.count < 12 {
+                // 认不出来的别静默丢掉：写进诊断，片墙顶上那张卡点开能看是哪几部、差在哪。
+                misses.append(Self.diagnoseMiss(r))
+            }
+        }
+        out.sort { a, b in
+            if a.date != b.date {
+                if a.date.isEmpty { return false }
+                if b.date.isEmpty { return true }
+                return a.date > b.date
+            }
+            return a.title.localizedStandardCompare(b.title) == .orderedAscending
+        }
+
+        Self.localByHash = byHash
+        if matchMisses.map(\.id) != misses.map(\.id) { matchMisses = misses }
+
+        let hashes = Set(byHash.keys)
+        if localDoneHashes != hashes { localDoneHashes = hashes }
+        if localDone.count != out.count || localDone.first?.id != out.first?.id {
+            localDone = out
+        }
+        // 无条件重建片墙。
+        //
+        // v308 的做法是「只有判定结果变了才重建」，判等一旦写漏一处，
+        // 就会出现「顶栏说 3 部已下载、墙上那 3 张还在」——用户看到的就是「没改变」。
+        // 这一步很便宜（几百条记录过一次），宁可白跑也不要卡住不刷新。
+        rebuildCards()
+    }
+
+    /// 已经下好、能直接播的那批（不看片墙上撤没撤）。
+    ///
+    /// 主库靠它把「在 XXXClub 点开下的」也并进「欧美TVB」区：
+    /// 那边收的就是 8 大厂 4K，这批下完正好是同一批片 —— 下好了只在
+    /// XXXClub 挂着、别处看不到，等于白下。并进主库之后，片墙这侧
+    /// 会把它撤下来，改由「本地已下载完成」那条提示交代去处。
+    var playableItems: [VideoItem] {
+        records.compactMap { Self.card($0) }
+    }
+
+    /// 分桶用的厂牌名：记录上有就用记录的，空着从片名里认，都认不出归到一堆。
+    /// 只做归一化，不把 Tushy / TushyRaw 合成一家——它们是两个厂牌，合了又变成刷屏。
+    private static func studioBucket(_ r: Record) -> String {
+        let s = MagnetParse.flatLower(studioName(r))
+        return s.isEmpty ? "~other" : s
+    }
+
+    /// 按厂牌轮转排序。入参必须已经是按日期倒序的（records 就是这样）。
+    ///
+    /// · 每轮把还有片的厂牌各取一条 → 第一屏是「8 大厂各一条最新」，不会一家刷满
+    /// · 同一个厂牌不连着出现两条（除非只剩它还有片）
+    /// · 桶内顺序不动，所以老片不会跑到新片前面
+    static func spreadStudios(_ pairs: [(studio: String, card: VideoItem)]) -> [VideoItem] {
+        guard pairs.count > 1 else { return pairs.map { $0.card } }
+        var buckets: [String: [VideoItem]] = [:]
+        var order: [String] = []
+        for p in pairs {
+            if buckets[p.studio] == nil { order.append(p.studio) }
+            buckets[p.studio, default: []].append(p.card)
+        }
+        guard order.count > 1 else { return pairs.map { $0.card } }
+
+        var index: [String: Int] = [:]
+        var out: [VideoItem] = []
+        out.reserveCapacity(pairs.count)
+        var last = ""
+        while out.count < pairs.count {
+            var pick: String?
+            var pickDate = ""
+            for k in order {
+                let i = index[k] ?? 0
+                guard let arr = buckets[k], i < arr.count else { continue }
+                // 上一张刚取过这家、别家还有货 → 先跳过它
+                if k == last && order.contains(where: {
+                    $0 != k && (index[$0] ?? 0) < (buckets[$0]?.count ?? 0)
+                }) { continue }
+                let d = arr[i].date
+                if pick == nil || d > pickDate {
+                    pick = k
+                    pickDate = d
+                }
+            }
+            // 只剩一家还有片 → 按顺序接着取，别丢东西
+            if pick == nil {
+                pick = order.first { (index[$0] ?? 0) < (buckets[$0]?.count ?? 0) }
+            }
+            guard let k = pick, let arr = buckets[k] else { break }
+            let i = index[k] ?? 0
+            out.append(arr[i])
+            index[k] = i + 1
+            last = k
+        }
+        return out
+    }
+
+    // MARK: - 封面借用
+
+    /// 片墙上这批片的封面，按「同一部片」的指纹索引一份。
+    /// 主屏「欧美TVB」那一区放的就是这批片下完进 115 之后的样子，
+    /// 那边没图的卡片来这儿借一张，两处看起来才是同一套图，不会一边剧照一边黑框。
+    private var coverIndex: [String: [(tokens: [String], cover: String)]] = [:]
+    /// 第二条索引：只按片名，不掺厂牌和日期。
+    /// 115 那批散片里 `VideoItem.studio` 只认七大厂，Brazzers / RealityKings /
+    /// NaughtyAmerica 这些全是空串；片墙那边厂牌写在 `studio` 字段里。
+    /// 两边的 head（厂牌|日期）天然对不上，只走上面那条精确索引永远是空手而归
+    /// ——v300「那几格封面看着没变」，卡的就是这儿。
+    private var coverNameIndex: [String: [(tokens: [String], cover: String)]] = [:]
+
+    /// 第三条索引：片名里的**每一个相邻词对**，外加每个够长的单词 → 候选下标。
+    ///
+    /// 前两条都是「片名头两个词」定一个桶，可两边的词序根本不一样：
+    /// 站上是「Tushy 26 11 22 Jessi Rae Anal Craving J...」，
+    /// 115 那边常常是「Jessi Rae Anal Craving ...」或者「Westcoastproductions · Melissa Stratton」。
+    /// 头两个词一错位，桶就整个对不上，一次也命中不了 —— v300「那几格封面看着没变」就是死在这儿。
+    /// 现在把每条片的所有词对都建进索引，查询时用自己的词对去撞，撞上了再算覆盖率选最像的那张。
+    private var coverPairIndex: [String: [Int]] = [:]
+    /// 与 coverPairIndex 同下标的候选（词表 + 封面）
+    private var coverPool: [(tokens: [String], cover: String)] = []
+
+    private func rebuildCoverIndex() {
+        var idx: [String: [(tokens: [String], cover: String)]] = [:]
+        var byName: [String: [(tokens: [String], cover: String)]] = [:]
+        var pool: [(tokens: [String], cover: String)] = []
+        var pairs: [String: [Int]] = [:]
+        for r in records where !r.cover.isEmpty {
+            let key = Self.filmKey(r)
+            let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            let head = parts.isEmpty ? "" : String(parts[0])
+            let body = parts.count > 2 ? String(parts[2]) : ""
+            let tokens = body.isEmpty ? [] : body.split(separator: "-").map(String.init)
+            let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+            idx[lead, default: []].append((tokens, r.cover))
+
+            let nt = CoverStore.titleTokens(r.title)
+            if nt.count >= 2 {
+                let nlead = CoverStore.posterBucket(nt)
+                if !nlead.isEmpty {
+                    byName[nlead, default: []].append((nt, r.cover))
+                }
+            }
+
+            // 词对索引：日期那串数字先剔掉（两边写法不一样，带进去只会干扰）
+            let ct = nt.filter { !$0.allSatisfy { $0.isNumber } }
+            if ct.count >= 2 {
+                let at = pool.count
+                pool.append((ct, r.cover))
+                for k in Self.pairKeys(ct) { pairs[k, default: []].append(at) }
+            }
+        }
+        coverIndex = idx
+        coverNameIndex = byName
+        coverPool = pool
+        coverPairIndex = pairs
+    }
+
+    /// 词表 → 索引键：每个相邻词对（最多取前 6 对）+ 每个够长的单词。
+    /// 单词也建键是为了兜住「Westcoastproductions」对「Westcoast Productions」这种
+    /// 一边连写一边分写的写法 —— 词对撞不上时还能靠人名把候选捞出来。
+    private static func pairKeys(_ tokens: [String]) -> [String] {
+        var keys: [String] = []
+        if tokens.count >= 2 {
+            for i in 0..<min(6, tokens.count - 1) {
+                keys.append(tokens[i] + " " + tokens[i + 1])
+            }
+        }
+        for t in tokens where t.count >= 4 { keys.append(t) }
+        return keys
+    }
+
+    /// 一个词在候选里算不算对上：完全相等，或者一方是另一方的前缀（够长才算）。
+    private static func tokenHit(_ q: String, in cand: [String]) -> Bool {
+        for c in cand {
+            if c == q { return true }
+            if q.count >= 4, c.count >= 4, c.hasPrefix(q) || q.hasPrefix(c) { return true }
+        }
+        return false
+    }
+
+    /// 覆盖率 = 查询里有多少词在候选里找得到 / 查询词数。
+    /// 不用 Jaccard（交集/并集）：115 那边的标题常拖着一串杂词，并集一大分数就被拉垮，
+    /// 明明是同一部片也过不了线 —— 这也是 v300 借不到图的第二个原因。
+    private static func coverage(_ q: [String], _ cand: [String]) -> (score: Double, hits: Int) {
+        guard !q.isEmpty else { return (0, 0) }
+        var n = 0
+        for t in q where tokenHit(t, in: cand) { n += 1 }
+        return (Double(n) / Double(q.count), n)
+    }
+
+    /// 别处来借封面：片名 / 厂牌 / 发行日期对得上「同一部片」就还那张原图，
+    /// 片墙上没有这部（或者它也没图）就返回 nil，调用方照自己的老路兜底。
+    func cover(title: String, studio: String, date: String) -> String? {
+        if coverIndex.isEmpty && coverNameIndex.isEmpty && coverPool.isEmpty { return nil }
+        // 一、厂牌+日期+片名全对上，最可靠
+        let key = Self.filmKey(title: title, studio: studio, date: date)
+        let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let head = parts.isEmpty ? "" : String(parts[0])
+        let body = parts.count > 2 ? String(parts[2]) : ""
+        let tokens = body.isEmpty ? [] : body.split(separator: "-").map(String.init)
+        let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+        for c in coverIndex[lead] ?? [] where Self.sameFilm(c.tokens, tokens) {
+            return c.cover
+        }
+        // 二、厂牌对不上就只认片名。走的是工程里已经在用的那套分桶 + 相似度
+        //     ——「找同片海报」那条路用的就是它，行为一致，不会冒出两套口径打架。
+        let nt = CoverStore.titleTokens(title)
+        guard nt.count >= 2 else { return nil }
+        // 日期那串数字（24 / 05 / 12）在两边写法不一样，算相似度时只会拖后腿，先滤掉
+        let a = nt.filter { !$0.allSatisfy { $0.isNumber } }
+        let nlead = CoverStore.posterBucket(nt)
+        if !nlead.isEmpty {
+            var best: (cover: String, sim: Double)?
+            for c in coverNameIndex[nlead] ?? [] {
+                let b = c.tokens.filter { !$0.allSatisfy { $0.isNumber } }
+                let sim = CoverStore.titleSimilarity(a, b)
+                guard sim >= 0.6 else { continue }
+                if best == nil || sim > best!.sim { best = (c.cover, sim) }
+            }
+            if let b = best { return b.cover }
+        }
+
+        // 三、词对索引：不管两边谁把厂牌放前面、谁把人名放前面，词对总能撞上几个。
+        //     这是现在真正兜住「同一部片」的那条路（前两条要求词序接近，常常直接空手）。
+        guard a.count >= 2, !coverPool.isEmpty else { return nil }
+        var cands = Set<Int>()
+        for k in Self.pairKeys(a) {
+            for i in coverPairIndex[k] ?? [] { cands.insert(i) }
+        }
+        guard !cands.isEmpty else { return nil }
+        // 至少要命中几个词才算同一部：像「Melissa Stratton」这种只有演员名的两词标题，
+        // 配上她任何一部片都说得通，只对上两个人名就认成同一部是要出错的。
+        let need = min(3, a.count)
+        var bestPair: (cover: String, score: Double)?
+        for i in cands {
+            let c = coverPool[i]
+            let ct = c.tokens
+            let r = Self.coverage(a, ct)
+            guard r.score >= 0.66, r.hits >= need else { continue }
+            // 只有两个词的标题（常见「Lympho · Melissa Stratton」这种）要求全中才算，
+            // 否则两部她演的片只对上人名就能配错
+            if a.count < 3, r.score < 1.0 { continue }
+            if bestPair == nil || r.score > bestPair!.score { bestPair = (c.cover, r.score) }
+        }
+        return bestPair?.cover
+    }
+
+    /// `filtered = false` 用于搜索结果：用户自己搜的东西不该被他没注意到的筛选挡掉
+    /// （搜「Melissa Stratton」，结果却因为「只看 8 大厂」而空一片，那才莫名其妙）。
+    /// - Parameters:
+    ///   - filtered: 画质 / 8 大厂这两道筛选要不要过（搜索结果不过）
+    ///   - hideLocal: 已经在本地（「欧美TVB」区）下好的要不要从片墙撤掉。
+    ///     片墙主网格要撤（撤掉的位置由顶栏那条「本地已下载完成」交代），
+    ///     演员作品墙不撤 —— 点进某位演员却少了几部，看着像片丢了。
+    static func makeCard(_ r: Record, filtered: Bool = true, hideLocal: Bool = true) -> VideoItem? {
+        let studioName = Self.studioName(r)
+        if filtered {
+            if only4K && r.quality == "1080P" { return nil }
+            // 用认出来的厂牌判，不用原始字段 —— 原始字段空了会把整家厂的新片全筛掉。
+            if onlyStudios && !isBigStudio(studioName) { return nil }
+            // 已经在本地（「欧美TVB」区）下好、115 直链能播的，片墙不再给「点开就下」的卡：
+            // 这部不需要再下一次了，去处由顶栏那条「本地已下载完成」统一交代。
+            // 搜索态（filtered = false）也不过这道 —— 用户主动搜的片，得让他看见、
+            // 并且卡片上直接写清「本地已下载完成」，别让他对着个空结果发懵。
+            if hideLocal && isLocalDone(r) { return nil }
+        }
+        let playable = r.done
+        let downloaded = !playable && isLocalDone(r)
+        var tags = ["XXXClub"]
+        if !studioName.isEmpty { tags.append(studioName) }
+        if !r.quality.isEmpty { tags.append(r.quality) }
+        if r.quality == "4K" { tags.append("4K") }
+
+        // 卡片下面那一行：可播的写「本地已下载完成」，没下的直接写进度——
+        // 不用点进去也能看到「这部在下、下到哪了」。
+        var label = "XXXClub"
+        if playable {
+            label = "本地已下载完成"
+        } else if downloaded {
+            label = "本地已下载完成 · 在欧美TVB区"
+        } else if r.status == -1 {
+            label = "没下成"
+        } else if r.status == 1 {
+            label = r.note.isEmpty ? "离线中" : r.note
+        } else {
+            label = "点开就下"
+        }
+
+        let json: [String: Any] = [
+            "id": playable ? r.fileID : "xc:" + r.infohash,
+            "title": r.title,
+            "fname": r.fname ?? "",
+            "code": "",
+            "cover": r.cover,
+            "date": r.date,
+            "tags": tags,
+            "res": r.quality,
+            "play": "",
+            "page": r.page,
+            "source": playable ? "115" : "xxxclub",
+            "label": label,
+            "dur": 0
+        ]
+        return VideoItem(json: json)
+    }
+
+    private static func newer(_ a: Record, _ b: Record) -> Bool {
+        if a.date != b.date {
+            if a.date.isEmpty { return false }
+            if b.date.isEmpty { return true }
+            return a.date > b.date
+        }
+        return a.submittedAt > b.submittedAt
+    }
+
+    // MARK: - 同一部片只留一条
+
+    /// 站上同一部片常挂着好几个种子：不同发布组重打包、MP4 与 MKV、4K 与 1080 混排，
+    /// 每个种子一个 infohash。只按 infohash 去重挡不住这种重复，片墙上就会出现
+    /// 「Sonya Marmelade 两遍、Eve Sweet 两遍」。
+    ///
+    /// 这里再加一层「成片指纹」= 厂牌 + 发行日期 + 片名主体前三个词。
+    /// 发布组、画质、容器、编码这些尾巴全部洗掉，所以点名的那两条
+    /// `...2160p MP4-P2P XC` 和 `...2160p MP4-KTR` 会认成同一部。
+    static func filmKey(_ r: Record) -> String {
+        filmKey(title: r.title,
+                studio: r.studio.isEmpty ? MagnetParse.studio(r.title) : r.studio,
+                date: r.date.isEmpty ? MagnetParse.date(r.title) : r.date,
+                fallback: r.infohash)
+    }
+
+    static func filmKey(title: String, studio: String, date: String,
+                        fallback: String = "") -> String {
+        // 这些词只说明「哪个版本」，不说明「哪一部片」
+        let junk: Set<String> = ["2160p", "1440p", "1080p", "720p", "480p", "4k", "uhd",
+                                 "hdr", "hdr10", "dv", "dolby", "vision", "x264", "x265",
+                                 "h264", "h265", "hevc", "avc", "av1", "10bit", "8bit",
+                                 "6ch", "aac", "ac3", "eac3", "dts", "ddp", "dd", "mp4",
+                                 "mkv", "mov", "avi", "wmv", "web", "webdl", "webrip",
+                                 "bluray", "bdrip", "brrip", "dvdrip", "remux", "repack",
+                                 "proper", "internal", "uncensored", "leak", "xxx",
+                                 "p2p", "xc", "ktr", "rarbg", "scene", "hq", "fullhd"]
+
+        // 先把发行日期整段抹掉（26 11 22 / 2024.05.12 这类）——日期已经单独进了 key，
+        // 留在词里没意义。但 "Part 3" 这种序号必须保住，所以不能简单地「跳过所有纯数字」，
+        // 否则 "Anal Loving 3" 和 "Anal Loving 4" 会被合上一部。
+        var scrubbed = title
+        let source = title as NSString
+        let all = NSRange(location: 0, length: source.length)
+        if let m = MagnetParse.date4RE.firstMatch(in: title, range: all), m.numberOfRanges >= 4,
+           MagnetParse.validDate(source.substring(with: m.range(at: 2)),
+                                 source.substring(with: m.range(at: 3))) {
+            scrubbed = source.replacingCharacters(in: m.range, with: " ")
+        } else {
+            for m in MagnetParse.date2RE.matches(in: title, range: all) {
+                let yy = Int(source.substring(with: m.range(at: 1))) ?? 0
+                let mo = source.substring(with: m.range(at: 2))
+                let dd = source.substring(with: m.range(at: 3))
+                guard yy >= 10, yy <= 35, MagnetParse.validDate(mo, dd) else { continue }
+                scrubbed = (scrubbed as NSString).replacingCharacters(in: m.range, with: " ")
+                break
+            }
+        }
+
+        var tokens: [String] = []
+        var cur = ""
+        for ch in scrubbed.lowercased() {
+            if ch.isLetter || ch.isNumber {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                tokens.append(cur)
+                cur = ""
+            }
+        }
+        if !cur.isEmpty { tokens.append(cur) }
+
+        let studioFlat = MagnetParse.flatLower(studio)
+        var body: [String] = []
+        for t in tokens {
+            // 单个字母不算信息；但一位数字（Part 3 / Vol 2）要留
+            if t.count < 2 && !t.allSatisfy({ $0.isNumber }) { continue }
+            if junk.contains(t) { continue }
+            if t.count >= 4 && t.allSatisfy({ $0.isNumber }) { continue }   // 2160 / 1080 / 265
+            // 厂牌本身不算片名：TushyRaw / Tushy Raw 两种写法都要跳过
+            if !studioFlat.isEmpty && (studioFlat.contains(t) || t.contains(studioFlat)) { continue }
+            if !MagnetParse.studio(t).isEmpty { continue }     // 片名里混进来的别家厂牌
+            body.append(t)
+            if body.count >= 4 { break }
+        }
+
+        let head = studioFlat + "|" + date
+        if body.count >= 2 { return head + "|" + body.joined(separator: "-") }
+
+        // 片名主体认不出来（只有一个词或全是杂词）：退回整条标题的归一化前缀，
+        // 宁可合不上，也不把不相干的两部片塞成一条。
+        let flat = MagnetParse.flatLower(title)
+        if !flat.isEmpty { return head + "|" + String(flat.prefix(40)) }
+        return head + "|" + fallback
+    }
+
+    /// 把同一部片的多个种子合成一条。返回保留的列表 + 「落选 infohash → 保留 infohash」映射
+    /// （搜索结果按 hash 回查，合并后要跟着换，否则搜出来的卡片会凭空少几张）。
+    ///
+    /// 比对用的是「片名词前缀」而不是全等：站上有些标题会被截断
+    /// （`Sonya Marmelade S...` 对 `Sonya Marmelade Swing And Sweat`），
+    /// 全长相等反而合不上；而 `Part 2` / `Part 3` 这种卷号出现在第 4 个词上，
+    /// 所以前缀至少要 2 个词、且必须逐词相同，卷号不同就不会被误合。
+    static func collapse(_ list: [Record]) -> (kept: [Record], alias: [String: String]) {
+        struct Group {
+            var tokens: [String]
+            var items: [Record]
+        }
+        var groups: [Group] = []
+        var indexByLead: [String: [Int]] = [:]
+
+        for r in list {
+            let key = filmKey(r)
+            let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            let head = parts.isEmpty ? "" : String(parts[0])
+            let body = parts.count > 2 ? String(parts[2]) : ""
+            let tokens = body.isEmpty ? [] : body.split(separator: "-").map(String.init)
+            let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+
+            var matched: Int? = nil
+            for i in (indexByLead[lead] ?? []) where sameFilm(groups[i].tokens, tokens) {
+                matched = i
+                break
+            }
+            if let i = matched {
+                groups[i].items.append(r)
+                if tokens.count > groups[i].tokens.count { groups[i].tokens = tokens }
+            } else {
+                groups.append(Group(tokens: tokens, items: [r]))
+                indexByLead[lead, default: []].append(groups.count - 1)
+            }
+        }
+
+        var kept: [Record] = []
+        var alias: [String: String] = [:]
+        for g in groups {
+            guard var main = g.items.first else { continue }
+            for other in g.items.dropFirst() where better(other, main) { main = other }
+            for other in g.items where other.infohash.lowercased() != main.infohash.lowercased() {
+                fill(&main, from: other)
+                alias[other.infohash.lowercased()] = main.infohash.lowercased()
+            }
+            kept.append(main)
+        }
+        return (kept, alias)
+    }
+
+    /// 两个片名主体是不是同一部：逐词比到较短的那个为止，至少要比 2 个词。
+    /// 只有一个词（认不出片名时的兜底串）必须完全相等才算。
+    private static func sameFilm(_ a: [String], _ b: [String]) -> Bool {
+        if a == b { return true }
+        let n = min(a.count, b.count)
+        guard n >= 2 else { return false }
+        for i in 0..<n where a[i] != b[i] { return false }
+        return true
+    }
+
+    /// 两个种子留谁：能播的 > 正在离线的 > 还没动的 > 判过失败的；同档再看画质、体积。
+    /// 末位用 hash 比大小兜底，保证同一批数据来回算结果一致，不会跳来跳去。
+    static func better(_ a: Record, _ b: Record) -> Bool {
+        let sa = statusRank(a), sb = statusRank(b)
+        if sa != sb { return sa > sb }
+        let qa = a.quality == "4K" ? 1 : 0
+        let qb = b.quality == "4K" ? 1 : 0
+        if qa != qb { return qa > qb }
+        let va = gigaBytes(a.size), vb = gigaBytes(b.size)
+        if abs(va - vb) > 0.01 { return va > vb }
+        if a.cover.isEmpty != b.cover.isEmpty { return !a.cover.isEmpty }
+        return a.infohash < b.infohash
+    }
+
+    private static func statusRank(_ r: Record) -> Int {
+        if r.done { return 4 }
+        if r.status == 1 { return 3 }
+        if r.status == -1 { return 1 }
+        return 2
+    }
+
+    /// "12.5 GB" → 12.5（只用来比大小，认不出就是 0）
+    private static func gigaBytes(_ text: String) -> Double {
+        var num = ""
+        var unit = ""
+        for ch in text.uppercased() {
+            if ch.isNumber || ch == "." {
+                if unit.isEmpty { num.append(ch) }
+            } else if ch.isLetter {
+                unit.append(ch)
+            }
+        }
+        guard let v = Double(num) else { return 0 }
+        if unit.hasPrefix("T") { return v * 1024 }
+        if unit.hasPrefix("G") { return v }
+        if unit.hasPrefix("M") { return v / 1024 }
+        return v / (1024 * 1024)
+    }
+
+    /// 落选的那个种子别白抓：它有的字段补到留下的这条上
+    private static func fill(_ r: inout Record, from o: Record) {
+        if r.cover.isEmpty, !o.cover.isEmpty { r.cover = o.cover }
+        if r.studio.isEmpty, !o.studio.isEmpty { r.studio = o.studio }
+        if r.date.isEmpty, !o.date.isEmpty { r.date = o.date }
+        if r.quality.isEmpty, !o.quality.isEmpty { r.quality = o.quality }
+        if r.size.isEmpty, !o.size.isEmpty { r.size = o.size }
+        if r.magnet.isEmpty, !o.magnet.isEmpty { r.magnet = o.magnet }
+        if r.page.isEmpty, !o.page.isEmpty { r.page = o.page }
+        if r.title.count < o.title.count { r.title = o.title }
+        if (r.cast ?? []).isEmpty, let c = o.cast, !c.isEmpty { r.cast = c }
+    }
+
+    // MARK: - 演员合集
+
+    struct Actor: Identifiable, Hashable {
+        var name: String
+        var count: Int
+        /// 拿她某一部片的封面当头像
+        var cover: String
+        var id: String { name.lowercased() }
+    }
+
+    /// 专区里的演员。只留作品数 ≥ 2 的：
+    /// 一条片一个名字的那种挂上去没意义，反而把横栏塞满。
+    var actors: [Actor] {
+        var map: [String: (name: String, count: Int, cover: String)] = [:]
+        for r in records {
+            if Self.only4K && r.quality == "1080P" { continue }
+            if Self.onlyStudios && !Self.isBigStudio(r.studio) { continue }
+            for n in r.people {
+                let key = Self.nameKey(n)
+                guard !key.isEmpty else { continue }
+                var e = map[key] ?? (n, 0, "")
+                e.count += 1
+                if e.cover.isEmpty { e.cover = r.cover }
+                map[key] = e
+            }
+        }
+        return map.values
+            .filter { $0.count >= 2 }
+            .sorted { a, b in
+                if a.count != b.count { return a.count > b.count }
+                return a.name.lowercased() < b.name.lowercased()
+            }
+            .map { Actor(name: $0.name, count: $0.count, cover: $0.cover) }
+    }
+
+    /// 某位演员的作品墙（按发行日期新到旧）
+    func memberCards(for name: String) -> [VideoItem] {
+        let key = Self.nameKey(name)
+        guard !key.isEmpty else { return [] }
+        return records
+            .filter { r in r.people.contains { Self.nameKey($0) == key } }
+            .sorted(by: Self.newer)
+            .compactMap { Self.makeCard($0, hideLocal: false) }
+    }
+
+    /// 演员名归一：大小写、空格、点号、连字符都不算区别
+    static func nameKey(_ raw: String) -> String {
+        var out = ""
+        for ch in raw.lowercased() where ch.isLetter || ch.isNumber { out.append(ch) }
+        return out
+    }
+
+    // MARK: - 搜索（自己找片）
+
+    /// 搜索结果转卡片。这里不过画质/厂牌筛选：
+    /// 用户主动搜的东西，就按站上搜到的原样给他。
+    var searchCards: [VideoItem] {
+        guard !searchHashes.isEmpty else { return [] }
+        var byHash: [String: Record] = [:]
+        for r in records { byHash[r.infohash.lowercased()] = r }
+        return searchHashes.compactMap { h in
+            guard let r = byHash[h.lowercased()] else { return nil }
+            return Self.makeCard(r, filtered: false)
+        }
+    }
+
+    /// 搜索结果的顶栏说明：找人的时候说清「命中几部她的」「站上滤掉多少条无关的」。
+    var searchSummary: String {
+        let n = searchCards.count
+        if !searchName.isEmpty {
+            var s = "\(n) 部 · 名字对得上「\(searchName)」"
+            if searchFiltered > 0 { s += " · 站上另有 \(searchFiltered) 条同词无关的已滤掉" }
+            return s
+        }
+        return "\(n) 部 · 站上按关键词给的原样结果"
+    }
+
+    var searching: Bool { !searchKeyword.isEmpty || !searchHashes.isEmpty }
+
+    func clearSearch() {
+        searchKeyword = ""
+        searchHashes = []
+        searchName = ""
+        searchFiltered = 0
+        canSearchMore = false
+        searchNextURL = nil
+        searchQueries = []
+        searchSiteBase = ""
+        searchTemplate = ""
+        lastNote = ""
+    }
+
+    /// 在站上搜一批。
+    ///
+    /// 分两条路：
+    /// - 关键词像人名（`Jessi Rae` / `jessirae`）→ 走「找人」：按名字核对 + 自动翻页，
+    ///   站上那些「关键词沾边但不是她」的结果不往墙上摆（v309 之前就是原样全摆，
+    ///   搜一个人只出来一部是她的，剩下全是别人的）。
+    /// - 厂牌 / 片名片段 → 走原来的关键词搜索，原样给。
+    func search(_ raw: String) async {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !running else { return }
+        running = true
+        defer { running = false; phase = "" }
+
+        if MagnetParse.looksLikeName(q) {
+            phase = "搜「\(q)」（按演员名核对）…"
+            let r = await searchPerson(q)
+            if r.hits > 0 { return }
+            await searchRaw(q, because: r.why, sawEntries: r.seen)
+        } else {
+            await searchRaw(q, because: "", sawEntries: 0)
+        }
+    }
+
+    /// 站上有没有叫这个名字的演员（从已经抓到的记录里认一下标准写法）。
+    ///
+    /// 用户常把名字连写成 `jessirae`，站上标题写的是 `Jessi Rae`：
+    /// 把标准写法捞出来，搜索变体和界面展示都用真名，命中率高得多。
+    private func knownName(for q: String) -> String? {
+        let key = Self.nameKey(q)
+        guard key.count >= 5 else { return nil }
+        for r in records {
+            for c in r.people where Self.nameKey(c) == key { return c }
+        }
+        return nil
+    }
+
+    private static func hashes(of hits: [MagnetHit], alias: [String: String]) -> [String] {
+        var seen = Set<String>()
+        return hits.compactMap { h -> String? in
+            let kept = alias[h.infohash.lowercased()] ?? h.infohash.lowercased()
+            if seen.contains(kept) { return nil }
+            seen.insert(kept)
+            return kept
+        }
+    }
+
+    /// 按演员名搜：名字核对 + 翻页 + 几种写法都问一遍。
+    /// 返回命中条数；0 条时把「为什么」带回去，让调用方好说实话。
+    private func searchPerson(_ q: String) async -> (hits: Int, why: String, seen: Int) {
+        let known = knownName(for: q)
+        let name = known ?? q
+        let variants = MagnetParse.nameVariants(q, known: known)
+
+        var hits: [MagnetHit] = []
+        var usedBase = ""
+        var usedTpl = ""
+        var seenTotal = 0
+        var nextURL: String?
+        var why = ""
+
+        for base in MagnetSites.list(from: StudioWeekly.siteRaw) {
+            let host = URL(string: base)?.host ?? base
+            let crawler = MagnetCrawler()
+            crawler.onPhase = { [weak self] s in self?.phase = s }
+
+            var tpl = StudioWeekly.template
+            if tpl.isEmpty {
+                phase = "先认一下 \(host) 的搜索路径…"
+                let p = await crawler.probe(base: base, query: variants[0], budget: 70)
+                if p.ok {
+                    tpl = p.template
+                    StudioWeekly.template = p.template
+                } else {
+                    why = p.note
+                    continue
+                }
+            }
+
+            let r = await crawler.searchPages(base: base, template: tpl, queries: variants,
+                                              nameQuery: name, pages: 3,
+                                              detailPerPage: 8, maxDetail: 36, budget: 210)
+            seenTotal += r.seen
+            if !r.hits.isEmpty {
+                hits = r.hits
+                usedBase = base
+                usedTpl = tpl
+                nextURL = r.next
+                break
+            }
+            why = r.note.isEmpty ? "\(host) 搜「\(variants[0])」没出条目" : "\(host)：\(r.note)"
+        }
+
+        guard !hits.isEmpty else { return (0, why, seenTotal) }
+
+        merge(hits)
+        save()
+        searchKeyword = q
+        searchName = name
+        searchFiltered = max(0, seenTotal - hits.count)
+        canSearchMore = nextURL != nil
+        searchNextURL = nextURL
+        searchQueries = variants
+        searchSiteBase = usedBase
+        searchTemplate = usedTpl
+        searchHashes = Self.hashes(of: hits, alias: lastAlias)
+        lastNote = "站上搜「\(name)」：\(hits.count) 部名字对得上"
+            + (searchFiltered > 0 ? "，另有 \(searchFiltered) 条同词无关的已滤掉" : "")
+            + (canSearchMore ? "；她的片可能还有，点「再搜几页」往下翻" : "")
+        return (hits.count, "", seenTotal)
+    }
+
+    /// 「再搜几页」：从上次停下的下一页接着翻，新命中的并进当前结果。
+    func searchMore() async {
+        guard let next = searchNextURL, !running, !searchSiteBase.isEmpty,
+              !searchName.isEmpty else { return }
+        let name = searchName
+        running = true
+        phase = "往后翻页…"
+        defer { running = false; phase = "" }
+
+        let crawler = MagnetCrawler()
+        crawler.onPhase = { [weak self] s in self?.phase = s }
+        let r = await crawler.searchPages(base: searchSiteBase, template: searchTemplate,
+                                          queries: searchQueries, nameQuery: name,
+                                          startURL: next, pages: 3, detailPerPage: 8,
+                                          maxDetail: 24, budget: 180)
+
+        searchNextURL = r.next
+        canSearchMore = (r.next != nil) && !r.hits.isEmpty
+        guard !r.hits.isEmpty else {
+            lastNote = "往后翻了几页，没有再出现「\(name)」的片（这一轮到底了）"
+            return
+        }
+        merge(r.hits)
+        save()
+        let head = Self.hashes(of: r.hits, alias: lastAlias)
+        var list = searchHashes
+        for h in head where !list.contains(h) { list.append(h) }
+        searchHashes = list
+        searchFiltered += max(0, r.seen - r.hits.count)
+        lastNote = "又翻到 \(head.count) 部「\(name)」的片，现在一共 \(list.count) 部"
+            + (canSearchMore ? "；还能继续翻" : "（这轮翻到底了）")
+    }
+
+    /// 纯关键词搜索：站上给什么摆什么（厂牌 / 片名片段 / 认不出人名的词走这条）。
+    private func searchRaw(_ q: String, because: String, sawEntries: Int) async {
+        phase = "搜「\(q)」…"
+        lastNote = ""
+        clearSearchState()
+
+        var hits: [MagnetHit] = []
+        var usedHost = ""
+        var why = ""
+
+        for base in MagnetSites.list(from: StudioWeekly.siteRaw) {
+            let host = URL(string: base)?.host ?? base
+            let crawler = MagnetCrawler()
+            crawler.onPhase = { [weak self] s in self?.phase = s }
+
+            var tpl = StudioWeekly.template
+            if tpl.isEmpty {
+                phase = "先认一下 \(host) 的搜索路径…"
+                let p = await crawler.probe(base: base, query: q, budget: 70)
+                if p.ok {
+                    tpl = p.template
+                    StudioWeekly.template = p.template
+                } else {
+                    why = p.note
+                    continue
+                }
+            }
+
+            let found = await crawler.search(base: base, template: tpl, query: q,
+                                             studios: [], allow4K: true, allow1080: true,
+                                             maxDetail: Self.searchDetail, budget: 130)
+            if !found.isEmpty {
+                hits = found
+                usedHost = host
+                break
+            }
+            why = "\(host) 搜「\(q)」没出条目"
+        }
+
+        guard !hits.isEmpty else {
+            searchKeyword = q
+            searchHashes = []
+            let extra = sawEntries > 0
+                ? "站上按这个词给了 \(sawEntries) 条，但没有一条的名字对得上「\(q)」。"
+                : ""
+            lastNote = extra + (why.isEmpty
+                ? "「\(q)」没搜到。换个写法再试：演员名照站上拼（如 Melissa Stratton），厂牌用英文（Blacked / Vixen）"
+                : "「\(q)」没搜到：\(because.isEmpty ? why : because)")
+            return
+        }
+
+        merge(hits)
+        save()
+        searchKeyword = q
+        searchHashes = Self.hashes(of: hits, alias: lastAlias)
+        lastNote = "\(usedHost) 搜到 \(hits.count) 部（搜索结果不受画质/厂牌筛选影响）"
+    }
+
+    /// 只清搜索态那几个字段（不动正在跑的状态）
+    private func clearSearchState() {
+        searchHashes = []
+        searchName = ""
+        searchFiltered = 0
+        canSearchMore = false
+        searchNextURL = nil
+        searchQueries = []
+        searchSiteBase = ""
+        searchTemplate = ""
+    }
+
+    /// 粘一条东西进来自己加片：详情页链接，或者一条 magnet。
+    ///
+    /// 详情页要开一次页面取磁力/封面/演员；magnet 不用联网，直接解析。
+    /// 加完把视图切到「就这一条」，用户能立刻点它开始离线。
+    func addLink(_ raw: String) async {
+        let link = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !link.isEmpty, !running else { return }
+
+        // 磁力：不用开网页，直接落一条记录
+        if link.lowercased().hasPrefix("magnet:?") {
+            guard let h = MagnetParse.hit(link: link, text: "", page: "") else {
+                lastNote = "这条磁力看不懂：里面没有能认的 infohash"
+                return
+            }
+            merge([h])
+            save()
+            searchKeyword = h.title.isEmpty ? "刚粘的磁力" : h.title
+            // 这条要是站上已有同一部片的记录，会并到那一条上，hash 跟着换
+            searchHashes = [lastAlias[h.infohash.lowercased()] ?? h.infohash]
+            lastNote = "磁力已加入片墙，点一下就开始离线"
+            return
+        }
+
+        running = true
+        phase = "打开这条详情页…"
+        lastNote = ""
+        defer { running = false; phase = "" }
+
+        var hit: MagnetHit? = nil
+        for base in MagnetSites.list(from: StudioWeekly.siteRaw) {
+            let crawler = MagnetCrawler()
+            crawler.onPhase = { [weak self] s in self?.phase = s }
+            hit = await crawler.single(link: link, base: base)
+            if hit != nil { break }
+        }
+
+        guard let h = hit else {
+            lastNote = "这条没抓到：页面没打开（挑战页 / 被挡 / 链接不对），或者那一页上没有磁力"
+            return
+        }
+        merge([h])
+        save()
+        searchKeyword = h.title.isEmpty ? "刚粘的这条" : h.title
+        searchHashes = [lastAlias[h.infohash.lowercased()] ?? h.infohash]
+        let name = h.title.isEmpty ? h.infohash : h.title
+        lastNote = "已加入片墙：\(name)\(h.studio.isEmpty ? "" : " · \(h.studio)")"
+    }
+
+    // MARK: - 抓片单
+
+    var pendingCount: Int { records.filter { ($0.status == 0 && $0.submittedAt > 0) || $0.status == 1 }.count }
+    var doneCount: Int { records.filter { $0.done }.count }
+
+    var overview: String {
+        if !phase.isEmpty { return phase }
+        let last = Self.lastFeed
+        guard last > 0 else { return "还没抓过片单" }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        let when = f.string(from: Date(timeIntervalSince1970: last))
+        return "上次更新 \(when) · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+    }
+
+    /// 抓片单。`more = true` 时往后翻一页（「再抓一批」）。
+    func feed(more: Bool = false) async {
+        guard !running else { return }
+        running = true
+        phase = "连站点…"
+        lastNote = ""
+        defer { running = false; phase = "" }
+
+        let page = more ? Self.page + 1 : 1
+        let paths = Self.listPaths(page: page)
+        var hits: [MagnetHit] = []
+        var usedHost = ""
+        // 每个候选域名这趟都留下了什么：抓空时原样报给用户，不再只给一句「站点没给片」
+        var notes: [String] = []
+
+        for base in MagnetSites.list(from: StudioWeekly.siteRaw) {
+            let host = URL(string: base)?.host ?? base
+            let crawler = MagnetCrawler()
+            crawler.onPhase = { [weak self] s in self?.phase = s }
+            hits = await crawler.browse(base: base, paths: paths,
+                                        maxDetail: Self.perRun, budget: 175)
+            if !hits.isEmpty {
+                usedHost = host
+                break
+            }
+            if let first = crawler.pageNotes.first {
+                // 第一行是首页/列表页的真实样子，最关键；后面几行（翻列表、退回首页）一起带上，
+                // 一次就能看出是「站改版了没认出来」还是「站把请求挡了」。
+                notes.append("\(host) → \(first)")
+                for extra in crawler.pageNotes.dropFirst().prefix(3) {
+                    notes.append("\(host) · \(extra)")
+                }
+            } else {
+                notes.append("\(host) → 一个页面都没打开（超时 / 被挡 / 域名没解析）")
+            }
+        }
+
+        guard !hits.isEmpty else {
+            diag = notes
+            var msg = "站点这次没给片（域名可能换了，或者站暂时挡着）"
+            if let first = notes.first { msg += "。\(first)" }
+            lastNote = msg + "。点「查站」看是哪种情况"
+            return
+        }
+
+        diag = []
+
+        // 4K 分类那一页常常整页都是同一家厂（一家连发好几部），别家一条没有。
+        // 开了「只看 8 大厂」时，把片墙上还是 0 部的那几家各补搜一次 ——
+        // 不补的话就是「8 个厂只有 3 家上新片」，剩下 5 家像没抓到（v308 就是这个观感）。
+        var filled: [String] = []
+        if Self.onlyStudios, let base = MagnetSites.list(from: StudioWeekly.siteRaw).first {
+            let have = Set(cards.compactMap { $0.studio.isEmpty ? nil : $0.studio })
+            let missing = VideoItem.studios.filter { !have.contains($0) }
+            if !missing.isEmpty {
+                let started = Date()
+                var tpl = StudioWeekly.template
+                let crawler = MagnetCrawler()
+                crawler.onPhase = { [weak self] s in self?.phase = s }
+                if tpl.isEmpty {
+                    phase = "认一下搜索路径…"
+                    let p = await crawler.probe(base: base, query: missing[0], budget: 60)
+                    if p.ok {
+                        tpl = p.template
+                        StudioWeekly.template = p.template
+                    }
+                }
+                if !tpl.isEmpty {
+                    for st in missing.prefix(4) {
+                        // 整趟别拖太久：前面翻列表已经花掉不少，这里给个总闸。
+                        if Date().timeIntervalSince(started) > 210 { break }
+                        phase = "补一下「\(st)」的新片…"
+                        let more = await crawler.search(base: base, template: tpl, query: st,
+                                                        studios: [st],
+                                                        allow4K: Self.only4K,
+                                                        allow1080: !Self.only4K,
+                                                        maxDetail: 4, budget: 45)
+                        if !more.isEmpty {
+                            hits.append(contentsOf: more)
+                            filled.append(st)
+                        }
+                    }
+                }
+            }
+        }
+
+        let added = merge(hits)
+        if more { Self.page = page }
+        Self.lastFeed = Date().timeIntervalSince1970
+        save()
+
+        if added == 0 {
+            lastNote = "\(usedHost) 这页 \(hits.count) 部都在片墙上了；再点一次「再抓一批」往后翻"
+        } else {
+            // 开了厂牌筛选时，抓到 34 部可能只留下几部——把这两个数都说出来，
+            // 免得看着「新增 2 部」以为是没抓到东西。
+            let shown = records.filter { Self.makeCard($0) != nil }.count
+            if Self.onlyStudios {
+                var note = "\(usedHost) 这趟看了 \(hits.count) 部，合并同片多个版本后新增 \(added) 部（只留 8 大厂，片墙上现在 \(shown) 部）"
+                if !filled.isEmpty {
+                    note += "；另外补搜了 \(filled.joined(separator: "、"))"
+                }
+                lastNote = note
+            } else {
+                lastNote = "抓到 \(hits.count) 部，新增 \(added) 部"
+            }
+        }
+    }
+
+    /// 站点体检：不抓片，只把每个候选域名的首页和两个列表页各打开一次，看它们给什么。
+    ///
+    /// 「片墙还是那三部」这种问题，以前只能靠猜：域名换了？被挡了？站挂了？
+    /// 现在跑一遍就有白纸黑字——页面标题、有几条详情链接、页面上写没写错误码。
+    func diagnose() async {
+        guard !running else { return }
+        running = true
+        diag = []
+        phase = "查站点…"
+        defer { running = false; phase = "" }
+
+        let paths = Array(Self.listPaths(page: 1).prefix(2))
+        let bases = MagnetSites.list(from: StudioWeekly.siteRaw)
+        guard !bases.isEmpty else {
+            diag = ["一个候选域名都没配。设置 →「站点配置」里填一个 XXXClub 地址。"]
+            return
+        }
+        var out: [String] = []
+        for base in bases {
+            let host = URL(string: base)?.host ?? base
+            phase = "看 \(host)…"
+            let crawler = MagnetCrawler()
+            let lines = await crawler.inspect(base: base, paths: paths, budget: 75)
+            if lines.isEmpty {
+                out.append("\(host)：连首页都没打开（超时 / 被挡 / 域名没解析）")
+            } else {
+                for l in lines { out.append("\(host) \(l)") }
+            }
+            if out.count >= 9 { break }
+        }
+        diag = out
+        lastNote = "体检完了，结果在上面（可复制发我）"
+    }
+
+
+    /// 这类站的分类代号和分页写法换过几次，多试几种比死守一条强。
+    /// 列表页候选。第一条是主路径（4K 分类 + 上传时间倒序），后面几条兜底：
+    static func listPaths(page: Int) -> [String] {
+        let order = "?order=desc&sort=uploaded"
+        let cat4K = "4"
+        let catAll = "0,1,2,3,4"
+        let p = max(1, page)
+        if p == 1 {
+            return ["/torrents/browse/\(cat4K)\(order)",
+                    "/torrents/browse/\(cat4K)",
+                    "/torrents/browse/\(catAll)\(order)",
+                    "/torrents/search/\(cat4K)/"]
+        }
+        return ["/torrents/browse/\(cat4K)/\(p)\(order)",
+                "/torrents/browse/\(cat4K)/\(p)",
+                "/torrents/browse/\(catAll)/\(p)\(order)"]
+    }
+
+    @discardableResult
+    private func merge(_ hits: [MagnetHit]) -> Int {
+        var byHash: [String: Record] = [:]
+        for r in records { byHash[r.infohash] = r }
+        var added = 0
+
+        for h in hits {
+            // 空画质 = 从 4K 分类里抓来的，按 4K 算：站上那一栏本身就只有 2160p，
+            // 标题里不一定写 2160p，不这么算整区会空一片。
+            let q = h.is4K ? "4K" : (h.quality.isEmpty ? "4K" : h.quality)
+            // 列表页没给厂牌时，从片名里认一个写进记录：
+            // 不写的话，这条记录永远是「无厂牌」，既进不了 8 大厂筛选，也排不进厂牌分桶。
+            var st = h.studio
+            if st.isEmpty { st = MagnetParse.studio(h.title) }
+
+            if var old = byHash[h.infohash] {
+                // 只补空字段，别把已经能播的记录冲掉
+                if old.cover.isEmpty, !h.cover.isEmpty { old.cover = h.cover }
+                if old.studio.isEmpty, !st.isEmpty { old.studio = st }
+                if old.quality.isEmpty, !q.isEmpty { old.quality = q }
+                if old.date.isEmpty, !h.date.isEmpty { old.date = h.date }
+                if old.size.isEmpty, !h.sizeText.isEmpty { old.size = h.sizeText }
+                if old.title.count < h.title.count { old.title = h.title }
+                if (old.cast ?? []).isEmpty, !h.cast.isEmpty { old.cast = h.cast }
+                byHash[h.infohash] = old
+            } else {
+                byHash[h.infohash] = Record(infohash: h.infohash, title: h.title,
+                                            magnet: h.magnet, cover: h.cover,
+                                            quality: q, studio: st, date: h.date,
+                                            size: h.sizeText, page: h.page, cast: h.cast,
+                                            status: 0, fileID: "", fname: nil,
+                                            wanted: false, submittedAt: 0, note: "")
+                added += 1
+            }
+        }
+
+        // 同一个 hash 之外的重复：同一部片的多个种子（不同发布组/画质/容器）在这里合成一条。
+        // 老版本存下来的重复记录也会被这一步顺手清掉。
+        let beforeCount = Self.collapse(records).kept.count
+        let collapsed = Self.collapse(Array(byHash.values))
+        lastAlias = collapsed.alias
+
+        var list = collapsed.kept.sorted(by: Self.newer)
+        if list.count > Self.maxRecords {
+            // 可播的、已经提交过的先留着；只裁「抓了但一直没动」的老条目
+            let keep = list.filter { $0.done || $0.submittedAt > 0 }
+            let idle = list.filter { !($0.done || $0.submittedAt > 0) }
+            let room = max(0, Self.maxRecords - keep.count)
+            list = (keep + idle.prefix(room)).sorted(by: Self.newer)
+        }
+        records = list
+        // 「新增」按成片算：同一部片的第二个种子不再算新片
+        added = max(0, list.count - beforeCount)
+        return added
+    }
+
+    // MARK: - 点播即离线
+
+    enum Outcome {
+        /// 现在就能播（115 那边已经有文件了）
+        case ready(VideoItem)
+        /// 已经丢进 115 了，还在下
+        case queued(String)
+        case failed(String)
+    }
+
+    /// 点一张卡走这里。
+    ///
+    /// 三种情况：已经能播 → 直接给可播条目；提交过 → 当场问一次 115 的进度；
+    /// 没提交过 → 提交，并把「下完自动播」记在这一条上。
+    func request(infohash: String) async -> Outcome {
+        guard let i = records.firstIndex(where: { $0.infohash == infohash }) else {
+            return .failed("这条不在片单里，先更新一次片单")
+        }
+        if records[i].done, let item = Self.card(records[i]) {
+            return .ready(item)
+        }
+        guard Cloud115.shared.isLoggedIn else {
+            return .failed("115 还没登录，先到设置里把网盘登上再来")
+        }
+        if Cloud115.wafRemaining > 0 {
+            return .failed("115 这会儿在限流，等 \(Int(Cloud115.wafRemaining.rounded())) 秒再点")
+        }
+        // 没存到磁力也别急着报错：infohash 是好的就现场拼一条最干净的（115 只认 xt 也能建任务）
+        let magnet = records[i].magnet.isEmpty && !records[i].infohash.isEmpty
+            ? "magnet:?xt=urn:btih:" + records[i].infohash.lowercased()
+            : records[i].magnet
+        guard !magnet.isEmpty else { return .failed("这条没带磁力链") }
+
+        // 提交过（或正在下、或上次判过失败）：先当场问一次，完成了立刻就能播。
+        // 「上次失败」也要问 —— 失败可能是判定误伤，也可能用户已经手动把磁力粘到 115 了，
+        // 只要 115 里真有这条，就该接上，不该让他再提交一次撞「重复任务」。
+        if (records[i].submittedAt > 0 || records[i].status == -1), let t = await task(for: infohash) {
+            if t.failed {
+                records[i].status = -1
+                records[i].note = t.note.isEmpty ? "115 那边下失败了" : t.note
+                save()
+                return .failed(records[i].note)
+            }
+            let finished = (t.status == 2 || t.percent >= 100)
+            if !finished {
+                records[i].status = 1
+                records[i].wanted = true
+                records[i].note = "下载中 \(Int(t.percent.rounded()))%"
+                save()
+                return .queued(records[i].note)
+            }
+            let raw = (t.pickcode?.isEmpty == false ? t.pickcode! : t.fileID)
+            if !raw.isEmpty,
+               await resolve(idx: i, rawID: raw, name: t.name.isEmpty ? records[i].title : t.name) {
+                records[i].wanted = false
+                save()
+                if let item = Self.card(records[i]) { return .ready(item) }
+            }
+            // 下完了但还没转存好：留个「继续看着」，下一轮轮询会接上
+            records[i].status = 1
+            records[i].wanted = true
+            records[i].note = "下完了，正在转存"
+            save()
+            return .queued(records[i].note)
+        }
+
+        // 没提交过：丢进 115 云下载
+        let r = await Cloud115Offline.shared.submit(magnet: magnet,
+                                                    cid: StudioWeekly.saveCid)
+        if r.ok {
+            // 115 回 state:true 不等于真建了任务，落记录前核一遍
+            let check = await Cloud115Offline.shared.confirmInList(infohash: records[i].infohash)
+            switch check {
+            case .found:
+                break
+            case .unknown:
+                // 列表接口没通，不敢推翻，按成功走，后面轮询接着核
+                break
+            case .missing:
+                records[i].status = -1
+                records[i].submittedAt = 0
+                records[i].wanted = false
+                records[i].note = "115 说收下了，可任务列表里查不到——这个磁力多半被屏蔽或解析不出。"
+                    + "点「复制磁力」去 115 网页版手动粘一次，提交成功后回来再点这张卡就能接上"
+                save()
+                return .failed(records[i].note)
+            }
+            records[i].status = 1
+            records[i].wanted = true
+            records[i].submittedAt = Date().timeIntervalSince1970
+            records[i].note = "刚提交到 115，排队中"
+            save()
+            return .queued(records[i].note)
+        }
+
+        records[i].status = -1
+        let why = r.note.isEmpty ? "115 没收下这个磁力（没给原因）" : r.note
+        records[i].note = why
+        save()
+        // 卡片上只留一句短的；弹窗里补一句能照着做的
+        let hint: String
+        if why.contains("链接形态") || why.contains("错误的链接") {
+            hint = "\n\n115 认不出这条链接的形态（不是风控、也不是没种）。点「复制磁力」到 115 网页版粘一次：网页版能建任务，就是接口这边不认；网页版也报同样的话，说明这条 magnet 本身有问题，换一条同片的种子再试。"
+        } else if why.contains("屏蔽") || why.contains("解析不出") || why.contains("没种") {
+            hint = "\n\n这个多半是 115 侧的离线风控（成人向资源尤其严）。点「复制磁力」到 115 网页版手动粘一次，那边带完整验证，成功率比这里高；网页版也不行就是 115 拦了，换别的方式下。"
+        } else if why.contains("验证") || why.contains("登录") {
+            hint = "\n\n先把网盘登录态处理一下，回来再点这张卡。"
+        } else {
+            hint = "\n\n点「复制诊断」把回执发我，里面带 115 的原话。"
+        }
+        return .failed(why + hint)
+    }
+
+    private func task(for hash: String) async -> Cloud115OfflineTask? {
+        let tasks = await Cloud115Offline.shared.tasks()
+        return tasks.first { $0.infohash.lowercased() == hash.lowercased() }
+    }
+
+    /// 把 115 给的 id 解析成真能播的 pickcode，并把网盘里的真文件名带回来。
+    @discardableResult
+    private func resolve(idx: Int, rawID: String, name: String) async -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, records.indices.contains(idx) else { return false }
+
+        var pc = id
+        if !Cloud115.looksLikePickcode(id) {
+            guard let real = await Cloud115.shared.pickcode(from: id, name: name) else {
+                records[idx].status = 1
+                records[idx].note = "115 还没转存好，下一轮再试"
+                return false
+            }
+            pc = real
+        }
+        guard await Cloud115.shared.videoReady(pickcode: pc) else {
+            records[idx].status = 1
+            records[idx].note = "文件还在转移，下一轮再试"
+            return false
+        }
+
+        records[idx].fileID = pc
+        records[idx].status = 2
+        records[idx].note = ""
+        if let n = await Cloud115.shared.fileName(pickcode: pc), !n.isEmpty {
+            records[idx].fname = n
+        } else if (records[idx].fname ?? "").isEmpty {
+            records[idx].fname = name
+        }
+        return true
+    }
+
+    // MARK: - 收割
+
+    /// 问一遍 115：在下的到哪了、下完的能不能播了。
+    /// 视图那边有没下完的条目时会定时调；App 回前台也会调一次。
+    func harvest() async {
+        guard Cloud115OfflineSelf.canRun else { return }
+        let waiting = records.contains { ($0.status == 0 && $0.submittedAt > 0) || $0.status == 1 }
+        guard waiting else { return }
+
+        let tasks = await Cloud115Offline.shared.tasks()
+        guard !tasks.isEmpty else { return }
+        var byHash: [String: Cloud115OfflineTask] = [:]
+        for t in tasks { byHash[t.infohash.lowercased()] = t }
+
+        var changed = false
+        var justReady: VideoItem? = nil
+        // 每条都要问 115 两三次，一口气修几十条会被风控
+        var budget = 4
+
+        for i in records.indices {
+            let r = records[i]
+            guard let t = byHash[r.infohash.lowercased()] else { continue }
+
+            if t.failed {
+                if records[i].status != -1 {
+                    records[i].status = -1
+                    records[i].note = t.note.isEmpty ? "115 那边下失败了" : t.note
+                    changed = true
+                }
+                continue
+            }
+
+            let finished = (t.status == 2 || t.percent >= 100)
+            if !finished {
+                let note = "下载中 \(Int(t.percent.rounded()))%"
+                if records[i].status != 1 || records[i].note != note {
+                    records[i].status = 1
+                    records[i].note = note
+                    changed = true
+                }
+                continue
+            }
+
+            if records[i].status == 2, Cloud115.looksLikePickcode(records[i].fileID) { continue }
+            let raw = (t.pickcode?.isEmpty == false ? t.pickcode! : t.fileID)
+            guard !raw.isEmpty, budget > 0 else { continue }
+            budget -= 1
+
+            let name = t.name.isEmpty ? r.title : t.name
+            if await resolve(idx: i, rawID: raw, name: name) {
+                changed = true
+                if records[i].wanted, let item = Self.card(records[i]) {
+                    records[i].wanted = false
+                    justReady = item
+                }
+            } else {
+                changed = true
+            }
+        }
+
+        if changed {
+            save()
+            NotificationCenter.default.post(name: .nvXxxClubChanged, object: nil)
+        }
+        if let item = justReady {
+            readyItem = item
+            NotificationCenter.default.post(name: .nvXxxClubReady, object: item)
+        }
+    }
+
+    /// 可播条目的卡片（走 115 播放链，id = pickcode）
+    private static func card(_ r: Record) -> VideoItem? {
+        guard r.done, !r.fileID.isEmpty else { return nil }
+        // 这里以前写的是裸的 `studioName`，被当成「函数本身」而不是「函数结果」，
+        // 云端直接报 `(Record) -> String has no member isEmpty`。先取出来再比。
+        let studio = studioName(r)
+        var tags = ["XXXClub"]
+        if !studio.isEmpty { tags.append(studio) }
+        if !r.quality.isEmpty { tags.append(r.quality) }
+        if r.quality == "4K" { tags.append("4K") }
+        let json: [String: Any] = [
+            "id": r.fileID,
+            "title": r.title,
+            "fname": r.fname ?? "",
+            "code": "",
+            "cover": r.cover,
+            "date": r.date,
+            "tags": tags,
+            "res": r.quality,
+            "play": "",
+            "page": r.page,
+            "source": "115",
+            "label": studio.isEmpty ? "XXXClub" : studio,
+            "dur": 0
+        ]
+        return VideoItem(json: json)
+    }
+
+    // MARK: - 清理
+
+    /// 只清本地片墙，网盘里的文件一个不动
+    func clearAll() {
+        records.removeAll()
+        Self.page = 1
+        Self.lastFeed = 0
+        save()
+    }
+
+    func dropFailed() {
+        records.removeAll { $0.status == -1 }
+        save()
+    }
+}
+
+extension Notification.Name {
+    /// 片墙变了（进度 / 新片 / 可播）
+    static let nvXxxClubChanged = Notification.Name("nv.xc.changed")
+    /// 有一条下完、可以自动开播了
+    static let nvXxxClubReady = Notification.Name("nv.xc.ready")
+}
+
+/// 一条「本地已下载完成」：片墙上这部，在「欧美TVB」区里已经能直接播了。
+///
+/// `item` 就是主库那条（source = 115、id 是 pickcode），点了直接接现有 115 播放链，
+/// 不用再走一遍离线，也不会重复提交一遍磁力。
+struct XxxClubLocalDone: Identifiable {
+    let infohash: String
+    let title: String
+    let studio: String
+    let date: String
+    let cover: String
+    let item: VideoItem
+    var id: String { infohash }
+}
+
+/// 片墙上没对上「本地已下载」的那一部：库里最像的一条 + 差在哪。
+///
+/// 只用于诊断（片墙顶上那张卡），不参与判定 —— 认不出来就如实写出来，
+/// 别让用户对着「明明下好了怎么还在墙上」自己猜。
+struct XxxClubMatchMiss: Identifiable {
+    let infohash: String
+    let title: String
+    let studio: String
+    let date: String
+    /// 115 库里最像的那条标题（空 = 一条都没扫到）
+    let bestTitle: String
+    let bestStudio: String
+    /// 名字相似度 0…1
+    let score: Double
+    /// 一句人话：为什么没认成同一部
+    let reason: String
+    var id: String { infohash }
+}
+
+/// 片墙厂牌筛选条上的一格：这家有几部。
+struct XxxClubStudioCount: Identifiable {
+    let studio: String
+    let count: Int
+    var id: String { studio }
+}

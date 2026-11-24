@@ -1,0 +1,179 @@
+name: NightVault
+options:
+  bundleIdPrefix: com.nightvault
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    branch: main
+
+targets:
+  NightVault:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/App/NightVaultApp.swift
+      - path: Sources/Model/AccountShield.swift
+      - path: Sources/Model/AppStore.swift
+      - path: Sources/Model/Cloud115.swift
+      - path: Sources/Model/Cloud115Account.swift
+      - path: Sources/Model/Cloud115AutoLogin.swift
+      - path: Sources/Model/Cloud115PresetSession.swift
+      - path: Sources/Model/Cloud115LoginOnce.swift
+      - path: Sources/Model/Cloud115QRLogin.swift
+      - path: Sources/Model/Cloud115Session.swift
+      - path: Sources/Model/Cloud115VerifyView.swift
+      - path: Sources/Model/Cloud115WebFetch.swift
+      - path: Sources/Model/CloudLibrary.swift
+      - path: Sources/Model/JavCode.swift
+      - path: Sources/Model/WesternScene.swift
+      - path: Sources/Model/Cloud115Offline.swift
+      - path: Sources/Model/Cloud115OfflineKernel.swift
+      - path: Sources/Model/StorageCleaner.swift
+      - path: Sources/Model/StudioWeekly.swift
+      - path: Sources/Model/XxxClub.swift
+      - path: Sources/Model/CloudPlayDoctor.swift
+      - path: Sources/Model/CredentialVault.swift
+      - path: Sources/Model/LocalLibrary.swift
+      - path: Sources/Model/LocalVault.swift
+      - path: Sources/Model/LocalOnlyMode.swift
+      - path: Sources/Model/VaultSecurity.swift
+      - path: Sources/Model/VideoItem.swift
+      - path: Sources/Net/CoverDemandGate.swift
+      - path: Sources/Net/CoverPlaceholder.swift
+      - path: Sources/Net/CoverStore.swift
+      - path: Sources/Net/EmbedResolver.swift
+      - path: Sources/Net/EnglishSubtitleSource.swift
+      - path: Sources/Net/FreeSource.swift
+      - path: Sources/Net/FreeWebSource.swift
+      - path: Sources/Net/FreeWestSource.swift
+      - path: Sources/Net/HLSLadder.swift
+      - path: Sources/Net/HLSRelay.swift
+      - path: Sources/Net/ImageStore.swift
+      - path: Sources/Net/JavSubtitleSource.swift
+      - path: Sources/Net/JavZimaSubtitle.swift
+      - path: Sources/Net/MissAVAccountPool.swift
+      - path: Sources/Net/MissAVAuth.swift
+      - path: Sources/Net/MissAVFingerprint.swift
+      - path: Sources/Net/MissAVGuard.swift
+      - path: Sources/Net/MissAVSeed.swift
+      - path: Sources/Net/MissAVFeed.swift
+      - path: Sources/Net/MissAVSource.swift
+      - path: Sources/Net/MissAVSearch.swift
+      - path: Sources/Net/PlaybackTuning.swift
+      - path: Sources/Net/RetiredSourcePurge.swift
+      - path: Sources/Net/StreamProbe.swift
+      - path: Sources/Net/SubtitleParsing.swift
+      - path: Sources/Net/SubtitleAuto.swift
+      - path: Sources/Net/SubtitleCrossCheck.swift
+      - path: Sources/Net/SubtitleLibrary.swift
+      - path: Sources/Net/SubtitleSearch.swift
+      - path: Sources/Net/SubtitleHealth.swift
+      - path: Sources/Net/SubtitleQuality.swift
+      - path: Sources/Net/KakaSubtitleLibrary.swift
+      - path: Sources/Net/VaultAPI.swift
+      - path: Sources/Net/FreeMT.swift
+      - path: Sources/Net/WesternStudio.swift
+      - path: Sources/Net/CloudRealName.swift
+      - path: Sources/Net/SiteConfig.swift
+      - path: Sources/Net/SehuaSite.swift
+      - path: Sources/Net/SehuaContentMatch.swift
+      - path: Sources/Net/SehuaPlaySource.swift
+      - path: Sources/Net/SehuaSubtitleZone.swift
+      - path: Sources/Net/MagnetSearch.swift
+      - path: Sources/Net/MagnetSites.swift
+      - path: Sources/Net/MissAVActress.swift
+      - path: Sources/Net/RealtimeSource.swift
+      - path: Sources/Player/KernelSettings.swift
+      - path: Sources/Player/MPVPlayerController.swift
+      - path: Sources/Player/EmbeddedSubProbe.swift
+      - path: Sources/Player/MetalLayer.swift
+      - path: Sources/Player/PlaybackGestureLayer.swift
+      - path: Sources/Player/PlaybackOptionsView.swift
+      - path: Sources/Player/PlayerScreen.swift
+      - path: Sources/Player/SubtitleRemote.swift
+      - path: Sources/UI/AccountShieldView.swift
+      - path: Sources/UI/BrandMark.swift
+      - path: Sources/UI/Cloud115AutoLoginHost.swift
+      - path: Sources/UI/Cloud115QRView.swift
+      - path: Sources/UI/Cloud115View.swift
+      - path: Sources/UI/CleanerView.swift
+      - path: Sources/UI/Components.swift
+      - path: Sources/UI/DetailView.swift
+      - path: Sources/UI/DocumentPicker.swift
+      - path: Sources/UI/LockScreenView.swift
+      - path: Sources/UI/Login115AccountView.swift
+      - path: Sources/UI/MissAVAccountView.swift
+      - path: Sources/UI/Mount115View.swift
+      - path: Sources/UI/RootView.swift
+      - path: Sources/UI/SettingsView.swift
+      - path: Sources/UI/SubtitleLibraryView.swift
+      - path: Sources/UI/KakaLibraryView.swift
+      - path: Sources/UI/LocalVaultView.swift
+      - path: Sources/UI/XxxClubView.swift
+      - path: Resources/Assets.xcassets
+      - path: Resources/115-jp.json
+      - path: Resources/free-115.json
+      - path: Resources/fonts
+        type: folder
+    preBuildScripts:
+      - name: 补中文字体（字幕渲染用）
+        script: |
+          DEST="$SRCROOT/Resources/fonts"
+          mkdir -p "$DEST"
+          TTC="$DEST/NotoSansCJK-Regular.ttc"
+          if [ -s "$TTC" ] && [ "$(stat -f%z "$TTC" 2>/dev/null || echo 0)" -gt 5000000 ]; then
+            echo "已缓存字体，跳过下载"
+            exit 0
+          fi
+          for U in \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTC/NotoSansCJK-Regular.ttc" \
+            "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc" \
+            "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTC/NotoSansCJK-Regular.ttc" ; do
+            echo "下载中文字体：$U"
+            if curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 -o "$TTC.part" "$U"; then
+              SZ=$(stat -f%z "$TTC.part" 2>/dev/null || echo 0)
+              if [ "$SZ" -gt 5000000 ]; then
+                mv -f "$TTC.part" "$TTC"
+                echo "字体就位：$SZ 字节"
+                exit 0
+              fi
+            fi
+            rm -f "$TTC.part"
+          done
+          echo "警告：字体没下载成功，字幕仍可显示，个别生僻字可能缺字（不影响出包）"
+          exit 0
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
+        PRODUCT_NAME: NightVault
+        MARKETING_VERSION: "4.271.0"
+        CURRENT_PROJECT_VERSION: "316"
+        INFOPLIST_FILE: Resources/Info.plist
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: "NO"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CLANG_CXX_LIBRARY: "libc++"
+        GCC_OPTIMIZATION_LEVEL: "3"
+        GCC_C_LANGUAGE_STANDARD: "gnu11"
+        OTHER_CPLUSPLUSFLAGS: "$(inherited) -Wno-shorten-64-to-32 -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -fno-exceptions -fno-rtti"
+        OTHER_LDFLAGS: "-ObjC"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - package: MPVKit
+        product: MPVKit-GPL

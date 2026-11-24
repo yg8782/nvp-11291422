@@ -1,0 +1,108 @@
+# NightVault iOS · Codemagic 云端出包配置
+# 本文件放在仓库根目录。源码就在仓库里，构建时直接编译。
+# 产出：不签名的 NightVault.ipa，TrollStore 直接装。
+workflows:
+  nightvault:
+    name: NightVault IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/org.swift.swiftpm
+        - $HOME/Library/Developer/Xcode/DerivedData
+
+    scripts:
+      - name: 安装 xcodegen
+        script: |
+          set -e
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: 生成 Xcode 工程
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          echo "---- 版本 ----"
+          grep -m1 'MARKETING_VERSION' project.yml || true
+          grep -m1 'CURRENT_PROJECT_VERSION' project.yml || true
+          echo "---- 源文件数 ----"
+          echo "磁盘上的 swift 文件: $(find Sources -name '*.swift' | wc -l | tr -d ' ')"
+          echo "project.yml 里列出的: $(grep -c 'path: Sources/' project.yml | tr -d ' ')"
+          xcodegen generate --spec project.yml
+          ls -d NightVault.xcodeproj
+
+      - name: 解析解码库
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          xcodebuild -resolvePackageDependencies \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -derivedDataPath "$CM_BUILD_DIR/build" || true
+          echo "---- 解码库 ----"
+          find "$CM_BUILD_DIR/build/SourcePackages/artifacts" -maxdepth 3 -name "*.framework" -type d 2>/dev/null | sed 's#.*/##' | sort -u
+
+      - name: 修复解码库最低系统版本
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          python3 scripts/fix_minos.py "$CM_BUILD_DIR/build/SourcePackages/artifacts"
+
+      - name: 编译 arm64 Release
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          set +e
+          xcodebuild \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -quiet build > /tmp/build.log 2>&1
+          RC=$?
+          cp /tmp/build.log "$CM_BUILD_DIR/build.log"
+          echo "编译退出码: $RC"
+          APP_BIN=$(find "$CM_BUILD_DIR/build/Build/Products/Release-iphoneos" -maxdepth 2 -name "NightVault" -type f 2>/dev/null | head -1)
+          if [ -n "$APP_BIN" ]; then
+            echo "产物架构: $(lipo -archs "$APP_BIN" 2>/dev/null)"
+          fi
+          if [ "$RC" -ne 0 ]; then
+            ERR=$(grep -E "error:" /tmp/build.log | sed "s#$CM_BUILD_DIR/##g" | sort -u | head -40)
+            echo "==== 错误行 ===="
+            if [ -n "$ERR" ]; then
+              echo "$ERR"
+            else
+              sed "s#$CM_BUILD_DIR/##g" /tmp/build.log | tail -30
+            fi
+            exit 1
+          fi
+          echo "编译通过"
+
+      - name: 打包 ipa
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          APP=$(find "$CM_BUILD_DIR/build/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP"
+          test -n "$APP"
+          python3 scripts/fix_minos.py "$APP/Frameworks"
+          rm -rf Payload NightVault.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry NightVault.ipa Payload
+          rm -rf Payload
+          ls -lh NightVault.ipa
+
+    artifacts:
+      - "*.ipa"
+      - build.log

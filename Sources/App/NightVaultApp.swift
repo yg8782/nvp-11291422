@@ -1,0 +1,211 @@
+import SwiftUI
+import UIKit
+
+@main
+struct NightVaultApp: App {
+    @StateObject private var store = AppStore()
+    @StateObject private var security = VaultSecurity.shared
+    @StateObject private var toast = ToastHub.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// 从「文件」App 或别的 App 点「用夜匣打开」进来的那部片。
+    /// 有它就直接弹播放页，走 libmpv 内核。
+    @State private var openedLocal: VideoItem?
+    /// 外部文件的安全作用域：拿到之后整个 App 生命周期都别收回，
+    /// 不然播到一半文件就读不到了（尤其是「文件」里那份在 iCloud 上的）。
+    @State private var externalScope: URL?
+
+    init() {
+        // 「只留本地」的联网闸门先装上：这是个 URLProtocol，装晚了
+        // 那些静态会话（封面、图床、115）已经建好，就漏了。
+        LocalOnlyMode.bootstrap()
+        // v272 把画质增强默认写成「中档」，导致每片起播就挂滤镜、全部有声无画。
+        // 这一版把默认改回「关」，老机器上被写进去的 2 也一并归零，跑一次就够。
+        KernelSettings.migrateEnhanceDefaultIfNeeded()
+        // 冷启动第一件事：把本机那份 115 登录态读进内存，顺手把缺的备份补齐。
+        // 纯本地、几十毫秒，不等网络、不等界面；
+        // 这样打开客户端的那一刻就已经是登录状态，播放页 / 115 页 / 挂载页谁都不用再摸磁盘。
+        Cloud115Session.shared.preload()
+        // 字幕库里那些「名字写着 zh、内容其实是英文」的老文件，开机挪到 en/ 去。
+        // 不挪的话它们会被当成中文字幕挂上来，看着就是「字幕全是英文」。
+        // 这件事要翻一遍目录，纯属维护活儿——放到后台队列去跑，别卡在启动那一下。
+        DispatchQueue.global(qos: .utility).async {
+            SubtitleStore.repairForeignSubtitlesIfNeeded()
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+
+                if security.unlocked {
+                    RootView()
+                } else {
+                    LockScreenView()
+                }
+
+                // 切后台 / 录屏时盖住，任务切换器和录屏里都看不到内容
+                if security.masking || security.recording {
+                    PrivacyCurtain(recording: security.recording)
+                        .transition(.opacity)
+                }
+
+                // 115 静默自动登录：看不见的内嵌页，登录态缺了自己补
+                Cloud115AutoLoginHost()
+
+                if let text = toast.text {
+                    VStack {
+                        Spacer()
+                        Text(text)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Theme.gold))
+                            .padding(.bottom, 40)
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+            .environmentObject(store)
+            .preferredColorScheme(.dark)
+            .task {
+                // 账号防护跨天清零（115 每天 3 次、JavDB / MissAV 各 6 次的自动重登额度）
+                AccountShield.shared.refresh()
+                // 打开客户端就该是登录状态：
+                // · 登录态在本机 → 顺手静默续一次（不阻塞任何界面，也不让你看见转圈）
+                // · 本机没有 → 立刻用包里那组账号自己登，不扫码、不输密码
+                // 这两件事都在后台跑，不串在界面启动前面。
+                Cloud115AutoLogin.shared.onLaunch()
+                // 上次是不是在设置页被系统收掉的？查一下留痕，写进账号防护日志里，
+                // 下次闪退的时候能拿这个判断到底是不是设置页的问题。
+                if let t = UserDefaults.standard.object(forKey: "nv.diag.settingsOpen") as? Double {
+                    UserDefaults.standard.removeObject(forKey: "nv.diag.settingsOpen")
+                    let d = Date(timeIntervalSince1970: t)
+                    let f = DateFormatter()
+                    f.dateFormat = "MM-dd HH:mm"
+                    AccountShield.shared.log("夜匣", "上次停在设置页时被系统终止（\(f.string(from: d))）", level: "warn")
+                }
+                // 登录态备份体检：缺哪份就从另外几份补回来（纯本地，几十毫秒）
+                DispatchQueue.global(qos: .utility).async {
+                    _ = Cloud115Session.shared.auditAndRepair()
+                }
+            }
+            .task {
+                // 片源站下线之后的一次性清理：那个源留在本机的账号池、会话、
+                // cookie、退避计数全抹掉。幂等，没东西可清就空转一次。
+                RetiredSourcePurge.run()
+            }
+            .task {
+                // 字幕库：十二小时以上没同步过就补一次（选了 115 字幕目录才动手）。
+                // 等 20 秒再跑，别跟启动那几件登录的事抢。
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                await KakaSubtitleLibrary.shared.syncIfStale()
+            }
+            .task {
+                // missav 那边同理：有记住的号就悄悄登一个，没会话就放着
+                await MissAVAuth.shared.autoLoginOnLaunch()
+            }
+            .task {
+                // 欧美 8 大厂周更：打开 App 时核一次，距上次满 1 天就真跑（v291 起每天看一眼）。
+                // 没到期就只去 115 把没下完的那批收割一下（下完的立刻进厂区）。
+                // 等 12 秒再动，别跟登录和片单抢那点网络；以前等 30 秒，急着看新片的人早退出了。
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                await StudioWeekly.shared.checkIfDue()
+            }
+            .onChange(of: security.unlocked) { ok in
+                // 开机停在锁屏上时也照样登；解锁那一刻再补一次，进主屏就已经是登录状态
+                if ok { Cloud115AutoLogin.shared.onForeground() }
+            }
+            .onChange(of: scenePhase) { phase in
+                switch phase {
+                case .active:
+                    // 每次回到前台补一次续期：用的次数越多，登录活得越久
+                    AccountShield.shared.refresh()
+                    Task { await Cloud115.shared.keepAlive() }
+                    Cloud115AutoLogin.shared.onForeground()
+                    // 顺手跟网盘对一遍：你刚在别处往 115 里丢进去的 LTX / Jasna 新片，
+                    // 回到 App 就能在专区里看到，不用等下次冷启动
+                    Task { @MainActor in
+                        await CloudLibrary.shared.quickSyncIfStale()
+                        if CloudLibrary.shared.lastAdded > 0 {
+                            ToastHub.shared.show("115 同步到 \(CloudLibrary.shared.lastAdded) 部新片")
+                        }
+                    }
+                    // 周更那批磁力任务：回前台顺手看一眼下完没，下完的直接进「欧美TVB」
+                    Task { await StudioWeekly.shared.harvest() }
+                case .background:
+                    // 退出 / 切走之前把最新登录态写回本机四处。
+                    // 115 在请求回包里续下来的 cookie 万一只落在内存，这一下就补进磁盘——
+                    // 下次打开（哪怕进程已经被系统收掉）还是登录状态。
+                    Cloud115Session.shared.persist()
+                    // 走开的时候把解出来的封面先放掉：反正这会儿没人看，
+                    // 留着只会让系统在后台把我们挤掉。回来滑到哪张再重新读，磁盘那份还在。
+                    ImageStore.shared.trimMemory()
+                default:
+                    break
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                // 系统真要把 App 关掉之前，再落一次盘
+                Cloud115Session.shared.persist()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                // 系统喊内存紧了：把解出来的封面先放掉，别等到被系统直接收掉（那就是闪退）
+                ImageStore.shared.trimMemory()
+                URLCache.shared.removeAllCachedResponses()
+            }
+            .animation(.easeInOut(duration: 0.15), value: security.masking)
+            .animation(.easeInOut(duration: 0.15), value: security.recording)
+            // 别的 App / 「文件」里点「用夜匣打开」：直接进播放页，用同一个 libmpv 内核
+            .onOpenURL { url in
+                openExternally(url)
+            }
+            .fullScreenCover(item: $openedLocal) { it in
+                PlayerScreen(item: it)
+                    .environmentObject(store)
+                    .environmentObject(security)
+            }
+        }
+    }
+
+    /// 「用夜匣打开」进来的视频：不复制进 App 目录（4K 一部几十 G，复制纯属白费），
+    /// 直接拿这个路径播。安全作用域留着不收回，不然播到一半就读不到文件了。
+    private func openExternally(_ url: URL) {
+        guard url.isFileURL else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        if scoped { externalScope = url }
+        guard let item = VideoItem(local: url) else {
+            ToastHub.shared.show("这个文件不是能播的视频")
+            return
+        }
+        openedLocal = item
+    }
+}
+
+/// 遮挡层
+struct PrivacyCurtain: View {
+    let recording: Bool
+
+    var body: some View {
+        ZStack {
+            Theme.bg
+            VStack(spacing: 14) {
+                Image(systemName: recording ? "record.circle" : "lock.shield.fill")
+                    .font(.system(size: 44, weight: .thin))
+                    .foregroundColor(Theme.gold.opacity(0.75))
+
+                Text(recording ? "检测到录屏 / 投屏" : "夜匣")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(Theme.text)
+
+                Text(recording ? "画面已隐藏，关掉录屏再继续" : "已锁屏")
+                    .font(.system(size: 13))
+                    .foregroundColor(Theme.dim)
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
