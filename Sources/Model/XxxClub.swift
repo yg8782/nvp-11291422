@@ -137,7 +137,9 @@ final class XxxClub: ObservableObject {
     /// 这一区默认只收 4K（用户的口径：只要 4K，别的不要）
     static var only4K: Bool {
         get {
-            if UserDefaults.standard.object(forKey: Key.only4K) == nil { return true }
+            // 默认关：8 大厂那条路自己就只留 4K；其他厂要看得到 1080，
+            // 同片多版本由 collapse 取最清晰的那一版。
+            if UserDefaults.standard.object(forKey: Key.only4K) == nil { return false }
             return UserDefaults.standard.bool(forKey: Key.only4K)
         }
         set {
@@ -154,15 +156,21 @@ final class XxxClub: ObservableObject {
     /// 全倒进片墙会变成「什么片都有」，开着一趟就只留认得出厂牌的那几部。
     static var onlyStudios: Bool {
         get {
-            // 默认不再只留 8 大厂：索引里 27 天的 4K 里，这 6 家只占 35 部，
-            // 一开就是「整面墙就那几张图」。想看大厂点一下 CHIP 就切，选择会记住。
-            if UserDefaults.standard.object(forKey: Key.onlyStudios) == nil { return false }
+            // 默认只看 8 大厂（用户口径）。索引里这 8 家的片是按厂名单独搜过、
+            // 抓全了 4K 的那一份，不再出现「整面墙只有几张」。
+            if UserDefaults.standard.object(forKey: Key.onlyStudios) == nil { return true }
             return UserDefaults.standard.bool(forKey: Key.onlyStudios)
         }
         set {
             UserDefaults.standard.set(newValue, forKey: Key.onlyStudios)
             XxxClub.shared.rebuildCards()
         }
+    }
+
+    /// 这条算不算 4K（老记录里 quality 可能写成 2160P / UHD）
+    static func is4K(_ r: Record) -> Bool {
+        let q = r.quality.uppercased()
+        return q.contains("4K") || q.contains("2160") || q == "UHD"
     }
 
     static func isBigStudio(_ name: String) -> Bool {
@@ -848,9 +856,16 @@ final class XxxClub: ObservableObject {
     static func makeCard(_ r: Record, filtered: Bool = true, hideLocal: Bool = true) -> VideoItem? {
         let studioName = Self.studioName(r)
         if filtered {
-            if only4K && r.quality == "1080P" { return nil }
-            // 用认出来的厂牌判，不用原始字段 —— 原始字段空了会把整家厂的新片全筛掉。
-            if onlyStudios && !isBigStudio(studioName) { return nil }
+            // 用户的口径：
+            //   · 8 大厂 —— 只要 4K（1080 的一律不上墙）
+            //   · 其他厂 —— 不限画质，但同一部片的多个版本里取最高画质那一版
+            //     （这一步在 collapse/better 里做：先比 4K、再比体积）
+            //   · 顶栏那颗「只收 4K」是额外的一道全局过滤，默认关
+            if onlyStudios {
+                if !isBigStudio(studioName) || !is4K(r) { return nil }
+            } else if only4K && !is4K(r) {
+                return nil
+            }
             // 已经在本地（「欧美TVB」区）下好、115 直链能播的，片墙不再给「点开就下」的卡：
             // 这部不需要再下一次了，去处由顶栏那条「本地已下载完成」统一交代。
             // 搜索态（filtered = false）也不过这道 —— 用户主动搜的片，得让他看见、
