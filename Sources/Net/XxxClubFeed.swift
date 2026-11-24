@@ -22,9 +22,17 @@ struct XxxClubFeedItem: Decodable {
     let page: String
     /// 站上什么时候上的（和老记录里的 date 分开：date 是发行日期）
     let added: String
+    /// Vixen Group 官网核过的系列（空 = 没核过，不进系列片区）
+    let series: String
+    /// 官网场景 id / 官网场景名
+    let vg: String
+    let vgTitle: String
+    /// 站上原来那张图（封面换成官网之后，想回看还能用）
+    let sitePoster: String
 
     enum CodingKeys: String, CodingKey {
         case infohash, title, magnet, poster, shots, quality, size, date, cast, page, added
+        case series, vg, vgTitle = "vgtitle", sitePoster = "site_poster"
     }
 
     init(from decoder: Decoder) throws {
@@ -40,6 +48,10 @@ struct XxxClubFeedItem: Decodable {
         cast = (try? c.decode([String].self, forKey: .cast)) ?? []
         page = (try? c.decode(String.self, forKey: .page)) ?? ""
         added = (try? c.decode(String.self, forKey: .added)) ?? ""
+        series = (try? c.decode(String.self, forKey: .series)) ?? ""
+        vg = (try? c.decode(String.self, forKey: .vg)) ?? ""
+        vgTitle = (try? c.decode(String.self, forKey: .vgTitle)) ?? ""
+        sitePoster = (try? c.decode(String.self, forKey: .sitePoster)) ?? ""
     }
 }
 

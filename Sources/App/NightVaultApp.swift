@@ -34,6 +34,12 @@ struct NightVaultApp: App {
         DispatchQueue.global(qos: .utility).async {
             SubtitleStore.repairForeignSubtitlesIfNeeded()
         }
+        // Vixen Group 官方总账：先读本机缓存（有的话立刻可用），再后台要最新那份。
+        // 片区（欧美TVB / 片墙的八个系列）只认这份里核过的真实场景，
+        // 所以这件事越早做完越好，但对启动不做阻塞。
+        Task.detached(priority: .utility) {
+            await VixenGroupCatalog.shared.loadIfNeeded()
+        }
     }
 
     var body: some Scene {

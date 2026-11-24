@@ -129,12 +129,23 @@ struct VideoItem: Identifiable, Hashable {
     var strictStudio: String { studioLookup(allowTags: false) }
 
     private func studioLookup(allowTags: Bool) -> String {
-        // 只认片名 / 文件名**开头**那一段（跟 XXXClub 片墙上的认厂口径是同一套）。
-        //
-        // 以前这里是把「片名 + 文件名 + 番号」整串拿去 contains，演员名和片名里的
-        // 普通单词全被当成厂牌：`LegalPorno … Kate Vixen`（演员叫 Kate Vixen）算进 Vixen、
-        // `GlowingDesire … Harder Faster Deeper` 算进 Deeper。
-        // 「欧美TVB」那格只认 strictStudio，于是点某个图标出来的不一定是这家的片。
+        // ① 官网核过（Vixen Group 官方总账里真有这一场）：最硬，直接用它的系列名。
+        //    这八个是**系列**不是厂商，一条片算不算这个系列，只有官网说得准。
+        if let s = vixenScene?.series, !s.isEmpty { return s }
+        if !allowTags {
+            // ② 「欧美TVB」这种严格口径：官网总账已经加载完、却没这一场 → 不算系列片。
+            //    以前这里退回「片名开头写着 Vixen 就算 Vixen」，上传的人随手一写就能混进来
+            //    （用户点出来的就是这个问题：Vixen 和 Deeper 里串进别家的片）。
+            //    总账还没加载完（冷启动第一眼）时，先按片名开头那段占位，加载完会重算。
+            if VixenGroupCatalog.shared.ready { return "" }
+            switch MagnetParse.studioLeading(title) {
+            case .some(let s): return s
+            case .none: break
+            }
+            return MagnetParse.studioLeading(fileName) ?? ""
+        }
+        // ③ 宽松口径（分组 / 标签那一路）保持原样：只看「是不是欧美片」，
+        //    不能因为官网没收录就把整格弄空。
         switch MagnetParse.studioLeading(title) {
         case .some(let s): return s
         case .none: break
@@ -143,11 +154,22 @@ struct VideoItem: Identifiable, Hashable {
         case .some(let s): return s
         case .none: break
         }
-        // 开头没写厂牌：允许看标签的（老库迁移那批）再试一次，其余就当认不出。
-        guard allowTags else { return "" }
         let tagHay = label + " " + tags.joined(separator: " ")
         if case .some(let s) = MagnetParse.studioVerdict(tagHay) { return s }
         return ""
+    }
+
+    /// 这条片在 Vixen Group 官网上的那一场（对不上就是 nil）。
+    ///
+    /// 为什么本地库也要对官网：115 里那批片名是上传者自己写的，
+    /// 「片名写着 Vixen，其实是别家」这种情况真实存在。用户要的是点 Vixen
+    /// 只出 Vixen 系列，所以本地这片也得有官网这一场做背书。
+    var vixenScene: VGScene? {
+        let cat = VixenGroupCatalog.shared
+        guard cat.ready else { return nil }
+        if !title.isEmpty, let s = cat.match(title: title) { return s }
+        if !fileName.isEmpty, fileName != title, let s = cat.match(title: fileName) { return s }
+        return nil
     }
 
     /// 这条是不是欧美片。

@@ -656,7 +656,7 @@ struct RootView: View {
                                 if (store.category == .western || store.category == .eutvb
                                     || store.category == .eu4k),
                                    !store.studiosInLibrary.isEmpty {
-                                    FilterChip(title: store.category == .eutvb ? "全部厂商" : "全部大厂",
+                                    FilterChip(title: "全部系列",
                                                selected: store.studio.isEmpty) {
                                         store.studio = ""
                                     }

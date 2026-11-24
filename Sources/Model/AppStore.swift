@@ -185,7 +185,8 @@ final class AppStore: ObservableObject {
     private var weeklySub: AnyCancellable?
     /// XXXClub 片墙变动（那几格的封面是上那儿借的，缓存要跟着作废）
     private var xcSub: AnyCancellable?
-
+    /// Vixen Group 官方总账加载完 / 更新完（片区只认它，得重算一遍）
+    private var vgSub: AnyCancellable?
     /// 主库最近一次重算完的片单快照。
     ///
     /// 主库这个对象是 NightVaultApp 里 `@StateObject` 建出来的那一份，**没有单例**；
@@ -222,6 +223,14 @@ final class AppStore: ObservableObject {
                 self.coverURLNil.removeAll(keepingCapacity: true)
                 // 片墙上下完一条：它就成了能直接播的 115 直链，得并进主库
                 // （「欧美TVB」区），并进来的同时片墙那侧会把对应卡撤掉。
+        // 官网总账加载完：八个系列的归属、封面、发片日期全按它重算。
+        // 不重算的话，冷启动那一眼还是按片名开头猜的旧结果。
+        vgSub = NotificationCenter.default.publisher(for: VixenGroupCatalog.readyNote)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.coverURLCache.removeAll(keepingCapacity: true)
+                self.coverURLNil.removeAll(keepingCapacity: true)
                 self.scheduleRebuild(0.2)
                 self.objectWillChange.send()
             }
@@ -878,6 +887,11 @@ final class AppStore: ObservableObject {
     }
 
     private func computeCoverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
+        // Vixen Group 八个系列：封面用官网那张（用户要的「正规官图」）。
+        // 只认官网核过的场景，没核过的不硬凑 —— 凑一张别片的图比没图更糟。
+        if let scene = item.vixenScene, !scene.cover.isEmpty, let u = URL(string: scene.cover) {
+            return u
+        }
         if item.source == "local" {
             // 本地视频先认自己抽出来的那帧；没抽到（或文件被删了）就走公开站兜底
             // 注意：别在这里直接 fileExists —— 列表里每张卡每帧都会问一次，一千多张就是每帧上千次系统调用

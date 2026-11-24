@@ -1,0 +1,290 @@
+import Foundation
+
+/// Vixen Group 官方总账。
+///
+/// 为什么要有这一层：用户点出来一个根本性的问题 ——
+/// `Vixen / Deeper / Tushy / Tushy Raw / Blacked / Blacked Raw / Milfy / Wifey`
+/// **不是八家厂商，是一家 Vixen Group 旗下的八个系列**。
+/// 以前靠片名开头那段文字认「这一条属于哪一家」，只要上传的人把系列名写歪了、
+/// 或者拿别家的片改了个名字，就会混进这个系列的片区里。
+/// 「站上写着 Vixen」这件事本身不是证据。
+///
+/// 现在改成：拿官网（vixengroup 旗下八个系列站）的真实片单当底账。
+/// 一条片只有对得上官网某一场**真实场景**（系列 + 发片日期 + 演员/片名），
+/// 才算这个系列的人；封面也换成官网那张，日期用官网的发片日期。
+/// 对不上的不进片区 —— 宁可少一部，也不让别家的片挂在这个系列下面。
+///
+/// 数据在服务器上抓（`nv-vixengroup.json`），客户端只读 + 落盘缓存，断网用上次那份。
+struct VGScene: Decodable {
+    let id: String
+    let series: String
+    let date: String       // yyyy-MM-dd（官网的发片日期）
+    let title: String
+    let models: [String]
+    let cover: String
+
+    enum CodingKeys: String, CodingKey { case id, series, date, title, models, cover }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? ""
+        series = (try? c.decode(String.self, forKey: .series)) ?? ""
+        date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        models = (try? c.decode([String].self, forKey: .models)) ?? []
+        cover = (try? c.decode(String.self, forKey: .cover)) ?? ""
+    }
+}
+
+final class VixenGroupCatalog {
+
+    static let shared = VixenGroupCatalog()
+
+    /// 这八个是**系列**，不是厂商。整组只有一个厂商：Vixen Group。
+    static let seriesNames = ["Blacked", "Blacked Raw", "Tushy", "Tushy Raw",
+                              "Vixen", "Deeper", "Milfy", "Wifey"]
+
+    static let readyNote = Notification.Name("nv.vixenCatalogReady")
+
+    /// 官网那一份（缓存优先，进页面就能用）
+    private(set) var ready = false
+    private(set) var sceneCount = 0
+    private(set) var updated = ""
+
+    private struct Entry {
+        let scene: VGScene
+        let nt: String            // 片名规范化（只留字母数字）
+        let tokens: Set<String>   // 片名里长度 > 3 的词
+        let models: [String]      // 演员名规范化
+    }
+
+    private var entries: [Entry] = []
+    private var bySeries: [String: [Entry]] = [:]
+    private var bySeriesDate: [String: [Entry]] = [:]
+    private var byID: [String: VGScene] = [:]
+    private var cache: [String: VGScene?] = [:]
+    private let lock = NSLock()
+    private var loading = false
+
+    private init() {
+        if let (scenes, upd) = Self.loadCache() {
+            install(scenes, updated: upd)
+        }
+    }
+
+    // MARK: - 落盘
+
+    private static var cacheFile: URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        return dir.appendingPathComponent("nv-vixengroup.json")
+    }
+
+    private struct Envelope: Decodable {
+        let group: String?
+        let updated: String?
+        let scenes: [VGScene]
+
+        init(from decoder: Decoder) throws {
+            // 服务器给的是 {"group":…,"scenes":[…]}；裸数组也认
+            if let arr = try? decoder.singleValueContainer().decode([VGScene].self) {
+                scenes = arr; group = nil; updated = nil
+                return
+            }
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            scenes = (try? c.decode([VGScene].self, forKey: .scenes)) ?? []
+            group = try? c.decode(String.self, forKey: .group)
+            updated = try? c.decode(String.self, forKey: .updated)
+        }
+
+        enum CodingKeys: String, CodingKey { case group, updated, scenes }
+    }
+
+    private static func loadCache() -> ([VGScene], String)? {
+        guard let f = cacheFile, let d = try? Data(contentsOf: f),
+              let env = try? JSONDecoder().decode(Envelope.self, from: d),
+              !env.scenes.isEmpty else { return nil }
+        return (env.scenes, env.updated ?? "")
+    }
+
+    // MARK: - 取数
+
+    /// 进 App 调一次。有缓存先用着，再去服务器要最新那份。
+    func loadIfNeeded(force: Bool = false) async {
+        if ready && !force { return }
+        lock.lock()
+        if loading { lock.unlock(); return }
+        loading = true
+        lock.unlock()
+        defer { lock.lock(); loading = false; lock.unlock() }
+
+        let raw = SiteConfig.base("vixen.catalog")
+        guard let u = URL(string: raw), !raw.isEmpty else { return }
+        var req = URLRequest(url: u, timeoutInterval: 40)
+        req.cachePolicy = force ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode ?? 0 == 200, data.count > 1000 else { return }
+            let env = try JSONDecoder().decode(Envelope.self, from: data)
+            guard !env.scenes.isEmpty else { return }
+            if let f = Self.cacheFile { try? data.write(to: f, options: .atomic) }
+            install(env.scenes, updated: env.updated ?? "")
+            NotificationCenter.default.post(name: Self.readyNote, object: nil)
+        } catch {
+            // 网络不通就用缓存那份，别把已经有的一屏清空
+        }
+    }
+
+    private func install(_ scenes: [VGScene], updated: String) {
+        var list: [Entry] = []
+        list.reserveCapacity(scenes.count)
+        var bs: [String: [Entry]] = [:]
+        var bsd: [String: [Entry]] = [:]
+        var ids: [String: VGScene] = [:]
+        for s in scenes where !s.id.isEmpty && !s.series.isEmpty {
+            let e = Entry(scene: s,
+                          nt: Self.norm(s.title),
+                          tokens: Set(s.title.lowercased()
+                                        .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                                        .map(String.init)
+                                        .filter { $0.count > 3 }),
+                          models: s.models.map(Self.norm).filter { $0.count >= 4 })
+            list.append(e)
+            bs[s.series, default: []].append(e)
+            bsd[s.series + "|" + s.date, default: []].append(e)
+            ids[s.id] = s
+        }
+        lock.lock()
+        entries = list
+        bySeries = bs
+        bySeriesDate = bsd
+        byID = ids
+        cache.removeAll(keepingCapacity: true)
+        sceneCount = list.count
+        self.updated = updated
+        ready = !list.isEmpty
+        lock.unlock()
+    }
+
+    /// 按 id 取官方场景（有的记录只存了 id）
+    func scene(id: String) -> VGScene? {
+        lock.lock(); defer { lock.unlock() }
+        return byID[id]
+    }
+
+    // MARK: - 把一条片对到官网场景
+
+    /// 拿片名（或文件名）对官网。对不上就是 nil —— 对不上不代表这片的系列写错了，
+    /// 只代表「官网上没有这一场」，那种片不进系列片区。
+    func match(title raw: String) -> VGScene? {
+        let key = raw
+        if !key.isEmpty {
+            lock.lock()
+            if let cached = cache[key] { lock.unlock(); return cached }
+            lock.unlock()
+        }
+        let hit = compute(raw)
+        if !key.isEmpty {
+            lock.lock()
+            if cache.count > 4000 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = hit
+            lock.unlock()
+        }
+        return hit
+    }
+
+    private func compute(_ raw: String) -> VGScene? {
+        guard !raw.isEmpty else { return nil }
+        guard let series = Self.series(in: raw) else { return nil }
+        lock.lock()
+        let pool = bySeries[series] ?? []
+        let index = bySeriesDate
+        lock.unlock()
+        guard !pool.isEmpty else { return nil }
+
+        let nt = Self.norm(raw)
+        let tt = Set(raw.lowercased()
+                        .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                        .map(String.init)
+                        .filter { $0.count > 2 })
+        let day = MagnetParse.date(raw)
+
+        //  ① 先在发行日期附近找（±3 天；时区、上传时间差一两天是常事）
+        if !day.isEmpty, let d = Self.day(day) {
+            var cands: [Entry] = []
+            for k in -3...3 {
+                guard let dd = Calendar(identifier: .gregorian)
+                    .date(byAdding: .day, value: k, to: d) else { continue }
+                cands += index[series + "|" + Self.stamp(dd)] ?? []
+            }
+            if let best = Self.best(cands, nt: nt, tt: tt, day: day), best.0 >= 4 {
+                return best.1.scene
+            }
+        }
+
+        //  ② 日期对不上（站上写的日期和官网差得远、或者片子重命名过）：
+        //     退回整个系列里找，但必须撞到官网写的演员名，而且只能有一个最像的。
+        var scored: [(Int, Int, Entry)] = []
+        for e in pool {
+            let s = Self.score(e, nt: nt, tt: tt, day: day)
+            scored.append((s.0, s.1, e))
+        }
+        scored.sort { $0.0 > $1.0 }
+        guard let top = scored.first else { return nil }
+        let second = scored.count > 1 ? scored[1].0 : -1
+        if top.0 >= 5, top.1 >= 1, top.0 > second {
+            return top.2.scene
+        }
+        return nil
+    }
+
+    private static func best(_ cands: [Entry], nt: String, tt: Set<String>, day: String) -> (Int, Entry)? {
+        var best: (Int, Entry)?
+        for e in cands {
+            let s = score(e, nt: nt, tt: tt, day: day)
+            if best == nil || s.0 > best!.0 { best = (s.0, e) }
+        }
+        return best
+    }
+
+    /// (总分, 片名撞上的词数)
+    private static func score(_ e: Entry, nt: String, tt: Set<String>, day: String) -> (Int, Int) {
+        var sc = 0
+        for m in e.models where m.count >= 4 {
+            if nt.contains(m) { sc += 5 }
+        }
+        var hit = 0
+        for w in e.tokens where tt.contains(w) { hit += 1 }
+        sc += hit
+        if !day.isEmpty, e.scene.date == day { sc += 3 }
+        return (sc, hit)
+    }
+
+    // MARK: - 小工具
+
+    /// 片名开头那一段属于哪个系列（跟片墙的认厂口径同一套表）
+    static func series(in raw: String) -> String? {
+        if let s = MagnetParse.studioLeading(raw), !s.isEmpty { return s }
+        return nil
+    }
+
+    /// 规范化：只留小写字母数字
+    static func norm(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s.lowercased() where ch.isLetter || ch.isNumber { out.append(ch) }
+        return out
+    }
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    static func day(_ s: String) -> Date? { dayFormatter.date(from: s) }
+
+    static func stamp(_ d: Date) -> String { dayFormatter.string(from: d) }
+}

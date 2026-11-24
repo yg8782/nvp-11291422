@@ -172,7 +172,7 @@ struct XxxClubView: View {
                     XxxClub.only4K = only4K
                 }
 
-                FilterChip(title: onlyStudios ? "只看 8 大厂" : "所有厂牌", selected: onlyStudios) {
+                FilterChip(title: onlyStudios ? "只看 8 系列" : "所有厂商", selected: onlyStudios) {
                     onlyStudios.toggle()
                     XxxClub.onlyStudios = onlyStudios
                 }

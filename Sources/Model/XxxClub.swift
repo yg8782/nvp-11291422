@@ -114,6 +114,15 @@ final class XxxClub: ObservableObject {
         var submittedAt: Double
         var note: String
 
+        // MARK: - Vixen Group 官网核验
+        // 这八个名字是**系列**，不是厂商；整组只有一个厂商 Vixen Group。
+        // series 有值 = 这条对上了官网某一场真实场景，片区才认它。
+        var series: String? = nil
+        var vg: String? = nil
+        var vgTitle: String? = nil
+        /// 站上原来那张图（封面换官网之后留着回看）
+        var sitePoster: String? = nil
+
         var id: String { infohash }
         var done: Bool { status == 2 && !fileID.isEmpty }
         var people: [String] { cast ?? [] }
@@ -177,26 +186,27 @@ final class XxxClub: ObservableObject {
         !name.isEmpty && bigStudios.contains(name)
     }
 
-    /// 这条记录属于哪家厂。
+    /// 这条记录属于哪个系列。
     ///
-    /// 站上的种子名是 `厂牌 YY MM DD 片名 XXX 2160p`，厂牌永远在第一段。
-    /// 以前是「整串 contains」，演员名和片名里的普通词全被当成厂牌：
-    /// `LegalPorno … Kate Vixen`（演员叫 Kate Vixen）进了 Vixen，
-    /// `GlowingDesire … Harder Faster Deeper` 进了 Deeper，
-    /// `LoveHerFeet … Lick My Wifey Feet` 进了 Wifey —— 用户点开图标，
-    /// 看到的自然不是这家的片。
+    /// 口径（用户亲自纠正过的）：`Vixen / Deeper / Tushy / …` 这八个是
+    /// **Vixen Group 一家厂商旗下的八个系列**，不是八家厂。
+    /// 「站上写着 Vixen」不算证据 —— 上传的人随手写一个系列名太容易了。
     ///
-    /// 现在只认开头那一段（详见 `MagnetParse.studioLeading`）。
-    /// 开头没写厂牌的，只有在 `r.studio` 本身就是 8 大厂、且标题开头不是别家时才认。
+    /// 所以现在只认一种：`r.series` 有值，也就是这条按官网真实场景核过
+    /// （系列 + 发片日期 + 演员/片名全对得上，见 `VixenGroupCatalog`）。
+    /// 没核过的返回空，不进系列片区。
     static func studioName(_ r: Record) -> String {
-        if let v = MagnetParse.studioLeading(r.title) { return v }
-        let raw = r.studio.trimmingCharacters(in: .whitespaces)
-        guard bigStudios.contains(raw) else { return "" }
-        // 标题开头明明白白是别家（LegalPorno / XVideosRED…），就不认这个字段
-        let head = r.title.split(whereSeparator: { " ._-—–·[]()【】".contains($0) })
-            .prefix(2).joined(separator: "").lowercased()
-        if MagnetParse.foreignStudios.contains(where: { head.hasPrefix($0) }) { return "" }
-        return raw
+        if let s = r.series, !s.isEmpty, bigStudios.contains(s) { return s }
+        if VixenGroupCatalog.shared.ready { return "" }
+        // 官网总账还没加载完（冷启动第一眼）：先按片名开头那段占位，
+        // 加载完会重算并刷新，这一段只是不让页面空着。
+        return MagnetParse.studioLeading(r.title).flatMap { bigStudios.contains($0) ? $0 : nil } ?? ""
+    }
+
+    /// 这条是不是官网核过的系列片（片区只认这种）
+    static func isVerifiedSeries(_ r: Record) -> Bool {
+        guard let s = r.series, bigStudios.contains(s) else { return false }
+        return !(r.vg ?? "").isEmpty
     }
 
     static var lastFeed: Double {
@@ -252,6 +262,51 @@ final class XxxClub: ObservableObject {
         // 主库可能已经有数据了（从主屏切进来时），先对齐一次；
         // 主库还没加载完也没关系，它加载完会发 .nvLibraryChanged 再对齐。
         refreshLocalDone()
+
+        // 官网总账加载完（或更新完）：把片墙里的记录按官网重核一遍。
+        // 服务器索引带的那些不用重算，只补官方封面/日期；老缓存里没带的在这里补核。
+        vgSub = NotificationCenter.default.publisher(for: VixenGroupCatalog.readyNote)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyVixenGroupCatalog() }
+
+        // 总账是开机就加载的，可能比这个单例先就绪（缓存那份是同步读的）。
+        // 那就现在核一遍，别等下一次通知。
+        if VixenGroupCatalog.shared.ready { applyVixenGroupCatalog() }
+    }
+
+    private var vgSub: AnyCancellable?
+
+    /// 拿官网总账把片墙记录核一遍。
+    ///
+    /// 为什么要在客户端再核一次：索引是几天前抓的，可能还是老格式（没有 series 字段）；
+    /// 而且用户手上存着的记录更老。这里对不上的就保持「未核验」，
+    /// 于是它进不了系列片区 —— 这正是用户要的：宁可少一部，别串系列。
+    func applyVixenGroupCatalog() {
+        guard VixenGroupCatalog.shared.ready else { return }
+        var changed = false
+        for i in records.indices {
+            let r = records[i]
+            if let s = r.series, !s.isEmpty, let id = r.vg, !id.isEmpty {
+                guard let scene = VixenGroupCatalog.shared.scene(id: id) else { continue }
+                if !scene.date.isEmpty, records[i].date != scene.date {
+                    records[i].date = scene.date; changed = true
+                }
+                if !scene.cover.isEmpty, records[i].cover != scene.cover {
+                    if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
+                    records[i].cover = scene.cover; changed = true
+                }
+                continue
+            }
+            guard let scene = VixenGroupCatalog.shared.match(title: r.title) else { continue }
+            records[i].series = scene.series
+            records[i].vg = scene.id
+            records[i].vgTitle = scene.title
+            if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
+            if !scene.cover.isEmpty { records[i].cover = scene.cover }
+            if !scene.date.isEmpty { records[i].date = scene.date }
+            changed = true
+        }
+        if changed { save() }
     }
 
     private static func load() -> [Record] {
@@ -1334,14 +1389,30 @@ final class XxxClub: ObservableObject {
             // 被一路当成发行日期用：卡片上写着 26-11，片名里其实是 23 年的片。
             // 发行日期只有片名里有（`Blacked 23 05 12 …` / `XVideosRED 21 10 2026 …`），
             // 所以这里以片名为准；片名里抠不出来的才留索引那个日期兜底。
+            //
+            // 例外（343 起）：服务器在索引里带了 `series` / `vg` 的，那是按
+            // Vixen Group 官网核过的 —— 日期用官网的发片日期、封面用官网那张。
+            // 站上写错的日期（比如整批 Wifey 都写成 3 月 9 日）以官网为准。
             let issue = MagnetParse.date(it.title)
+            let verified = !it.series.isEmpty && !it.vg.isEmpty
             if var old = byHash[h] {
                 if old.cover.isEmpty { old.cover = it.poster }
                 if !imgs.isEmpty { old.imgs = imgs }
                 if old.quality.isEmpty { old.quality = q }
-                if old.studio.isEmpty { old.studio = MagnetParse.studio(it.title) }
-                // 老记录里存的可能是收录日期：一律用片名里的发行日期覆盖掉
-                if !issue.isEmpty { old.date = issue } else if old.date.isEmpty { old.date = it.date }
+                if old.studio.isEmpty { old.studio = MagnetParse.studioLeading(it.title) ?? "" }
+                if verified {
+                    old.series = it.series
+                    old.vg = it.vg
+                    old.vgTitle = it.vgTitle.isEmpty ? nil : it.vgTitle
+                    if !it.poster.isEmpty {
+                        if old.sitePoster == nil { old.sitePoster = old.cover }
+                        old.cover = it.poster
+                    }
+                    old.date = it.date
+                } else {
+                    // 老记录里存的可能是收录日期：一律用片名里的发行日期覆盖掉
+                    if !issue.isEmpty { old.date = issue } else if old.date.isEmpty { old.date = it.date }
+                }
                 if old.addedAt == nil, !it.added.isEmpty { old.addedAt = it.added }
                 if old.size.isEmpty { old.size = it.size }
                 if (old.cast ?? []).isEmpty, !it.cast.isEmpty { old.cast = it.cast }
@@ -1349,23 +1420,30 @@ final class XxxClub: ObservableObject {
                 if old.title.isEmpty { old.title = it.title }
                 byHash[h] = old
             } else {
-                byHash[h] = Record(infohash: h,
-                                   title: it.title,
-                                   magnet: it.magnet,
-                                   cover: it.poster,
-                                   imgs: imgs.isEmpty ? nil : imgs,
-                                   quality: q,
-                                   studio: MagnetParse.studio(it.title),
-                                   date: issue.isEmpty ? it.date : issue,
-                                   addedAt: it.added.isEmpty ? nil : it.added,
-                                   size: it.size,
-                                   page: it.page,
-                                   cast: it.cast.isEmpty ? nil : it.cast,
-                                   status: 0,
-                                   fileID: "",
-                                   wanted: false,
-                                   submittedAt: 0,
-                                   note: "")
+                var rec = Record(infohash: h,
+                                 title: it.title,
+                                 magnet: it.magnet,
+                                 cover: it.poster,
+                                 imgs: imgs.isEmpty ? nil : imgs,
+                                 quality: q,
+                                 studio: MagnetParse.studioLeading(it.title) ?? "",
+                                 date: verified ? it.date : (issue.isEmpty ? it.date : issue),
+                                 addedAt: it.added.isEmpty ? nil : it.added,
+                                 size: it.size,
+                                 page: it.page,
+                                 cast: it.cast.isEmpty ? nil : it.cast,
+                                 status: 0,
+                                 fileID: "",
+                                 wanted: false,
+                                 submittedAt: 0,
+                                 note: "")
+                if verified {
+                    rec.series = it.series
+                    rec.vg = it.vg
+                    rec.vgTitle = it.vgTitle.isEmpty ? nil : it.vgTitle
+                    rec.sitePoster = it.sitePoster.isEmpty ? nil : it.sitePoster
+                }
+                byHash[h] = rec
             }
         }
 
