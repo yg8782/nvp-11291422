@@ -81,7 +81,13 @@ enum NVLiteUI {
     private static let buildSteps = ["player-build", "player-body", "ui-build-start",
                                      "ui-l0", "l0-branch", "ui-build-done", "player-alive"]
 
-    static var on: Bool { UserDefaults.standard.bool(forKey: key) }
+    static var on: Bool {
+        // 338：没记录过就先上轻量版。337 那份 .ips 说明完整版还可能把主线程栈吃穿，
+        // 所以第一次进来先保证「能看片」，完整控制条由那颗金键手动升上去；
+        // 升上去撑过 8 秒会写 false，从那以后就一直是完整版。
+        if UserDefaults.standard.object(forKey: key) == nil { return true }
+        return UserDefaults.standard.bool(forKey: key)
+    }
     static func arm(_ on: Bool) { UserDefaults.standard.set(on, forKey: key) }
 
     /// 启动自检里调：上一次是被信号打死、而且停在造视图那一段 → 这一轮走轻量。

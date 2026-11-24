@@ -3094,27 +3094,10 @@ struct PlayerScreen: View {
                                    : "地址到手，直接建画面")
         let _ = NVTrace.markOnce("l0-lite-flag", liteUI ? "ui-lite" : "ui-full")
 
-        // 337：以前这一整页是一个 ZStack 里塞十几个 if，编译器给它拼出来的那一个类型
-        // 极深；运行时为了把这个类型「造」出来（instantiateConcreteTypeFromMangledName）
-        // 要递归解析它的名字，直接把主线程 1M 栈吃穿 —— 310 那份 .ips 写的就是这个：
-        // EXC_BAD_ACCESS / KERN_PROTECTION_FAILURE 落在 STACK GUARD，主线程栈溢出。
-        // 所以这版把树切成五块，每块自己擦成 AnyView，顶层只剩五个 AnyView，
-        // 谁都不许再是一个人扛几千层的大类型。
-        let treeView = ZStack {
-            Color.black.ignoresSafeArea()
+        // 338：整棵树的装配挪到 playerTree()（普通函数），这一层只剩一个 AnyView。
+        let treeView = playerTree()
 
-            if liteUI {
-                liteStage()
-            } else {
-                l0StageLayer()
-                l0ChromeLayer()
-                l0WebLayer()
-                l0PanelLayer()
-                l0ToastLayer()
-            }
-        }
-
-        // 335：到这儿说明这棵树的值建出来了（还没摆上屏）。这一笔能分开两种完全不同的病：
+        // 335：到这儿说明这棵树的值建出来了（还没摆上屏）。
         // 只有 ui-l0、没有这一笔 = 死在"建这棵树"的过程里；
         // 有这一笔、没有 ui-build-done = 树建出来了，死在摆上屏/布局那一步。
         let _ = NVTrace.markOnce("l0-end", "ui-l0-end")
@@ -3129,30 +3112,107 @@ struct PlayerScreen: View {
             }
     }
 
-    // MARK: - 337 分块（每块的类型各自擦掉，见 playContent 上面的说明）
-
-    /// 第 1 块：原生画面层 + 各种占位/报错分支。
-    private func l0StageLayer() -> AnyView {
-        AnyView(ZStack {
-            let _ = NVTrace.markOnce("chunk-stage", "ui-chunk-1")
-    // 没画面时整屏可点：点空白处就把控制条拉回来。
-    // 以前这种情况下画面层和手势层都没建，控制条一收，屏幕上就只剩一张报错卡，
-    // 点哪儿都没反应，只能杀进程才出得来（2026-11-24 实测）。
-    if blankStage {
-        Color.clear
-            .contentShape(Rectangle())
-            .onTapGesture { showControls() }
-            .ignoresSafeArea()
+    /// 好几层视图直接叠起来，不动 ViewBuilder。
+    ///
+    /// ⚠️ 为什么不用 `ZStack { a(); b(); c() }`（2026-11-25，真机 .ips 逼出来的）：
+    /// ViewBuilder 每多一个分支、多一个元素，编译器就给这一处拼出再深一层的类型
+    /// （`TupleView<...>` / `_ConditionalContent<...>` 一层套一层）。
+    /// 类型名深到一定程度，运行时为了把这个**匿名类型**造出来要走
+    /// `__swift_instantiateConcreteTypeFromMangledName` → `decodeMangledType`
+    /// 递归解析它的名字 —— 主线程那 1M 栈真能被吃穿。
+    /// 337 和 345 两份 .ips 都是这个死法，一字不差：
+    /// EXC_BAD_ACCESS / KERN_PROTECTION_FAILURE 落在 thread 0 的 STACK GUARD，
+    /// 栈顶几十帧全是 decodeMangledType ⇄ decodeGenericArgs，底下挂着 playContent。
+    ///
+    /// 换成「数组 + ForEach」以后，这一处的类型永远只有
+    /// `ZStack<ForEach<Range<Int>, Int, AnyView>>` 这一种，
+    /// 跟里面塞了几层、每层多复杂完全无关。
+    private struct NVLayerStack: View {
+        let layers: [AnyView]
+        var body: some View {
+            ZStack {
+                ForEach(layers.indices, id: \.self) { i in
+                    layers[i]
+                }
+            }
+        }
     }
 
-    // ⚠️ 同一时刻只许一条线路在跑：网页播放器（115 浏览器播 / missav 站内播）
-    // 一旦露脸，原生内核这一层直接不渲染 —— 视图一撤，内核就地 shutdown，
-    // 流断开、带宽归零。以前只是把网页叠在上面，底下内核还在接着拉，
-    // 结果同一部片两条线一起跑：双份带宽、还可能双份声音。
-    if let resolvedURL, !show115Web, !showWebFallback {
+    /// 播放页总装配：走普通 if，不进 ViewBuilder。
+    @inline(never)
+    private func playerTree() -> AnyView {
+        var parts: [AnyView] = [AnyView(Color.black.ignoresSafeArea())]
+        if liteUI {
+            parts.append(liteStage())
+        } else {
+            parts.append(l0StageLayer())
+            parts.append(l0ChromeLayer())
+            parts.append(l0WebLayer())
+            parts.append(l0PanelLayer())
+            parts.append(l0ToastLayer())
+        }
+        return AnyView(NVLayerStack(layers: parts))
+    }
+
+    // MARK: - 337 分块（每块的类型各自擦掉）+ 338 去嵌套（分支判断不进 ViewBuilder）
+
+    /// 第 1 块：原生画面层 + 各种占位/报错分支。
+    ///
+    /// ⚠️ 这一块以前是 `ZStack { if a { } else if b { } else if c { } … }`：
+    /// 七个分支 = 七层 `_ConditionalContent` 直接套起来，再加上修饰符（frame/padding/
+    /// background……）每一层又是一个 `ModifiedContent`，一个类型名就深得离谱。
+    /// 现在改成「普通函数 + 提前 return」：每条路自己 return 一个 AnyView，
+    /// 判断本身完全不产生 ViewBuilder 类型，谁也不套谁。
+    @inline(never)
+    private func l0StageLayer() -> AnyView {
+        var parts: [AnyView] = []
+        if blankStage { parts.append(stageBlankTap()) }
+        parts.append(stageMainLayer())
+        return AnyView(NVLayerStack(layers: parts).frame(maxWidth: .infinity, maxHeight: .infinity))
+    }
+
+    /// 没画面时整屏可点：点空白处就把控制条拉回来。
+    /// 以前这种情况下画面层和手势层都没建，控制条一收，屏幕上就只剩一张报错卡，
+    /// 点哪儿都没反应，只能杀进程才出得来（2026-11-24 实测）。
+    @inline(never)
+    private func stageBlankTap() -> AnyView {
+        AnyView(Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture { showControls() }
+            .ignoresSafeArea())
+    }
+
+    /// 画面这一层到底铺什么：一条一条判，判到哪条就 return 哪条。
+    @inline(never)
+    private func stageMainLayer() -> AnyView {
+        let _ = NVTrace.markOnce("chunk-stage", "ui-chunk-1")
+
+        // ⚠️ 同一时刻只许一条线路在跑：网页播放器（115 浏览器播 / missav 站内播）
+        // 一旦露脸，原生内核这一层直接不渲染 —— 视图一撤，内核就地 shutdown，
+        // 流断开、带宽归零。以前只是把网页叠在上面，底下内核还在接着拉，
+        // 结果同一部片两条线一起跑：双份带宽、还可能双份声音。
+        if let url = resolvedURL, !show115Web, !showWebFallback {
+            return stagePlayer(url)
+        }
+        // 网页播放器正在占屏幕：下面那几层（115 / missav 页面）自己会画，
+        // 这里什么都不铺，免得再叠一张「正在换源」的空状态盖到网页上。
+        if show115Web || showWebFallback { return AnyView(EmptyView()) }
+        if (renewable || isMissAV) && liveURL == nil && liveError == nil { return stageRenewing() }
+        if (renewable || isMissAV) && liveError != nil { return AnyView(liveErrorCard) }
+        if let embedURL { return stageEmbed(embedURL) }
+        if isCloudItem { return stageCloud() }
+        if chainBusy || chainStep > 0 { return stageChain() }
+        return stageNoSource()
+    }
+
+    /// 有地址：原生内核 + 手势层 + 跳转反馈 + 构建号角标 + 字幕进度行。
+    @inline(never)
+    private func stagePlayer(_ url: URL) -> AnyView {
         let _ = NVTrace.markOnce("surface-branch", "surface-branch",
-                                 resolvedURL.isFileURL ? "本地片" : "网络流")
-        MPVSurface(url: resolvedURL,
+                                 url.isFileURL ? "本地片" : "网络流")
+        var parts: [AnyView] = []
+
+        let surface = MPVSurface(url: url,
                    startAt: resumeAt > 1 ? resumeAt : (store.record(for: item)?.position ?? 0),
                    subtitleCandidates: localSubCandidates,
                    engine: engine,
@@ -3168,12 +3228,13 @@ struct PlayerScreen: View {
             // 不加这一条时，UIKit 那层会把落在画面上的点击吃掉，
             // 表现就是「点了/划了没反应、下方的进度条怎么都出不来」。
             .allowsHitTesting(false)
+        parts.append(AnyView(surface))
 
         // 335：手势层这一步以后建（见 .onAppear 里的 ui-l1）。
         // 它是这一页里最重的一块：双击、单击、上下滑、左右滑、边缘返回全挂在一起，
         // 一次性跟画面层同时建，就是 334 留痕里「ui-build-start 之后一秒无声」的那一下。
         if layerB {
-            PlaybackGestureLayer(engine: engine,
+            let gestures = PlaybackGestureLayer(engine: engine,
                                  onSingleTap: { toggleControls() },
                                  onGestureEnded: { showControls() },
                                  onEdgeSwipeBack: {
@@ -3181,95 +3242,103 @@ struct PlayerScreen: View {
                                  })
                 .ignoresSafeArea()
                 .onAppear { NVTrace.markOnce("l1-built", "gesture-built") }
+            parts.append(AnyView(gestures))
         }
-
 
         // 跳转反馈：拖完松手，这里写「跳到 12:34」+ 缓冲百分比，
         // 到位置了自己消失。以前松手后屏幕一动不动，看着就像拖不动。
-        if engine.state.seeking {
-            seekHUD
-        }
+        if engine.state.seeking { parts.append(AnyView(seekHUD)) }
+        // 起播几秒的构建号角标
+        if showBuildTag { parts.append(buildTagBadge()) }
+        // 字幕这条路在干嘛，屏幕上常显一行
+        if let stage = liveStage { parts.append(stageHUD(stage)) }
+        return AnyView(NVLayerStack(layers: parts))
+    }
 
-        // 起播几秒的构建号角标：截图发过来就能确认装的是哪一版，
-        // 不用再靠文案去猜（之前连着两轮都在拿旧版的图推新代码）。
-        if showBuildTag {
-            Text("夜匣 " + PlayerScreen.buildTag)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.62))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.black.opacity(0.5)))
-                .padding(.top, 10)
-                .padding(.leading, 16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .allowsHitTesting(false)
-                .transition(.opacity)
-        }
+    /// 起播几秒的构建号角标：截图发过来就能确认装的是哪一版，
+    /// 不用再靠文案去猜（之前连着两轮都在拿旧版的图推新代码）。
+    @inline(never)
+    private func buildTagBadge() -> AnyView {
+        AnyView(Text("夜匣 " + PlayerScreen.buildTag)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundColor(.white.opacity(0.62))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color.black.opacity(0.5)))
+            .padding(.top, 10)
+            .padding(.leading, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .allowsHitTesting(false)
+            .transition(.opacity))
+    }
 
-        // 字幕这条路在干嘛，屏幕上常显一行。
-        // 以前找字幕、认厂牌全靠面板里那一行小字，面板一收起屏幕上
-        // 就什么都没有——不出字也看不出卡在哪步（2026-11-22 实测：播到 53 秒
-        // 一条字幕都没有、一个提示也没有）。
-        if let stage = liveStage {
-            Text(stage)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.white.opacity(0.9))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color.black.opacity(0.55)))
-                .padding(.top, 34)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .allowsHitTesting(false)
-                .transition(.opacity)
-        }
-    } else if show115Web || showWebFallback {
-        // 网页播放器正在占屏幕：下面那几层（115 / missav 页面）自己会画，
-        // 这里什么都不铺，免得再叠一张「正在换源」的空状态盖到网页上。
-        EmptyView()
-    } else if (renewable || isMissAV) && liveURL == nil && liveError == nil {
-        EmptyStateView(icon: "arrow.triangle.2.circlepath",
+    /// 字幕这条路在干嘛，屏幕上常显一行。
+    /// 以前找字幕、认厂牌全靠面板里那一行小字，面板一收起屏幕上
+    /// 就什么都没有——不出字也看不出卡在哪步（2026-11-22 实测：播到 53 秒
+    /// 一条字幕都没有、一个提示也没有）。
+    @inline(never)
+    private func stageHUD(_ stage: String) -> AnyView {
+        AnyView(Text(stage)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(.white.opacity(0.9))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color.black.opacity(0.55)))
+            .padding(.top, 34)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .allowsHitTesting(false)
+            .transition(.opacity))
+    }
+
+    @inline(never)
+    private func stageRenewing() -> AnyView {
+        AnyView(EmptyStateView(icon: "arrow.triangle.2.circlepath",
                        title: isMissAV ? "正在从 missav 取播放地址" : "正在换最新播放地址",
                        detail: isMissAV
                          ? "回 missav 的片源页取这一条现用的清单，几秒就好；拿不到就换它的另一个域名。"
                          : "现去片源站换一条新签发的流，几秒就好。")
-            .task { await renewStream() }
-    } else if (renewable || isMissAV) && liveError != nil {
-        liveErrorCard
-    } else if let embedURL {
+            .task { await renewStream() })
+    }
+
+    @inline(never)
+    private func stageEmbed(_ url: URL) -> AnyView {
         if embedResolved == nil, embedResolving || !embedTried {
-            EmptyStateView(icon: "wand.and.stars",
+            return AnyView(EmptyStateView(icon: "wand.and.stars",
                            title: "正在解原站播放地址",
                            detail: "从原站页里挖真正的高清直链，几秒就好；挖不到就退回网页播。")
-                .task { await resolveEmbed() }
-        } else {
-            ZStack(alignment: .bottomLeading) {
-                WebEmbedView(url: mirrorURL ?? embedURL, subtitleCuesJSON: webSubCues)
-                    .ignoresSafeArea()
-                embedPill
+                .task { await resolveEmbed() })
+        }
+        let embedPane = ZStack(alignment: .bottomLeading) {
+            WebEmbedView(url: mirrorURL ?? url, subtitleCuesJSON: webSubCues)
+                .ignoresSafeArea()
+            embedPill
+        }
+        // 网页兜底一露面就去把原站那几台托管站捞出来，
+        // 「换服务器播」那颗按钮当场能用，不用等用户先点一次解链失败
+        .task {
+            if embedMirrors.isEmpty {
+                embedMirrors = await EmbedResolver.shared.playServers(page: url.absoluteString)
             }
-            // 网页兜底一露面就去把原站那几台托管站捞出来，
-            // 「换服务器播」那颗按钮当场能用，不用等用户先点一次解链失败
+        }
+        return AnyView(embedPane)
+    }
+
+    @inline(never)
+    private func stageCloud() -> AnyView {
+        if let cloudError { return AnyView(cloudErrorCard(cloudError)) }
+        return AnyView(EmptyStateView(icon: freeFirst ? "play.rectangle.on.rectangle" : "icloud",
+                       title: freeFirst ? "正在找免登录源" : "正在从 115 取播放地址",
+                       detail: freeZone
+                         ? "先在公开源里找同一部，找到就播，不用登 115。"
+                         : "取到了就自动开播。")
             .task {
-                if embedMirrors.isEmpty {
-                    embedMirrors = await EmbedResolver.shared.playServers(page: embedURL.absoluteString)
-                }
-            }
-        }
-    } else if isCloudItem {
-        if let cloudError {
-            cloudErrorCard(cloudError)
-        } else {
-            EmptyStateView(icon: freeFirst ? "play.rectangle.on.rectangle" : "icloud",
-                           title: freeFirst ? "正在找免登录源" : "正在从 115 取播放地址",
-                           detail: freeZone
-                             ? "先在公开源里找同一部，找到就播，不用登 115。"
-                             : "取到了就自动开播。")
-                .task {
-                    if cloudURL == nil, !show115Web { await resolveCloud() }
-                }
-        }
-    } else if chainBusy || chainStep > 0 {
-        EmptyStateView(icon: chainDone ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath",
+                if cloudURL == nil, !show115Web { await resolveCloud() }
+            })
+    }
+
+    @inline(never)
+    private func stageChain() -> AnyView {
+        AnyView(EmptyStateView(icon: chainDone ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath",
                        title: chainDone ? "这几家都没找到能播的" : "正在 115 → missav → 全网 找这部",
                        detail: chainNote.isEmpty
                          ? "站上这条源放不了：先按同一个番号去你 115 库里找，再去 missav，最后去全网免账号站抓（只认 1080 / 4K）。"
@@ -3280,9 +3349,12 @@ struct PlayerScreen: View {
                        action: chainDone ? { Task { await runFallbackChain(force: true) } } : nil)
             .task {
                 if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
-            }
-    } else {
-        EmptyStateView(icon: "exclamationmark.triangle",
+            })
+    }
+
+    @inline(never)
+    private func stageNoSource() -> AnyView {
+        AnyView(EmptyStateView(icon: "exclamationmark.triangle",
                        title: "这部没有可播的源",
                        detail: liveError ?? (westDirectOnly
                             ? "欧美区只走 115 直链，正在取这条片的直链…"
@@ -3291,9 +3363,7 @@ struct PlayerScreen: View {
                        secondaryAction: { fallbackActionTap() })
             .task {
                 if !chainBusy, !chainDone, chainStep < FallbackChain.levels { await runFallbackChain() }
-            }
-    }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+            })
     }
 
     /// 第 2 块：控制条 / 常驻返回键 / 底部细进度 / 缓冲圈 / 失败卡。
@@ -3501,47 +3571,38 @@ struct PlayerScreen: View {
     }
 
     /// 第 4 块：诊断 / 字幕 / 音轨 / 画质面板 + 色花堂那条横条。
+    /// 同样改成数组分层：五个面板各是一个独立 AnyView，不靠 ViewBuilder 的条件套娃。
     private func l0PanelLayer() -> AnyView {
-        AnyView(ZStack {
-            let _ = NVTrace.markOnce("chunk-panel", "ui-chunk-4")
-    if showDiagPanel {
-        diagPanel
+        let _ = NVTrace.markOnce("chunk-panel", "ui-chunk-4")
+        var parts: [AnyView] = []
+        if showDiagPanel { parts.append(AnyView(diagPanel)) }
+        if showSubPanel { parts.append(AnyView(subtitlePanel)) }
+        // 音轨面板：控制条上那颗「音轨」点开的就是它
+        if showAudioPanel { parts.append(AnyView(audioPanel)) }
+        // 画质面板：115 给了几档就列几档，另加一条原档
+        if showQualityPanel { parts.append(AnyView(qualityPanel)) }
+        if !shtBarText.isEmpty, !showSubPanel { parts.append(sehuaPanelBar()) }
+        return AnyView(NVLayerStack(layers: parts).frame(maxWidth: .infinity, maxHeight: .infinity))
     }
 
-    if showSubPanel {
-        subtitlePanel
-    }
-
-    // 音轨面板：控制条上那颗「音轨」点开的就是它
-    if showAudioPanel {
-        audioPanel
-    }
-
-    // 画质面板：115 给了几档就列几档，另加一条原档
-    if showQualityPanel {
-        qualityPanel
-    }
-
-    if !shtBarText.isEmpty, !showSubPanel {
-        VStack {
+    @inline(never)
+    private func sehuaPanelBar() -> AnyView {
+        AnyView(VStack {
             sehuaBar
                 .padding(.horizontal, 16)
                 .padding(.top, 60)
             Spacer(minLength: 0)
         }
-        .transition(.opacity)
-    }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+        .transition(.opacity))
     }
 
     /// 第 5 块：toast。
     private func l0ToastLayer() -> AnyView {
-        AnyView(ZStack {
-            let _ = NVTrace.markOnce("chunk-toast", "ui-chunk-5")
-    if let toast {
-        VStack {
+        let _ = NVTrace.markOnce("chunk-toast", "ui-chunk-5")
+        guard let text = toast else { return AnyView(EmptyView()) }
+        return AnyView(VStack {
             Spacer()
-            Text(toast)
+            Text(text)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.black)
                 .padding(.horizontal, 18)
@@ -3550,9 +3611,7 @@ struct PlayerScreen: View {
                 .padding(.bottom, 120)
             Spacer().frame(height: 0)
         }
-        .transition(.opacity)
-    }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity))
+        .transition(.opacity))
     }
 
     /// 轻量播放页（337 保底）：只有画面 + 底部细进度 + 返回键 + 一颗「载入完整控制条」。
