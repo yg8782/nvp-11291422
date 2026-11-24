@@ -1042,10 +1042,21 @@ struct RootView: View {
                     await store.reload()
                 }
             }
-            .onAppear { CoverStore.shared.claimAll(Array(visibleItems.prefix(80))) }
+            .onAppear {
+                CoverStore.shared.claimAll(Array(visibleItems.prefix(80)))
+                // 收藏页：一进来就自己把缺的封面 / 缺的卡片补一遍，
+                // 不用再让用户去点顶上那颗「联网补回来」
+                if store.section == .favorite {
+                    Task { await store.autoFillFavorites() }
+                }
+            }
             .onChange(of: store.listSignature) { _ in
                 // 以前这里是拿整份 id 数组去比，一千多条每次重绘都重算一遍
                 CoverStore.shared.claimAll(Array(visibleItems.prefix(120)))
+            }
+            .onChange(of: store.section) { now in
+                // 从主屏切到收藏页时 onAppear 不一定再走一遍：这条兜住
+                if now == .favorite { Task { await store.autoFillFavorites() } }
             }
         }
     }
@@ -1288,22 +1299,35 @@ struct CardCover: View {
     var maxPixel: Int = 560
     /// 框是横的（欧美区）：里面放竖版海报要居中，别裁。
     var wideFrame: Bool = false
+    /// 日本带番号那批：官方大图补到以后换成本机这张。
+    /// 只在这一格换，不牵动整屏的封面地址缓存。
+    @State private var vendor: URL?
+
+    private var shown: URL? { vendor ?? primary }
 
     var body: some View {
-        if let primary {
-            // 站上这张图挂了也去问一次兜底，跟以前一样；这一支不订阅补图信号，
-            // 所以大多数卡片滚动时一点额外开销都没有
-            //
+        if let url = shown {
+            // 站上这张图挂了也去问一次兜底，跟以前一样；
             // 卡片宽 170～330pt，用不着 800×1200 的原图：按 560px 解，一张 0.8MB 变 0.2MB。
             // 标题在封面下面，封面自己那层渐晕也去掉——一屏四十张卡，省的是四十次合成。
-            CoverImage(url: primary, corner: 12, fallback: item.displayTitle,
+            CoverImage(url: url, corner: 12, fallback: item.displayTitle,
                        vignette: false,
                        onPrimaryFail: { CoverStore.shared.claim(item) },
                        maxPixel: maxPixel,
                        tallFit: wideFrame)
+                .onAppear { pickVendor() }
+                .onReceive(CoverStore.shared.$rev) { _ in pickVendor() }
         } else {
             WaitingCover(item: item, maxPixel: maxPixel, wideFrame: wideFrame)
         }
+    }
+
+    /// 官方大图到了就换上来。没有就什么都不做，继续显示站上那张。
+    private func pickVendor() {
+        // 先查字典（便宜），有了才做番号判断；一千多张卡一起收信号时别每条都跑正则
+        guard let u = CoverStore.shared.officialCover(for: item),
+              CoverStore.prefersVendorPoster(item) else { return }
+        if u != vendor { vendor = u }
     }
 }
 

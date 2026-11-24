@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import CoreImage
 import CryptoKit
 
 /// 封面总仓：没图的自己去公开站找，找到就**下载下来装进客户端**，
@@ -82,6 +83,8 @@ final class CoverStore: ObservableObject {
         let codeSites: [String]
         /// 115 的 pickcode：站上没有、公开站也搜不到的条目，最后从视频里抓一帧
         let pickcode: String
+        /// 先去片商官网 / 公开站拿官方大图，拿不到再退回自家站那批
+        let vendorFirst: Bool
     }
 
     private var jobs: [Job] = []
@@ -198,7 +201,8 @@ final class CoverStore: ObservableObject {
                         codeSites: CoverStore.codeCoverURLs(
                             code: item.code.trimmingCharacters(in: .whitespacesAndNewlines),
                             title: item.displayTitle),
-                        pickcode: pc), at: 0)
+                        pickcode: pc,
+                        vendorFirst: CoverStore.prefersVendorPoster(item)), at: 0)
         pump()
     }
 
@@ -349,6 +353,54 @@ final class CoverStore: ObservableObject {
     // 4：站上封面统一换成 2:3（480×720）并补了占位卡，客户端里那批抽帧老图整批作废重取
     static let posterGen = 5
 
+    // MARK: - 官方竖版大图（封面参差 / 带水印 / 糊的那批）
+
+    /// 世代号变了就把「官方大图」那一批整批重取一次。
+    /// 只动日本带番号的条目，欧美那批仍走片墙借图，互不牵扯。
+    private let vendorGenKey = "nv.cover.vendorGen"
+    /// 1：第一版。把站上那批 360×540 / 拼图封面换成片商官网的大图。
+    static let vendorGen = 1
+
+    /// 这条该按「片商官网大图」取：日本片、认得出番号。
+    /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
+    static func prefersVendorPoster(_ it: VideoItem) -> Bool {
+        if it.source == "local" { return false }
+        if it.isWesternContent { return false }
+        let raw = it.code.isEmpty ? (CoverNet.strictCode(it.displayTitle) ?? "") : it.code
+        let code = CoverNet.normalizeCode(raw)
+        guard !code.isEmpty, !CoverNet.isJunkCode(code) else { return false }
+        return true
+    }
+
+    /// 已经装进客户端的官方大图（**不含**占位卡）。
+    /// 界面拿它把站上那张旧的顶掉；没有就返回 nil，照原来的路走。
+    func officialCover(for item: VideoItem) -> URL? {
+        let key = CoverStore.key(code: item.code, title: item.displayTitle)
+        guard !key.isEmpty, let name = hits[key], ready.contains(name) else { return nil }
+        return dir.appendingPathComponent(name)
+    }
+
+    /// 整批换成官方大图：只在世代号变了的那一次动手，之后不再重来。
+    ///
+    /// **不删旧图、不清 hits**：升级是「后台一张张换」，旧封面一直顶在屏幕上，
+    /// 新图下完同名覆盖、当场换过去。删了再补的话，用户装上新版会看到满屏空白，
+    /// 以为封面全丢了。
+    func refreshVendorPosters(_ list: [VideoItem]) {
+        let now = UserDefaults.standard.integer(forKey: vendorGenKey)
+        guard now < CoverStore.vendorGen else { return }
+        UserDefaults.standard.set(CoverStore.vendorGen, forKey: vendorGenKey)
+
+        let targets = list.filter { CoverStore.prefersVendorPoster($0) }
+        guard !targets.isEmpty else { return }
+        // 这一批以前失败过的（半小时冷却）也一起放开：换源了当然要重新问
+        for it in targets {
+            let k = CoverStore.key(code: it.code, title: it.displayTitle)
+            if !k.isEmpty { miss.removeValue(forKey: k) }
+        }
+        saveMiss()
+        for it in targets { claim(it, force: true) }
+    }
+
     /// 这条的封面该不该按官网海报来。
     /// 115 库整批 + 欧美片（封面在 /eu/、挂着欧美标签）。
     /// 日本那批本来走的就是 javdb/DMM 官方图，不动。
@@ -419,7 +471,8 @@ final class CoverStore: ObservableObject {
                                                      sites: job.sites,
                                                      dir: self?.dir,
                                                      codeSites: job.codeSites,
-                                                     pickcode: job.pickcode)
+                                                     pickcode: job.pickcode,
+                                                     vendorFirst: job.vendorFirst)
                 let saved = outcome.0
                 let how = outcome.1
 
@@ -698,6 +751,41 @@ private enum CoverNet {
     static let ua =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
+    // MARK: - 官方大图的熔断
+
+    /// 片商官网 / DMM 在国内不是每条线路都通。一条一超时的话，
+    /// 一千多部排下来就是几小时的空白，还会把自家站那批（本来就有图）堵在后面。
+    /// 所以：连着 8 次没拿到就当这一轮不通，安静 10 分钟再试。
+    /// 阈值不能太低——「这个番号 DMM 没有」和「线路不通」回的都是空，
+    /// 卡在 3 次的话，几部冷门片就能把整批打回站上的缩略图。
+    private static let vendorLock = NSLock()
+    private static var vendorFailStreak = 0
+    private static var vendorBlockUntil: Double = 0
+
+    static func vendorAllowed() -> Bool {
+        vendorLock.lock()
+        defer { vendorLock.unlock() }
+        return Date().timeIntervalSince1970 >= vendorBlockUntil
+    }
+
+    static func vendorOK() {
+        vendorLock.lock()
+        vendorFailStreak = 0
+        vendorBlockUntil = 0
+        vendorLock.unlock()
+    }
+
+    static func vendorFailed() {
+        vendorLock.lock()
+        vendorFailStreak += 1
+        if vendorFailStreak >= 8 {
+            // 10 分钟：够一次网络抽风过去，也不至于把这一批永远钉在旧图上
+            vendorBlockUntil = Date().timeIntervalSince1970 + 10 * 60
+            vendorFailStreak = 0
+        }
+        vendorLock.unlock()
+    }
+
     static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
@@ -713,8 +801,29 @@ private enum CoverNet {
     /// 返回 (文件名, 来自哪一级)；第二个值也当失败原因用，界面直接照抄。
     static func install(key: String, code: String, title: String,
                         sites: [String], dir: URL?, codeSites: [String] = [],
-                        pickcode: String = "") async -> (String?, String) {
+                        pickcode: String = "", vendorFirst: Bool = false) async -> (String?, String) {
         guard let dir else { return (nil, "存储目录不可用") }
+
+        // 第 0 优先（只有日本带番号的条目走这条）：片商官网 / DMM 的大图。
+        // 自家站那批是 360×540 的缩略图，大屏上看着就是糊；二手站转的还带着水印。
+        // 官网大图起步 800 宽，裁成 2:3 之后同一屏摆着才齐。
+        // 熔断由 CoverNet.vendorAllowed() 管：连不上就这一轮不再试，
+        // 别让一千多部每部都白等一次超时（那会把整个补图队列堵死）。
+        if vendorFirst, CoverNet.vendorAllowed() {
+            var got: String? = nil
+            if let remote = await resolve(code: code, title: title),
+               let url = URL(string: remote),
+               let data = await download(url), let img = UIImage(data: data),
+               img.size.width >= 480, img.size.height >= 270, !isBlank(img),
+               let name = save(img, key: key, dir: dir) {
+                got = name
+            }
+            if let name = got {
+                CoverNet.vendorOK()
+                return (name, "官网")
+            }
+            CoverNet.vendorFailed()
+        }
 
         // 第一优先：自家站上预先备好的官方封面。国内直连，没有墙也没有人机校验。
         // 以前这里有一条「连着问空一批就安静六小时」的保险，本意是别在空库上白跑；
@@ -738,7 +847,10 @@ private enum CoverNet {
         }
 
         // 第二优先：公开站现抓（fourhoi / DMM / missav / javtiful）
-        if let remote = await resolve(code: code, title: title),
+        // vendorFirst 的那批在第 0 步已经问过一次，这里不再重复（一次 resolve 好几个请求，
+        // 重复问等于把队列时间翻倍）
+        if !vendorFirst,
+           let remote = await resolve(code: code, title: title),
            let url = URL(string: remote),
            let data = await download(url), let img = UIImage(data: data),
            img.size.width >= 300, img.size.height >= 300, !isBlank(img),
@@ -811,7 +923,9 @@ private enum CoverNet {
     }
 
     static func save(_ img: UIImage, key: String, dir: URL) -> String? {
-        let resized = shrink(poster(img), maxWidth: 480)
+        // 480 → 600：iPad 上卡片能到 330pt，@2x 就是 660px，480 宽看着是糊的。
+        // 2:3 存成 600×900，一张约 90KB，一千多部也就百来兆，值。
+        let resized = shrink(poster(img), maxWidth: 600)
         guard let jpeg = resized.jpegData(compressionQuality: 0.8) else { return nil }
         let name = fileName(for: key)
         let dest = dir.appendingPathComponent(name)
@@ -836,17 +950,26 @@ private enum CoverNet {
         guard w > 0, h > 0 else { return img }
         let target: CGFloat = 2.0 / 3.0
 
-        // 横图：以前直接裁中间那一条，人脸常被裁掉半边。现在整张完整留着，
-        // 上下用同一张压暗垫底，出来还是标准的 2:3 竖版，卡片上对齐。
+        // 横图：以前是「黑底压暗 + 中间一条横图」，一屏里混着真竖版海报，
+        // 黑框横条特别扎眼——这就是「封面参差不齐」最直接的来源。
+        // 现在拿同一张图裁成 2:3 糊成底、压暗一点，再把原图整张摆中间：
+        // 还是完整的画面（人不会被裁掉），但跟竖版海报摆一起是齐的。
         if w / h > target + 0.06 {
             let outH = (w / target).rounded()
             let size = CGSize(width: w, height: outH)
             let fg = CGRect(x: 0, y: ((outH - h) / 2).rounded(), width: w, height: h)
             let fmt = UIGraphicsImageRendererFormat.default()
-            fmt.scale = img.scale
+            fmt.scale = 1
+            fmt.opaque = true
+            let bg = blurredBackground(img, size: size)
             return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
-                img.draw(in: CGRect(origin: .zero, size: size))
-                UIColor.black.withAlphaComponent(0.58).setFill()
+                if let bg {
+                    bg.draw(in: CGRect(origin: .zero, size: size))
+                } else {
+                    UIColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1).setFill()
+                    ctx.fill(CGRect(origin: .zero, size: size))
+                }
+                UIColor.black.withAlphaComponent(0.34).setFill()
                 ctx.fill(CGRect(origin: .zero, size: size))
                 img.draw(in: fg)
             }
@@ -866,6 +989,31 @@ private enum CoverNet {
                                                        height: box.height * img.scale))
         else { return img }
         return UIImage(cgImage: cg, scale: img.scale, orientation: img.imageOrientation)
+    }
+
+    /// 横图当竖版卡片的底：同图按 2:3 裁着铺满 → 高斯模糊。
+    /// 以前这块是纯黑，卡片上一眼就是「一条横图嵌在黑框里」；
+    /// 换成糊过的同一张图之后，整块还是这张片的气味，跟竖版海报摆一排也不跳。
+    private static let blurContext = CIContext(options: nil)
+
+    static func blurredBackground(_ img: UIImage, size: CGSize) -> UIImage? {
+        let w = img.size.width, h = img.size.height
+        guard w > 0, h > 0, size.width > 0, size.height > 0 else { return nil }
+        let scale = max(size.width / w, size.height / h)
+        let drawSize = CGSize(width: w * scale, height: h * scale)
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1
+        fmt.opaque = true
+        let filled = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+            img.draw(in: CGRect(x: (size.width - drawSize.width) / 2,
+                                y: (size.height - drawSize.height) / 2,
+                                width: drawSize.width, height: drawSize.height))
+        }
+        guard let ci = CIImage(image: filled) else { return filled }
+        let sigma = max(8, min(size.width, size.height) / 16)
+        let blurred = ci.clampedToExtent().applyingGaussianBlur(sigma: sigma)
+        guard let out = blurContext.createCGImage(blurred, from: ci.extent) else { return filled }
+        return UIImage(cgImage: out, scale: 1, orientation: .up)
     }
 
     /// 太大了占地方：横版 800 宽缩到 560，卡片上看着一样清楚，体积少一半多
@@ -889,7 +1037,7 @@ private enum CoverNet {
 
         let codes = codeCandidates(code: code, title: title)
 
-        // 官方海报第一优先：DMM 高清竖版（1032×1469，本来就是 2:3，卡片上最正）
+        // 官方海报第一优先：DMM 的 package 大图（实测 800×538，无水印、比站上 360 宽的缩略图清楚一截）
         for c in codes {
             for u in dmmURLs(c) {
                 if await usable(u, referer: nil) { return u.absoluteString }
@@ -1275,11 +1423,18 @@ private enum CoverNet {
         var out: [URL] = []
         var seen = Set<String>()
         for cid in cids where seen.insert(cid).inserted {
-            // 大竖版（1032×1469）走这个图床，小图那路只有 147×200，卡片上全是马赛克
-            if let u = URL(string: "https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/\(cid)/\(cid)ps.jpg") {
+            // 官方 package 大图（实测 200、800×538，无水印）。
+            // 以前这条写的是 `pics_dig/digital/video/<cid>ps.jpg`，那一路现在统一回 404，
+            // 等于 DMM 这条链一直在空转 —— 「封面糊、带二手站水印」就是它没接上。
+            if let u = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)pl.jpg") {
                 out.append(u)
             }
-            if let u = URL(string: "https://pics.dmm.co.jp/digital/video/\(cid)/\(cid)ps.jpg") {
+            // 数字版有的只挂在这条
+            if let u = URL(string: "https://pics.dmm.co.jp/digital/video/\(cid)/\(cid)pl.jpg") {
+                out.append(u)
+            }
+            // 最后兜一层小图（147×200），总比一块黑强
+            if let u = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)ps.jpg") {
                 out.append(u)
             }
         }

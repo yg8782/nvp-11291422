@@ -391,6 +391,9 @@ final class AppStore: ObservableObject {
         // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
         // 卡片上就永远是黑的/糊的
         CoverStore.shared.refreshOfficialPosters(coverScope)
+        // 日本带番号那批：站上是 360×540 的缩略图 / 二手站拼图，
+        // 换成片商官网的大图（只做一次，世代号记在本地，不会每次刷新都重来）
+        CoverStore.shared.refreshVendorPosters(coverScope)
         // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
         CoverStore.shared.purgeBlanksIfNeeded()
     }
@@ -755,6 +758,13 @@ final class AppStore: ObservableObject {
         // 片墙上没有这部（或者它也没图）就走下面的老路，不硬凑。
         if Self.wantsXxxClubCover(item), let borrowed = Self.xxxClubCover(item) {
             return borrowed
+        }
+        // 日本带番号的那批：官方大图到手就用本机这张（600×900、没水印），
+        // 站上那份 360×540 的缩略图 / 二手站拼图只在还没补到的时候顶一下。
+        // 补到以后不用重装、不用手动刷新，CoverStore 一发变更这里就换过来。
+        if CoverStore.prefersVendorPoster(item),
+           let vendor = CoverStore.shared.officialCover(for: item) {
+            return vendor
         }
         // 站上自带的封面优先，别拿外站图把 javdb 原图顶掉。
         // 自家站的相对路径（/eu/ /jdb/ /msv/ /cnph/）改从图床取：路径一模一样、只换域名。
@@ -1521,6 +1531,31 @@ final class AppStore: ObservableObject {
 
     /// 正在按哈希联网补卡片（按钮上要显示「找着…」）
     @Published var favFixing = false
+
+    /// 进收藏页自动补一次。以前全靠用户手点「联网补回来」，
+    /// 占位卡就那样一直摆着——没人会天天去点那颗按钮。
+    /// 节流 10 分钟，来回切页不会反复联网。
+    private let favAutoKey = "nv.fav.autoFill"
+    @Published private(set) var favAutoRunning = false
+
+    func autoFillFavorites() async {
+        let now = Date().timeIntervalSince1970
+        let last = UserDefaults.standard.double(forKey: favAutoKey)
+        guard now - last > 10 * 60 else { return }
+        guard !favorites.isEmpty || !favCards.isEmpty else { return }
+        UserDefaults.standard.set(now, forKey: favAutoKey)
+
+        // 一、封面：收藏里没图的那批（片墙 / 专区进来的卡、115 库条目）
+        //     直接排进补图队列，补到一张这一格就换一张。
+        CoverStore.shared.claimAll(favoriteItems())
+
+        // 二、卡片本身：只剩哈希、片名封面都没存下来的，
+        //     去站上按哈希找回来（一次最多 4 条，别让人对着转圈等）。
+        guard favMissingCount > 0, !favAutoRunning else { return }
+        favAutoRunning = true
+        defer { favAutoRunning = false }
+        _ = await refillFavorites()
+    }
 
     /// 补一条就行的那次：补一条少一条，不用等全补完。
     /// 收藏页顶上那条横幅点一下走这里。
