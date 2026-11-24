@@ -233,7 +233,7 @@ enum NVTrace {
         let fd = open(crashPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
         guard fd >= 0 else { return }
         line.withCString { p in
-            _ = write(fd, p, strlen(p))
+            _ = Darwin.write(fd, p, strlen(p))
         }
         fsync(fd)
         close(fd)
