@@ -1076,7 +1076,7 @@ enum SubtitleAuto {
             // 欧美片没番号：网盘搜索是按词全文匹配。
             // 以前是从 stem 里砍掉第一个词再取四个词，拼出来是「25 08 22 Sophia」——
             // 三个数字加半个人名，一条都搜不出来。现在只用纯字母词（人名/片名）。
-            let words = nameWords(matchStem.isEmpty ? stem : matchStem)
+            let words = nameWords(stem)
             if words.count >= 2 {
                 queries.append(words.suffix(2).joined(separator: " "))   // 女优名：Sophia Locke
             }

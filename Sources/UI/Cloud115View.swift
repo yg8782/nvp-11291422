@@ -1987,7 +1987,7 @@ struct CloudPlayerScreen: View {
                         if subQuery.isEmpty {
                             // 直接填 file.code 对欧美片是空的，填出来等于没填；
                             // 用专门的提示词：JAV 给番号，欧美片给「人名」这类能搜的词
-                            subQuery = SubtitleAuto.searchHint(name: file.name, code: file.code)
+                            subQuery = SubtitleAuto.searchHint(file.name, code: file.code)
                         }
                         showSubPanel = true
                         Task { await loadFolderSubs() }
@@ -2236,7 +2236,7 @@ struct CloudPlayerScreen: View {
                         if subQuery.isEmpty {
                             // 直接填 file.code 对欧美片是空的，填出来等于没填；
                             // 用专门的提示词：JAV 给番号，欧美片给「人名」这类能搜的词
-                            subQuery = SubtitleAuto.searchHint(name: file.name, code: file.code)
+                            subQuery = SubtitleAuto.searchHint(file.name, code: file.code)
                         }
                         showSubPanel = true
                         Task { await loadFolderSubs() }

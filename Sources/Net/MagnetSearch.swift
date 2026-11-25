@@ -1017,7 +1017,7 @@ final class MagnetCrawler {
           // 磁力到底有没有：有的站不写成 <a>，只在源码里留一串 magnet:?xt=urn:btih:
           // 列表页本来就不挂磁力，所以这一项只在详情页上才有意义
           var src='';try{src=String(document.documentElement.outerHTML||'')}catch(e){}
-          var sm=(src.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}/g)||[]).length;
+          var sm=(src.match(/magnet:\\?xt=urn:btih:[a-zA-Z0-9]{32,40}/g)||[]).length;
           var th=(src.match(/[a-fA-F0-9]{40}/g)||[]).length;
           return JSON.stringify([t,b.slice(0,150),n,m,g,h,sm,th]);
         })()
