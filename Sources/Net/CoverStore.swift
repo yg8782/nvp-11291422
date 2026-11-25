@@ -1509,18 +1509,20 @@ private enum CoverNet {
         var out: [URL] = []
         var seen = Set<String>()
         for cid in cids where seen.insert(cid).inserted {
-            // 官方 package 大图（实测 200、800×538，无水印）。
-            // 以前这条写的是 `pics_dig/digital/video/<cid>ps.jpg`，那一路现在统一回 404，
-            // 等于 DMM 这条链一直在空转 —— 「封面糊、带二手站水印」就是它没接上。
-            if let u = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)pl.jpg") {
-                out.append(u)
-            }
-            // 数字版有的只挂在这条
+            // 官方 package 大图（800×538，无水印）—— **digital 这条排第一**。
+            //
+            // 以前是 mono 那条排前面，而 `mono/movie/adult/<cid>pl.jpg` 对数字版片
+            // 只回一张 90×122 的占位灰图（2.7KB）。它不是 404、是真图，
+            // 所以「能用」这一关过得去，客户端把灰图当官图存了下来 ——
+            // 用户看到的「官网一张图都没上」有一半是这个。
             if let u = URL(string: "https://pics.dmm.co.jp/digital/video/\(cid)/\(cid)pl.jpg") {
                 out.append(u)
             }
+            if let u = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)pl.jpg") {
+                out.append(u)
+            }
             // 最后兜一层小图（147×200），总比一块黑强
-            if let u = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)ps.jpg") {
+            if let u = URL(string: "https://pics.dmm.co.jp/digital/video/\(cid)/\(cid)ps.jpg") {
                 out.append(u)
             }
         }
