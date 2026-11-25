@@ -988,6 +988,23 @@ final class MagnetCrawler {
     ///
     /// 只读页面自己写的东西，不猜：错误页会写着「error code: 520」，
     /// Cloudflare 挑战页写着「Just a moment」，停了域名的页会写「domain ... for sale」。
+    /// 当前页里第一条详情链接。
+    ///
+    /// 体检必须进一次详情页才数得到磁力：本站列表页上一条磁力都不挂，
+    /// 只在列表页数，永远显示「磁力 0」，看着像站废了，其实只是数错了地方。
+    private func firstDetailURL() async -> URL? {
+        let js = """
+        (function(){
+          var a=document.querySelector('a[href*="/torrents/details/"]')||document.querySelector('a[href*="details"]');
+          if(!a) return '';
+          try { return new URL(a.getAttribute('href'), location.href).href } catch(e){ return '' }
+        })()
+        """
+        guard let s = await jsString(js, timeout: 6), s.lowercased().hasPrefix("http"),
+              let u = URL(string: s) else { return nil }
+        return u
+    }
+
     private func snapshot(withLead: Bool = true) async -> String {
         let js = """
         (function(){
@@ -997,7 +1014,12 @@ final class MagnetCrawler {
           var m=document.querySelectorAll('a[href^="magnet:"]').length;
           var g=document.querySelectorAll('a[href*="details"],a[href*="torrent"],a[href*="/t/"],a[href$=".html"]').length;
           var h='';try{h=String(location.href||'')}catch(e){}
-          return JSON.stringify([t,b.slice(0,150),n,m,g,h]);
+          // 磁力到底有没有：有的站不写成 <a>，只在源码里留一串 magnet:?xt=urn:btih:
+          // 列表页本来就不挂磁力，所以这一项只在详情页上才有意义
+          var src='';try{src=String(document.documentElement.outerHTML||'')}catch(e){}
+          var sm=(src.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}/g)||[]).length;
+          var th=(src.match(/[a-fA-F0-9]{40}/g)||[]).length;
+          return JSON.stringify([t,b.slice(0,150),n,m,g,h,sm,th]);
         })()
         """
         guard let raw = await jsString(js, timeout: 8),
@@ -1011,6 +1033,7 @@ final class MagnetCrawler {
         let mags = (a.count > 3 ? ((a[3] as? NSNumber)?.intValue ?? 0) : 0)
         let loose = (a.count > 4 ? ((a[4] as? NSNumber)?.intValue ?? 0) : 0)
         let href = (a.count > 5 ? (a[5] as? String) ?? "" : "")
+        let srcMags = (a.count > 6 ? ((a[6] as? NSNumber)?.intValue ?? 0) : 0)
         var s = ""
         // 先报状态码：站挂了自己回 5xx 的时候，页面是空的，只有这一行说得清是谁的问题。
         if withLead {
@@ -1027,6 +1050,11 @@ final class MagnetCrawler {
             }
         }
         s += "标题「\(title.isEmpty ? "(空)" : String(title.prefix(40)))」· 详情链接 \(links) 条 · 磁力 \(mags) · 疑似条目 \(loose)"
+        // 列表页天生不挂磁力（本站的磁力在详情页里），所以「磁力 0」在列表页上是正常的，
+        // 不能当成「站上没有磁力」。详情页上再报一次，才是真正能判断的那一行。
+        if links == 0 && srcMags > 0 {
+            s += " · 源码里有 \(srcMags) 条磁力"
+        }
         // 实际停的地址和要的不一样（被领到别的站/别的页面），照实写出来
         if withLead, !href.isEmpty, let h = URL(string: href)?.host, let want = navHost,
            SiteChallenge.base(h) != SiteChallenge.base(want) {
@@ -1071,12 +1099,23 @@ final class MagnetCrawler {
         }
         say("读首页…")
         out.append("首页：" + (await snapshot()))
+        var detailProbed = false
         for path in paths.prefix(2) {
             guard Date() < deadline else { break }
             guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { continue }
             say("打开列表 \(path)…")
             if await load(url, timeout: step(18)) {
                 out.append("列表 \(path)：" + (await snapshot()))
+                // 列表页看着「磁力 0」是正常的：真磁力在详情页里。进一条看看，才说得清是不是站变了。
+                if !detailProbed, let d = await firstDetailURL(), Date() < deadline {
+                    detailProbed = true
+                    say("打开一条详情页…")
+                    if await load(d, timeout: step(18)) {
+                        out.append("详情页 \(d.path)：" + (await snapshot()))
+                    } else {
+                        out.append("详情页 \(d.path)：没打开（超时 / 被挡 / 那条片子被删了）")
+                    }
+                }
             } else {
                 // 没打开也别只留一句「没打开」：能读到什么就读什么出来
                 var line = "列表 \(path)：没打开"
