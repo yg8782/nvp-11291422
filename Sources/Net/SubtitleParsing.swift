@@ -6,6 +6,17 @@ import Compression
 /// 只做格式转换，不联网、不猜内容。
 enum SubtitleParsing {
 
+    /// 加密字幕包要用的密码。
+    ///
+    /// 有些站给的字幕是加了密的 zip（里面就一个 srt）。密码跟「站点配置 → 字幕包解压密码」走，
+    /// 换站换密码只改配置，不用重装。用户给的那个是 98t.la 那套。
+    static var archivePasswords: [String] {
+        var out = SiteConfig.values("subtitle.zipPassword")
+        out.append(contentsOf: ["98t.la@4YoZgmo79s", "www.98t.la@4YoZgmo79s"])
+        var seen = Set<String>()
+        return out.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     // MARK: - 字幕文本
 
     /// 二进制 -> SRT 文本。认 zip 包里的 srt/ass、认直接的 srt/ass，别的（rar 之类）一律不碰。
@@ -216,6 +227,8 @@ enum SubtitleParsing {
             guard p + 46 <= b.count, b[p] == 0x50, b[p + 1] == 0x4b,
                   b[p + 2] == 0x01, b[p + 3] == 0x02 else { break }
             let method = u16(p + 10)
+            let flag = u16(p + 8)
+            let crcField = u32(p + 16)
             let csize = u32(p + 20)
             let nlen = u16(p + 28)
             let elen = u16(p + 30)
@@ -236,9 +249,25 @@ enum SubtitleParsing {
             let start = lho + 30 + lnlen + lelen
             guard csize > 0, start + csize <= b.count else { continue }
             let comp = Data(b[start..<(start + csize)])
+            // 加了密的条目：flag bit0 置位，密文前面多 12 字节的校验头。
+            // 站上那套字幕包就是这么给的，密码从「站点配置 → 字幕包解压密码」取。
+            let encrypted = (flag & 0x01) != 0
+            var comps: [Data] = []
+            if encrypted {
+                let crcCheck: Int? = (flag & 0x08) == 0 ? crcField : nil
+                for pw in archivePasswords {
+                    if let plain = ZipCrypto.decrypt(comp, password: pw, crc32: crcCheck) { comps.append(plain) }
+                }
+            } else {
+                comps.append(comp)
+            }
             var raw: Data?
-            if method == 0 { raw = comp }
-            else if method == 8 { raw = inflate(comp) }
+            for c in comps {
+                if method == 0 { raw = c }
+                else if method == 8 { raw = inflate(c) }
+                if let d = raw, d.count > 100 { break }
+                raw = nil
+            }
             guard let d = raw, d.count > 100 else { continue }
             if isSRT { return d }
             if fallback == nil { fallback = d }
@@ -280,5 +309,59 @@ enum SubtitleParsing {
         guard i < bytes.count - 8 else { return nil }
         let body = Data(bytes[i..<(bytes.count - 8)])
         return inflate(body)
+    }
+}
+
+/// 传统 ZipCrypto（PKWARE 加密）解密。
+///
+/// 只做这一种：站上那套加密字幕包用的就是它（method 仍是 8 的 deflate，
+/// 只是前面套了一层自己滚的异或流）。AES 那种（method 99）不认，直接放弃。
+enum ZipCrypto {
+
+    private static let table: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) == 1 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+            }
+            t[i] = c
+        }
+        return t
+    }()
+
+    private static func update(_ k0: inout UInt32, _ k1: inout UInt32, _ k2: inout UInt32, _ byte: UInt8) {
+        k0 = table[Int((k0 ^ UInt32(byte)) & 0xff)] ^ (k0 >> 8)
+        k1 = (k1 &+ (k0 & 0xff)) &* 134775813 &+ 1
+        k2 = table[Int((k2 ^ (k1 >> 24)) & 0xff)] ^ (k2 >> 8)
+    }
+
+    private static func streamByte(_ k2: UInt32) -> UInt8 {
+        let temp = k2 | 2
+        return UInt8(((temp &* (temp ^ 1)) >> 8) & 0xff)
+    }
+
+    /// 解一条加密条目。密码不对（或不是这种加密）返回 nil。
+    /// `crc32` 给了就核校验头最后一个字节；没给（流式写入的 zip）只靠能不能解压来判。
+    static func decrypt(_ blob: Data, password: String, crc32: Int?) -> Data? {
+        guard !password.isEmpty, blob.count > 12 else { return nil }
+        var k0: UInt32 = 0x12345678
+        var k1: UInt32 = 0x23456789
+        var k2: UInt32 = 0x34567890
+        for c in [UInt8](password.utf8) { update(&k0, &k1, &k2, c) }
+        var out = [UInt8]()
+        out.reserveCapacity(blob.count)
+        for (i, c) in [UInt8](blob).enumerated() {
+            let b = c ^ streamByte(k2)
+            update(&k0, &k1, &k2, b)
+            out.append(b)
+            if i == 11, let crc = crc32 {
+                let want = UInt8((crc >> 24) & 0xff)
+                // 校验位不符就当密码不对，省得拿一堆乱码去 inflate
+                if b != want && b != 0x00 { return nil }
+            }
+        }
+        guard out.count > 12 else { return nil }
+        return Data(out[12...])
     }
 }

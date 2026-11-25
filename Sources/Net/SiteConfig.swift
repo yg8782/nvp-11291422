@@ -29,7 +29,7 @@ enum SiteConfig {
 
     /// 内置配置的版本。改这里任何一个默认值就加一档 ——
     /// 设置页「关于」那一行会跟着变，一眼看出手上这份是哪一代。
-    static let builtinVersion = "2026.11.25.3"
+    static let builtinVersion = "2026.11.25.4"
 
     static let catalog: [Item] = [
         Item(key: "xxxclub.hosts", title: "片墙 · XXXClub",
@@ -51,6 +51,9 @@ enum SiteConfig {
         Item(key: "sehuatang.host", title: "色花堂",
              note: "欧美片中字版那个站；登录态和抓取共用这一个地址",
              values: ["https://sehuatang.net"]),
+        Item(key: "subtitle.zipPassword", title: "字幕包解压密码",
+             note: "有些站给的字幕是加了密的压缩包，这里填密码，多个用逗号隔开；换站换密码只改这里",
+             values: ["www.98t.la@4YoZgmo79s", "98t.la@4YoZgmo79s"]),
         Item(key: "sehuatang.board", title: "色花堂 · 欧美中字版块",
              note: "版块路径，如 forum-36-1.html；空着就自己去首页认一块",
              values: []),

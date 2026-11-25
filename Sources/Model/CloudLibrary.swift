@@ -1560,6 +1560,7 @@ final class CloudLibrary {
                 "date": n.date,
                 "tags": tags,
                 "res": n.res,
+                "h": n.h,
                 "play": play,
                 "page": page,
                 "source": source,

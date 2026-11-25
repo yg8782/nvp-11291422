@@ -765,8 +765,12 @@ final class XxxClub: ObservableObject {
             for s in VixenGroupCatalog.shared.scenes(series: series, from: start, through: today) {
                 if s.up { continue }             // 官网标了还没发：预排，不是今天的片
                 if s.date > today { continue }    // 美国时间还没到这一天
-                if have.contains("id:" + s.id) { continue }
-                if have.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date) { continue }
+                let onWall = have.contains("id:" + s.id)
+                    || have.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date)
+                // 今天的这几场不管站上收没收都摆出来 —— 用户要看的就是「今天官网发没发」。
+                // 以前站上一收就整条藏掉，于是今天明明发了新片，这一排还是空的，
+                // 看着就像客户端停更。收了的卡片自己标「已在片墙」，没收的标「站上还没资源」。
+                if onWall && s.date != today { continue }
                 guard seen.insert(s.id).inserted else { continue }
                 out.append(s)
                 per += 1
@@ -774,6 +778,29 @@ final class XxxClub: ObservableObject {
             }
         }
         return out.sorted { $0.date > $1.date }
+    }
+
+    /// 这一场官网新片是不是已经在墙上了（收了的卡片标「已在片墙」，没收的标「站上还没资源」）。
+    func officialOnWall(_ s: VGScene) -> Bool {
+        let flat = MagnetParse.flatLower(s.series)
+        for r in records {
+            if let id = r.vg, id == s.id { return true }
+            if let rs = r.series, MagnetParse.flatLower(rs) == flat {
+                let d = String((r.date.isEmpty ? (r.addedAt ?? "") : r.date).prefix(10))
+                if d == s.date { return true }
+            }
+        }
+        return false
+    }
+
+    /// 今天（美国时间）官网一共发了几场 —— 状态条上写一句，别让人以为没更新。
+    var officialTodayCount: Int {
+        let today = VixenGroupCatalog.usTodayString()
+        var n = 0
+        for series in VixenGroupCatalog.seriesNames {
+            n += VixenGroupCatalog.shared.scenes(series: series, from: today, through: today).count
+        }
+        return n
     }
 
     /// 官网接下来那一场（美国时间还没到的）。

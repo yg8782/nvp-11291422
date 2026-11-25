@@ -1433,10 +1433,26 @@ final class AppStore: ObservableObject {
         // `it.date` 这个字段在好几条来源上装的根本不是发行日期：115 扫盘给的是入库那天、
         // 磁力站给的是「站上收录」那天。用户核过：卡片上写着 26 年 11 月，片子是 23 年的。
         // 片名里那个日期才是官网口径，所以它优先；片名里没有日期的，才用字段兜底。
+        // 八个系列(Vixen Group)的片再往前一步:片名里的日期也不算数,一律以官网为准。
+        // 用户点出来过:一场 2021-09-13 的 Deeper,重传的人把片名改写成 26 11 20,
+        // 于是被当成「今天刚发」排到这一区最上面,点开一看是五年前的片。
+        // 官网总账里那一场有真实发片日期,排序和显示都用它。
+        if isSeriesItem(it), let d = it.vixenScene?.date, dateKey(d) > 0 { return d }
         if let d = dateFromName(it.displayTitle) { return d }
         if let d = dateFromName(it.fileName) { return d }
         if !raw.isEmpty, dateKey(raw) > 0 { return raw }
         return raw
+    }
+
+    /// 这条是不是 Vixen Group 那八个系列的片。
+    /// 先看索引里带过来的核验结果(便宜),没有再看片名开头写得像不像 -- 只认开头,不扫全名,
+    /// 免得演员名、片名里的词又撞出假系列来(以前 Kate Vixen 被算成 Vixen 就是这个坑)。
+    private static func isSeriesItem(_ it: VideoItem) -> Bool {
+        if !it.vgHint.isEmpty || !it.seriesHint.isEmpty { return true }
+        for name in [it.displayTitle, it.fileName] where !name.isEmpty {
+            if let s = MagnetParse.studioLeading(name), XxxClub.bigStudios.contains(s) { return true }
+        }
+        return false
     }
 
     /// 欧美片名里常见三种写法，按可靠性从高到低认：

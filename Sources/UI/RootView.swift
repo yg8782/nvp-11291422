@@ -1145,7 +1145,8 @@ struct RootView: View {
     /// 等不到的这一两天，这一区看着就像停更。所以把官网总账里
     /// 官网最近两周发过的、站上还没搬的场次摆出来——官方封面、官方日期、官方演员，
     /// 日期一律按美国时间卡上限，官网预排的下一场不算「今天的新片」（用户点过这处）。
-    /// 卡片上写清「站上还没资源」，不冒充当可播的片。
+    /// 卡片上写清「站上还没资源」，不冒充当可播的片；今天官网发的那几场如果站上已经收了，
+    /// 照样摆出来（标签改成「已在片墙」）—— 不然今天明明发了新片，这一排还是空的。
     private var officialNewBar: some View {
         let scenes = club.officialNewScenes
         return Group {
@@ -1172,7 +1173,7 @@ struct RootView: View {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(Theme.gold)
-                        Text("官网新片（美国时间）· 站上还没资源 \(scenes.count) 部")
+                        Text(officialBarTitle(scenes))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(Theme.gold)
                         Spacer(minLength: 6)
@@ -1197,10 +1198,22 @@ struct RootView: View {
         }
     }
 
+    /// 顶上那句：站上还没收的有几部，今天官网发了几场。
+    private func officialBarTitle(_ scenes: [VGScene]) -> String {
+        let miss = scenes.filter { !club.officialOnWall($0) }.count
+        let today = club.officialTodayCount
+        if today > 0 {
+            return "官网新片（美国时间）· 今天发了 \(today) 场 · 站上还没资源 \(miss) 部"
+        }
+        return "官网新片（美国时间）· 站上还没资源 \(miss) 部"
+    }
+
     /// 没有新片时那一行：官网日期 + 下一场。
     private var officialBarStatus: String {
         let today = VixenGroupCatalog.usTodayString()
         var txt = "官网已同步到美国时间 \(today) · 没有站上还没收的场次"
+        let t = club.officialTodayCount
+        if t > 0 { txt = "官网已同步到美国时间 \(today) · 今天官网发了 \(t) 场，站上都收了" }
         if let n = club.officialNextScene {
             txt += " · 下一场 \(n.series) \(n.date)"
         }
@@ -1220,7 +1233,7 @@ struct RootView: View {
                            tallFit: true)
                     .frame(width: cw, height: ch)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                Text("站上还没资源")
+                Text(club.officialOnWall(s) ? "已在片墙" : "站上还没资源")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundColor(Theme.gold)
                     .padding(.horizontal, 5).padding(.vertical, 2)

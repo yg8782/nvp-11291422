@@ -34,6 +34,13 @@ struct VideoItem: Identifiable, Hashable {
     /// 官网 CDN 抽风时用它顶上 —— 以前只在有官网图时整张换掉，一挂就是一片黑卡。
     var siteCover: String = ""
 
+    /// 115 报回来的真实高度（像素）。0 = 不知道。
+    ///
+    /// 用户点出来过：「卡片写着 4K，点开片子是 1080」。原因是画质以前只看
+    /// res 字符串、4K 标签、目录名 —— 115 里有些片躺在「4K」目录下、上游也打了 4K 标，
+    /// 实际文件就是 1080。真高度在这儿，它说了算，谁标什么都不好使。
+    var pxH: Int = 0
+
     /// 这条片在官网核过的系列名 / 官网场景 id（片墙索引给的）。
     /// 片子自己说得出身份，就不用再去片名里猜 —— 猜错了用户点 Vixen 会串进别家的片。
     var seriesHint: String = ""
@@ -101,6 +108,8 @@ struct VideoItem: Identifiable, Hashable {
         // 上游又给它打了「4K」标 —— 以前只看片名，于是它带着 1080P 角标混进 4K 区。
         let r = res.uppercased()
         if r.contains("1080") || r.contains("720") || r.contains("480") { return false }
+        // 有真实分辨率就以它为准：115 报 1080 的，标签写 4K、躺在 4K 目录里也不算。
+        if pxH > 0 { return pxH >= 2000 }
         if qualityRank == 3 { return true }
         if tags.contains("4K") { return true }
         return playPath.lowercased().contains("/4k/")
@@ -289,6 +298,7 @@ struct VideoItem: Identifiable, Hashable {
         self.siteCover = (json["sitecover"] as? String) ?? ""
         self.seriesHint = (json["series"] as? String) ?? ""
         self.vgHint = (json["vg"] as? String) ?? ""
+        self.pxH = VideoItem.parseSize(json["h"])
     }
 
     private static func parseSize(_ raw: Any?) -> Int {

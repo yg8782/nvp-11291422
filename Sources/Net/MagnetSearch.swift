@@ -94,6 +94,7 @@ enum MagnetParse {
         ("vixenplus", "Vixen"),
         ("vixen", "Vixen"),
         ("deeper", "Deeper"),
+        ("milfty", "Milfy"),
         ("milfy", "Milfy"),
         ("wifey", "Wifey"),
     ]

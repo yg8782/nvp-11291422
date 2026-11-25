@@ -950,6 +950,9 @@ enum SubtitleAuto {
             var rank = 0
             if !stemLower.isEmpty, base == stemLower { rank += 100 }
             if !stemLower.isEmpty, base.hasPrefix(stemLower) { rank += 60 }
+            // 反过来也认：视频叫 `xxx.4K`、字幕叫 `xxx` —— 压制组常把画质后缀留在视频上，
+            // 字幕只写片名。以前只判「字幕名长于视频名」，这种就配不上，明明同目录也没挂。
+            if !stemLower.isEmpty, stemLower.hasPrefix(base), base.count >= 8 { rank += 55 }
             if !codeLower.isEmpty, base.contains(codeLower) { rank += 80 }
             if base.contains("zh") || base.contains("chs") || base.contains("chi")
                 || base.contains("cn") || base.contains("中文") || base.contains("简") {
