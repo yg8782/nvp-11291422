@@ -197,8 +197,8 @@ final class ImageStore {
         let cfg = URLSessionConfiguration.default
         // 18 秒对一张 30KB 的小图太长了：网络一抖，几十张卡各自挂半个小时，
         // 一屏就全空着等超时。10 秒取不回来基本就是取不回来了，早点失败早点让卡片走重试。
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 20
+        cfg.timeoutIntervalForRequest = 7
+        cfg.timeoutIntervalForResource = 14
         // 同一台图床最多开 6 条连接，多出来的排队，别自己把自己挤死
         cfg.httpMaximumConnectionsPerHost = 6
         // 缓存完全由自己管（内存 + 磁盘），系统那份不要参与，免得把坏响应固化住
@@ -365,8 +365,10 @@ final class ImageStore {
         }
         let n = (hostStrikes[host] ?? 0) + 1
         hostStrikes[host] = n
-        // 连续两张都连不上，就当成这台暂时不通，压 3 分钟；到点自动放回来重试
-        if n >= 2 { hostDead[host] = Date().addingTimeInterval(180) }
+        // 以前连续两张连不上就把整台图床压 3 分钟：滑得快的时候网络一抖，
+        // 两次就触发，然后整面墙 3 分钟一张图都出不来（用户看到的「99% 没封面」）。
+        // 现在要连错 6 次才压，而且只压 30 秒，任何一张成功立刻解除。
+        if n >= 6 { hostDead[host] = Date().addingTimeInterval(30) }
     }
 
     /// 取一张图：先按原地址取，不行再带一个一次性参数重试一次（绕开 CDN 上残留的坏缓存）；
@@ -428,7 +430,7 @@ final class ImageStore {
     private func probe(_ url: URL, maxPixel: Int = 0) async -> Probe {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 18
+        req.timeoutInterval = 8
         req.setValue("NightVault/2.0 (iPad)", forHTTPHeaderField: "User-Agent")
         req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         // 防盗链的站：带上站内 Referer 和登录 cookie，否则取回来的是验证页/占位图

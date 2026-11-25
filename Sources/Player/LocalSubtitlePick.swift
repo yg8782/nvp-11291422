@@ -31,8 +31,12 @@ enum LocalSubtitlePick {
 
     static func present(onPick: @escaping ([URL]) -> Void,
                         onCancel: (() -> Void)? = nil) {
+        // asCopy: true —— 让系统把选中的字幕复制到沙盒临时目录再交给我们。
+        // 以前是 asCopy: false，靠安全作用域去读原文件；网盘 / 文件 App 里那份
+        // 经常一授权就失败，表现就是「点开选择器，选完什么都没发生」。
         FilePickerPresenter.present(types: types,
                                     allowsMultiple: true,
+                                    asCopy: true,
                                     onPick: onPick,
                                     onCancel: onCancel)
     }

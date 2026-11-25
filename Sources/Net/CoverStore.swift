@@ -433,7 +433,12 @@ final class CoverStore: ObservableObject {
             if !k.isEmpty { miss.removeValue(forKey: k) }
         }
         saveMiss()
-        for it in targets { claim(it, force: true) }
+        // ⚠️ 这里以前是对整张片单一次性 claim(force:true)：
+        // 一千多条同时进队列，把取图的 5 条并发全吃光，
+        // 结果屏幕上几百张卡片一起空着等官方图（用户看到的「一整片没封面」），
+        // 官方站还经常慢/超时，一等就是好几分钟。
+        // 现在只把冷却清掉，交给卡片自己按需取（卡片渲染时会带 vendorFirst 去问官网）。
+        // 不抢并发，不堵别人。
     }
 
     /// 这条的封面该不该按官网海报来。
@@ -453,13 +458,13 @@ final class CoverStore: ObservableObject {
         UserDefaults.standard.set(CoverStore.posterGen, forKey: posterGenKey)
 
         var targets: [VideoItem] = []
-        var dead: [String] = []
-        for it in list where CoverStore.wantsOfficialPoster(it) {
-            targets.append(it)
-            let k = CoverStore.key(code: it.code, title: it.displayTitle)
-            if let name = hits[k] { dead.append(name) }
-        }
+        for it in list where CoverStore.wantsOfficialPoster(it) { targets.append(it) }
         guard !targets.isEmpty else { return }
+        // ⚠️ 这一段原来的做法是「先把老封面全删掉，再全力去拉官网大图」。
+        // 官方站一慢/一被挡，删掉的封面就再也补不回来 ——
+        // 欧美 TVB 合集 99% 没封面、本地视频那区 70% 没封面，就是这么来的。
+        // 现在的规矩：老封面一张都不删，新图取到了才 1:1 覆盖同名文件。
+        let dead: [String] = []
 
         let d = dir
         DispatchQueue.global(qos: .utility).async {
@@ -485,7 +490,8 @@ final class CoverStore: ObservableObject {
                 self.saveMiss()
                 self.saveSoft()
                 self.bumpRev()
-                for it in targets { self.claim(it, force: true) }
+                // 老封面仍然在，一律不删：只把「以前没找到」的冷却清掉，
+                // 让卡片按需重问一次官网（取到了才覆盖，取不到就继续用老图）。
             }
         }
     }
@@ -554,7 +560,7 @@ final class CoverStore: ObservableObject {
                 // 自家站上的图是我们的静态资源，不必留间隔；只有去公网站抓的时候
                 // 才慢一点，别把人家站点刷烦。
                 // 一千多部一次性换代时，这条决定是两分钟还是二十分钟。
-                let gap: UInt64 = (saved != nil && how == "站点") ? 40_000_000 : 360_000_000
+                let gap: UInt64 = (saved != nil && how == "站点") ? 120_000_000 : 360_000_000
                 try? await Task.sleep(nanoseconds: gap)
                 self.filling = self.active > 0 || !self.jobs.isEmpty
                 self.pump()
@@ -565,13 +571,34 @@ final class CoverStore: ObservableObject {
 
     // MARK: - 存
 
-    private func saveHits() {
-        if hits.count > maxHits {
-            let drop = Array(hits.keys.prefix(hits.count - maxHits))
-            for k in drop { hits.removeValue(forKey: k) }
-        }
-        if let d = try? JSONEncoder().encode(hits) {
-            UserDefaults.standard.set(d, forKey: hitsKey)
+    // [PERF] 以前每装好一张图就当场 JSON 编码整本 hits（几千条）再同步写 UserDefaults。
+    // 一屏十几张、一划几十张，等于每帧都在主线程做几千条的序列化 + 磁盘写 ——
+    // A10X 上就是用户说的「一划就卡死、像不动一样」。
+    // 现在改成：装图只记账，攒 1 秒合并成一次；编码和写盘都挪到后台队列。
+    private var savePending = false
+
+    private func saveHits() { scheduleSave() }
+
+    private func scheduleSave() {
+        if savePending { return }
+        savePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self else { return }
+            self.savePending = false
+            if self.hits.count > self.maxHits {
+                let drop = Array(self.hits.keys.prefix(self.hits.count - self.maxHits))
+                for k in drop { self.hits.removeValue(forKey: k) }
+            }
+            let snapshotHits = self.hits
+            let snapshotMiss = self.miss
+            DispatchQueue.global(qos: .utility).async {
+                if let d = try? JSONEncoder().encode(snapshotHits) {
+                    UserDefaults.standard.set(d, forKey: CoverStore.hitsKey)
+                }
+                if let d = try? JSONEncoder().encode(snapshotMiss) {
+                    UserDefaults.standard.set(d, forKey: CoverStore.missKey)
+                }
+            }
         }
     }
 
@@ -623,15 +650,7 @@ final class CoverStore: ObservableObject {
         }
     }
 
-    private func saveMiss() {
-        if miss.count > maxMiss {
-            let oldest = Array(miss.sorted { $0.value < $1.value }.prefix(miss.count - maxMiss))
-            for (k, _) in oldest { miss.removeValue(forKey: k) }
-        }
-        if let d = try? JSONEncoder().encode(miss) {
-            UserDefaults.standard.set(d, forKey: missKey)
-        }
-    }
+    private func saveMiss() { scheduleSave() }
 
     /// 番号解析结果缓存。key() 每次要跑五轮字符串替换 + 两条正则，
     /// 而列表里每张卡片每次重绘都会问一次「这条的封面在哪」——

@@ -6641,7 +6641,12 @@ struct PlayerScreen: View {
         if engine.state.embeddedChineseSub { return true }
         // 115 里的片：中字译本的文件名都写着中字 / 简中 / 内封，
         // 这种（含硬字幕、内核报不出字幕轨的那类）也不再自动挂外挂字幕
+        // ⚠️ 115 网页播放 / 网页兜底这条路上，我们看不到片内轨道，也挂不了外挂字幕，
+        // 以前只看文件名写着「中字」就直接返回「自带中字」——于是外面不找了，
+        // 屏幕上却一条字幕都没有（用户说的「字幕加载完了不显示」就是这一格）。
+        // 现在只有真正走本地内核、能点到轨道表的时候才认这条捷径。
         if item.source == "115" || show115Web || showWebFallback {
+            if show115Web || showWebFallback { return false }
             return EmbeddedSubProbe.titleSaysChineseSub(item.displayTitle)
         }
         return false

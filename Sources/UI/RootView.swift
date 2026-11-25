@@ -1123,7 +1123,7 @@ struct RootView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 18)
                                 .onAppear {
-                                    renderCap = min(renderCap + 150, visibleItems.count)
+                                    renderCap = min(renderCap + 90, visibleItems.count)
                                 }
                             }
                         }
@@ -1384,7 +1384,14 @@ struct VideoCard: View {
     /// - 欧美区 → 16:9 横框
     /// - 其余 → 2:3 竖框
     private var coverRatio: CGFloat {
-        fixedAspect ?? (coverWide ? 16.0 / 9.0 : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0))
+        if let fixedAspect { return fixedAspect }
+        if coverWide { return 16.0 / 9.0 }
+        // ⚠️ 以前这里是 item.officialCoverRatio：卡片按「这张图自己的高宽比」排，
+        // 官网大图 800×538、javdb 竖图 2:3、抽帧 16:9 全混在一屏，
+        // 一屏里卡片一高一矮，用户看到的就是「封面大小不一，跟原来一样」。
+        // 现在竖版卡片一律 2:3，图在框里居中裁（官网那张原图仍原样存着，
+        // 详情页看的是整张不裁）。
+        return 2.0 / 3.0
     }
 
     /// 官网横图（FANZA 800×538）：整张显示，一个像素都不裁。
@@ -1426,7 +1433,9 @@ struct VideoCard: View {
                     // 别的片照旧 2:3。官网主图是竖版但偏方，塞进 2:3 会被裁掉两边，
                     // 用户要的是「按官网的标准」——那就别裁、别变形。
                     CardCover(item: item, primary: coverURL,
-                              maxPixel: coverRatio > 1.2 ? 800 : (coverWide ? 760 : (item.officialCoverRatio == nil ? 560 : 760)),
+                              // 卡片实际宽度就两百来点，@2x 也就四百多像素。以前按 760 解，
+                   // 一屏十几张大图同时驻留内存，A10X 上光解码就能把滚动拖死。
+                   maxPixel: coverWide ? 640 : 420,
                               wideFrame: coverWide, fitWhole: coverFitWhole)
                         .aspectRatio(coverRatio, contentMode: .fit)
                         .allowsHitTesting(false)
@@ -1704,7 +1713,9 @@ private struct WaitingCover: View {
                    onPrimaryFail: { CoverStore.shared.claim(item) },
                    maxPixel: maxPixel,
                    tallFit: wideFrame,
-                   fitWhole: !wideFrame && (item.officialCoverRatio ?? 0) > 1.2)
+                   // 卡片框已经统一成 2:3，这里不再按单张图的自身比例“整张塞进去”，
+                   // 否则宽图会在框里留黑边、看着还是大小不一。整张不裁的看详情页。
+                   fitWhole: false)
             .onAppear { local = CoverStore.shared.cover(for: item) }
             .onReceive(CoverStore.shared.$rev) { _ in
                 let u = CoverStore.shared.cover(for: item)

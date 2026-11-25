@@ -96,9 +96,14 @@ enum FilePickerPresenter {
 
     private static var retained: [ObjectIdentifier: FilePickerBox] = [:]
 
-    static func makePicker(types: [UTType], allowsMultiple: Bool) -> UIDocumentPickerViewController {
-        let list = types.isEmpty ? [UTType.item] : types
-        let vc = UIDocumentPickerViewController(forOpeningContentTypes: list, asCopy: false)
+    static func makePicker(types: [UTType], allowsMultiple: Bool, asCopy: Bool = false) -> UIDocumentPickerViewController {
+        // ⚠️ 类型列表里只要有一条系统认不出来（比如某些网盘给的字幕扩展名），
+        // 那一份在选择器里就是灰的、右下角「打开」按不动 —— 用户说的就是这个。
+        // 这里始终把 .item（任意文件）和 .data 一起带上，保证没有灰文件。
+        var list = types.isEmpty ? [UTType.item] : types
+        if !list.contains(.item) { list.insert(.item, at: 0) }
+        if !list.contains(.data) { list.insert(.data, at: 0) }
+        let vc = UIDocumentPickerViewController(forOpeningContentTypes: list, asCopy: asCopy)
         vc.allowsMultipleSelection = allowsMultiple
         vc.shouldShowFileExtensions = true
         return vc
@@ -107,6 +112,7 @@ enum FilePickerPresenter {
     /// 不经过 SwiftUI 的 sheet，直接弹到最顶层控制器上。
     static func present(types: [UTType],
                         allowsMultiple: Bool = false,
+                        asCopy: Bool = false,
                         onPick: @escaping ([URL]) -> Void,
                         onCancel: (() -> Void)? = nil) {
         DispatchQueue.main.async {
@@ -114,7 +120,7 @@ enum FilePickerPresenter {
                 onCancel?()
                 return
             }
-            let vc = makePicker(types: types, allowsMultiple: allowsMultiple)
+            let vc = makePicker(types: types, allowsMultiple: allowsMultiple, asCopy: asCopy)
             let box = FilePickerBox(onPick: onPick, onCancel: onCancel)
             retained[ObjectIdentifier(vc)] = box
             vc.delegate = box
