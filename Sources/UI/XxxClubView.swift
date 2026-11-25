@@ -589,7 +589,7 @@ struct XxxClubView: View {
 
     private func localDoneRow(_ row: XxxClubLocalDone) -> some View {
         HStack(spacing: 12) {
-            CoverImage(url: URL(string: row.cover).map(CoverMirror.mapIfNeeded),
+            CoverImage(url: URL(string: row.cover).map { CoverMirror.mapIfNeeded($0) },
                        corner: 8,
                        fallback: row.title,
                        vignette: false,
@@ -775,7 +775,7 @@ struct XxxClubView: View {
                         actorFilter = actor.name
                     } label: {
                         VStack(spacing: 5) {
-                            CoverImage(url: URL(string: actor.cover).map(CoverMirror.mapIfNeeded),
+                            CoverImage(url: URL(string: actor.cover).map { CoverMirror.mapIfNeeded($0) },
                                        corner: 24,
                                        fallback: actor.name,
                                        vignette: false,

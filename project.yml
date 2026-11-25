@@ -47,6 +47,7 @@ targets:
       - path: Sources/Model/VaultSecurity.swift
       - path: Sources/Model/VideoItem.swift
       - path: Sources/Net/CoverDemandGate.swift
+      - path: Sources/Net/CoverMirror.swift
       - path: Sources/Net/CoverPlaceholder.swift
       - path: Sources/Net/CoverStore.swift
       - path: Sources/Net/EmbedResolver.swift
