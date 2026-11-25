@@ -1,0 +1,16 @@
+name: probe-runner
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  probe:
+    name: probe macos-13
+    runs-on: macos-13
+    timeout-minutes: 10
+    steps:
+      - name: hello
+        run: |
+          uname -a
+          xcodebuild -version || true
+          ls /Applications | grep -i xcode || true
