@@ -93,7 +93,8 @@ final class XxxClub: ObservableObject {
         /// 以前只存 cover 一张，所以片子的图永远是那一张；离线索引里一页能给四五张。
         var imgs: [String]? = nil
         /// "4K" / "1080P" / ""（站上 4K 分类给的就是 4K，标题不写也按 4K 算）
-        var quality: String        var studio: String
+        var quality: String
+        var studio: String
         /// yyyy-MM-dd（从片名里认的，认不出就是空）
         var date: String
         /// 站上什么时候上的（yyyy-MM-dd）。片墙按它排，才不会把「今天刚上的一部老片」埋掉。
