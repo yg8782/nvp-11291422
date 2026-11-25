@@ -200,7 +200,7 @@ final class CloudLibrary {
     /// 「2026欧美TVB4K合集」也吸了进去——那批普通欧美片整批挂到「欧美TVB中文合集」，
     /// 欧美TVB 区反倒少了几部。这里把误收的按目录名退回去，不用重扫网盘。
     private func fixEutvbPackOnce() {
-        let flag = "nv.115.eutvbPack.v2"
+        let flag = "nv.115.eutvbPack.v3"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
         UserDefaults.standard.set(true, forKey: flag)
         guard !nodes.isEmpty else { return }
@@ -600,7 +600,15 @@ final class CloudLibrary {
     /// 欧美TVB 区反倒少了几部（2026-11-25 实测）。
     nonisolated static func isEutvbPack(_ name: String) -> Bool {
         let s = name.lowercased().replacingOccurrences(of: " ", with: "")
-        guard s.contains("tvb") else { return false }
+        // 「TVB」除了那八家欧美厂，还是香港那家电视台：只写 tvb + 中字，
+        // 用户网盘里的港剧、电视剧合集全会被算进这一格（实测：一堆剧集混进来了）。
+        // 所以三样都得有：欧美 + tvb + 中文/中字。
+        guard s.contains("tvb"), s.contains("欧美") else { return false }
+        // 剧集类的目录一律不算：这一格只放欧美厂的片子
+        for bad in ["电视剧", "剧集", "连戏剧", "港剧", "粤语", "第一季", "第二季",
+                    "第三季", "s01", "s02", "e01", "e02", "全20集", "全集"] {
+            if s.contains(bad) { return false }
+        }
         // 周更下载目录名（「2026欧美TVB4K合集」）永远不算中文合集格，双保险
         let download = StudioWeekly.defaultFolderName
             .lowercased().replacingOccurrences(of: " ", with: "")
