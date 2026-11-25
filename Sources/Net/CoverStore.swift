@@ -484,13 +484,16 @@ final class CoverStore: ObservableObject {
         guard !list.isEmpty else { return }
         loadPortraitPending()
         guard !portraitPending.isEmpty else { return }
-        var map: [String: VideoItem] = [:]
-        map.reserveCapacity(portraitPending.count)
-        for it in list {
-            let k = CoverStore.key(code: it.code, title: it.displayTitle)
-            if !k.isEmpty { map[k] = it }
+        // 对照表建一次就够：三千多条每条算一遍 key 不便宜，而 applyMerged 会被调很多次
+        if portraitItems.isEmpty {
+            var map: [String: VideoItem] = [:]
+            map.reserveCapacity(portraitPending.count)
+            for it in list {
+                let k = CoverStore.key(code: it.code, title: it.displayTitle)
+                if !k.isEmpty { map[k] = it }
+            }
+            portraitItems = map
         }
-        portraitItems = map
         pumpPortraitPending()
     }
 
@@ -542,7 +545,8 @@ final class CoverStore: ObservableObject {
         portraitPending = keys
         savePortraitPending()
         saveMiss()
-        pumpPortraitPending()
+        // 先把 key→条目 的对照建好再开泵，否则第一批会因为查不到条目被白白跳过
+        resumePortrait(list)
         // 不在这里一次性塞两千多条：交给 pumpPortraitPending，一次 24 张，
         // 滚到哪儿哪儿先换好，剩下的下一拍继续。
     }
