@@ -113,6 +113,9 @@ final class XxxClub: ObservableObject {
         var wanted: Bool
         var submittedAt: Double
         var note: String
+        /// 115 那边这份文件被删了（本机这条「已下载完成」的旧账已经对不上了）。
+        /// 卡片上不再写「本地已下载完成」，改写成「115 里已删 · 点开重下」。
+        var deletedInCloud: Bool? = nil
 
         // MARK: - Vixen Group 官网核验
         // 这八个名字是**系列**，不是厂商；整组只有一个厂商 Vixen Group。
@@ -342,6 +345,7 @@ final class XxxClub: ObservableObject {
     private func persist() {
         let keep = records.filter {
             $0.status != 0 || $0.wanted || !$0.fileID.isEmpty || $0.submittedAt > 0
+                || $0.deletedInCloud == true
         }
         if let d = try? JSONEncoder().encode(keep) {
             UserDefaults.standard.set(d, forKey: Key.records)
@@ -1085,6 +1089,9 @@ final class XxxClub: ObservableObject {
             label = "没下成"
         } else if r.status == 1 {
             label = r.note.isEmpty ? "离线中" : r.note
+        } else if r.deletedInCloud == true {
+            // 上次下完过、后来在 115 里删了：别再说「已下载完成」，直说能重下
+            label = "115 里已删 · 点开重下"
         } else {
             label = "点开就下"
         }
@@ -1118,7 +1125,10 @@ final class XxxClub: ObservableObject {
         var h = item.id
         if h.hasPrefix("xc:") { h = String(h.dropFirst(3)) }
         let key = h.lowercased()
-        return records.first { $0.infohash.lowercased() == key }
+        if let r = records.first(where: { $0.infohash.lowercased() == key }) { return r }
+        // 可播的卡 id 是 115 的 pickcode，不是 infohash —— 以前这里按 hash 找，
+        // 「已下载完成」那些卡永远找不到记录（图集、点开前的核对都拿不到）。
+        return records.first { !$0.fileID.isEmpty && $0.fileID == item.id }
     }
 
     /// 这一部的全套图（封面 + 详情页截图）。没有截图时至少给封面一张。
@@ -2193,6 +2203,102 @@ final class XxxClub: ObservableObject {
         return added
     }
 
+    // MARK: - 「本地已下载完成」还作不作数
+
+    /// 这一轮去 115 问过、结论是「文件还在」的 pickcode 与时间（秒）。
+    /// 片墙上几百条记录，不能每刷新一次就全问一遍 —— 刚核过的半小时内不再问。
+    private static var aliveCheckedAt: [String: Double] = [:]
+    /// 正在核的那一批，别叠着跑
+    private var verifyingStale = false
+
+    /// 把「记录说已经下完、115 里其实已经删了」的那几条挑出来退回「没下过」。
+    ///
+    /// 为什么会走到这一步：`status == 2` 是当时下完留下的旧账，落本机以后不再变。
+    /// 用户后来在 115 里把片删了（腾空间），本机这条记录不会自己知道 ——
+    /// 卡片就一直挂着「本地已下载完成」，点开才发现文件没了（用户的原话：
+    /// 「这个片我都删除了怎么还提示本地下载已完成呢，正常不是应该提示点开离线下载吗」）。
+    ///
+    /// 判据两层，都不靠猜：
+    /// 1. 主库（「欧美TVB」区那份片单）里已经找不到这条 → 可疑；
+    /// 2. 拿着 pickcode 去问 115：亲口回「不存在 / 已删除」才算没了，退回 `status = 0`，
+    ///    卡片改回「点开就下」（顺带记一句「115 里已删」）。
+    ///    断网、掉登录、接口抽风一律不动 —— 宁可一时不刷新，也不能把还在的文件判死。
+    func verifyStaleDone(limit: Int = 20) async {
+        guard !verifyingStale, Cloud115.shared.isLoggedIn, Cloud115.wafRemaining <= 0 else { return }
+        // 片单还没对上过（冷启动第一下就是这种）：一张都对不上不代表文件都删了，
+        // 这时候去问只会把一整屏正正常常的卡问一遍，白跑还容易误判 —— 直接不核。
+        guard !Self.localByHash.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let suspects = records.filter { r in
+            guard r.done else { return false }
+            // 主库里就有：文件确实在，「已下载完成」没写错
+            if Self.isLocalDone(r) { return false }
+            if let t = Self.aliveCheckedAt[r.fileID], now - t < 1800 { return false }
+            return true
+        }
+        guard !suspects.isEmpty else { return }
+
+        verifyingStale = true
+        defer { verifyingStale = false }
+
+        var demoted = 0
+        var budget = max(1, limit)
+        for r in suspects {
+            guard budget > 0 else { break }
+            budget -= 1
+            let pc = r.fileID
+            let alive = await Cloud115.shared.filePresence(pickcode: pc)
+            // 等网络这段时间，这条记录可能已经被别的地方改过（重新下过、或者换了个 pickcode）
+            guard let i = records.firstIndex(where: { $0.infohash == r.infohash }),
+                  records[i].fileID == pc, records[i].status == 2 else { continue }
+            switch alive {
+            case .some(true):
+                Self.aliveCheckedAt[pc] = Date().timeIntervalSince1970
+            case .some(false):
+                Self.demote(&records[i], markDeleted: true)
+                Self.aliveCheckedAt.removeValue(forKey: pc)
+                demoted += 1
+            case .none:
+                // 问不出来：保持原样，下次进页面再问
+                continue
+            }
+        }
+
+        guard demoted > 0 else { return }
+        save()
+        NotificationCenter.default.post(name: .nvXxxClubChanged, object: nil)
+    }
+
+    /// 115 亲口说「这个文件没了」（播放时问出来的那一路）。
+    ///
+    /// 播放失败那边本来就会往主库的「已删」名单里记一条；片墙这份记录也得跟着退，
+    /// 否则卡片永远停在「本地已下载完成」，点一次报一次错。
+    func noteGoneInCloud(pickcode: String) {
+        let pc = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pc.isEmpty else { return }
+        var hit = false
+        for i in records.indices where records[i].fileID == pc && records[i].status == 2 {
+            Self.demote(&records[i], markDeleted: true)
+            hit = true
+        }
+        guard hit else { return }
+        Self.aliveCheckedAt.removeValue(forKey: pc)
+        save()
+        NotificationCenter.default.post(name: .nvXxxClubChanged, object: nil)
+    }
+
+    /// 一条记录退回「没下过」：清掉旧账，卡片改回「点开就下」。
+    /// 磁力链、片名、封面这些一个都不动 —— 下次点开还是同一部片。
+    private static func demote(_ r: inout Record, markDeleted: Bool) {
+        r.status = 0
+        r.fileID = ""
+        r.fname = nil
+        r.wanted = false
+        r.submittedAt = 0
+        r.note = ""
+        if markDeleted { r.deletedInCloud = true }
+    }
+
     // MARK: - 点播即离线
 
     enum Outcome {
@@ -2212,7 +2318,15 @@ final class XxxClub: ObservableObject {
             return .failed("这条不在片单里，先更新一次片单")
         }
         if records[i].done, let item = Self.card(records[i]) {
-            return .ready(item)
+            // 本机记的「下完了」可能是旧账：用户后来在 115 里把片删了。
+            // 点开之前问一句 115，亲口说文件没了就退回「没下过」，接着往下走重新提交
+            // （以前这里是直接 .ready，于是点开一路黑屏报错，回来卡片还写着「已下载完成」）。
+            if !Cloud115.shared.isLoggedIn { return .ready(item) }
+            if await Cloud115.shared.filePresence(pickcode: records[i].fileID) != false {
+                return .ready(item)
+            }
+            Self.demote(&records[i], markDeleted: true)
+            save()
         }
         guard Cloud115.shared.isLoggedIn else {
             return .failed("115 还没登录，先到设置里把网盘登上再来")
@@ -2335,6 +2449,7 @@ final class XxxClub: ObservableObject {
         records[idx].fileID = pc
         records[idx].status = 2
         records[idx].note = ""
+        records[idx].deletedInCloud = nil      // 重新下好了：上次「115 里已删」那句作废
         if let n = await Cloud115.shared.fileName(pickcode: pc), !n.isEmpty {
             records[idx].fname = n
         } else if (records[idx].fname ?? "").isEmpty {

@@ -101,6 +101,9 @@ struct XxxClubView: View {
             await club.harvest()
             // 收割完状态可能变了（刚下完一条），再对齐一次
             club.refreshLocalDone()
+            // 主库里已经找不到、本机却记着「已下载完成」的那几条：去 115 问一句还在不在，
+            // 在网盘里删掉的退回「点开就下」（不然卡片一辈子说已下载完成）
+            await club.verifyStaleDone()
         }
         // 有没下完的条目就每 15 秒问一次 115；下完了这条 task 自己停
         // 进页面先拿服务器那份片单索引：有缓存先上屏，超过 6 小时顺手更新。
@@ -1142,6 +1145,27 @@ struct XxxClubView: View {
     private func tap(_ item: VideoItem) {
         // 已经在 115 里 → 直接用现成的 115 播放链开播
         if item.source == "115" {
+            // 主库（「欧美TVB」区）里就有这份：直接开播，不为一张正常的卡多等一次请求。
+            // 主库里找不到（片墙上这张是「本机说下完了、片单里却没它」）→ 先问一句 115：
+            // 文件其实被删了就走重新下，别点开一路黑屏报错、回来还写着「已下载完成」。
+            if let r = club.record(for: item), !XxxClub.isLocalDone(r) {
+                guard busyHash == nil else { return }
+                busyHash = r.infohash
+                Task {
+                    let outcome = await club.request(infohash: r.infohash)
+                    busyHash = nil
+                    switch outcome {
+                    case .ready(let playable):
+                        playItem = playable
+                    case .queued(let note):
+                        ToastHub.shared.show("115 里那份已经删了，重新下 · \(note)")
+                    case .failed(let message):
+                        failHash = r.infohash
+                        failure = message
+                    }
+                }
+                return
+            }
             playItem = item
             return
         }

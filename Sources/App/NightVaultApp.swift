@@ -144,6 +144,9 @@ struct NightVaultApp: App {
                         if CloudLibrary.shared.lastAdded > 0 {
                             ToastHub.shared.show("115 同步到 \(CloudLibrary.shared.lastAdded) 部新片")
                         }
+                        // 顺手对一遍片墙上的「本地已下载完成」：你在 115 里删掉的片，
+                        // 卡片要退回「点开就下」，不能一直骗你说还在
+                        await XxxClub.shared.verifyStaleDone()
                     }
                     // 周更那批磁力任务：回前台顺手看一眼下完没，下完的直接进「欧美TVB」
                     Task { await StudioWeekly.shared.harvest() }

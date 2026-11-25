@@ -7571,6 +7571,10 @@ struct PlayerScreen: View {
                 if isGoneTalk(diag.message) {
                     CloudLibrary.shared.markGone(diagPick)
                     if !item.id.isEmpty { CloudLibrary.shared.markGone(item.id) }
+                    // 片墙那边也退一条：本机记着「已下载完成」的这条，文件已经没了，
+                    // 卡片得改回「115 里已删 · 点开重下」，不能再挂着已下载完成。
+                    let gonePick = diagPick
+                    Task { @MainActor in XxxClub.shared.noteGoneInCloud(pickcode: gonePick) }
                 }
                 // 欧美区：要的就是 115 直链这一条路。115 的签名 / 线路偶尔抽一下，
                 // 先清缓存重取一条（顺带重新对一次真文件）；

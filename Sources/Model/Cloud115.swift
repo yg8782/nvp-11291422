@@ -914,6 +914,28 @@ final class Cloud115: @unchecked Sendable {
         return !s("file_name").isEmpty || !s("n").isEmpty
     }
 
+    /// 这个 pickcode 在 115 里**还有没有**。
+    ///
+    /// 跟 `videoReady` 的区别是要点：那个是「能不能播」，网络一断、登录一掉它都会给 false，
+    /// 拿它去判断「用户是不是在网盘里把片删了」就会误杀 —— 断一次网，一整屏卡片全被判成没下过。
+    /// 这里只有 115 **亲口说**「不存在 / 已删除 / 没有找到」才返回 false；
+    /// 返回 nil 表示「问不出来」，调用方不许据此改任何状态。
+    func filePresence(pickcode: String) async -> Bool? {
+        let pc = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pc.isEmpty, let url = URL(string: "https://webapi.115.com/files/video"),
+              var req = try? request(url, query: ["pickcode": pc]) else { return nil }
+        req.timeoutInterval = 10
+        guard let (data, _) = try? await session.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let st = root["state"] as? Bool, st == false {
+            let msg = Cloud115.plain((root["error"] as? String) ?? (root["msg"] as? String) ?? "")
+            if msg.contains("不存在") || msg.contains("已删除") || msg.contains("没有找到") { return false }
+            // 掉登录、要验证、接口抽风：都不是「文件没了」，别判死
+            return nil
+        }
+        return true
+    }
+
     /// 用 get_info 问一句「这个 id 对应哪个 pickcode」。
     /// 115 的这个接口两种 id 都吃（`pickcode` / `file_id`），两种都试一遍。
     func fileInfoPickcode(id: String) async -> String? {
