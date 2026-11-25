@@ -146,6 +146,69 @@ final class AppStore: ObservableObject {
     /// 这一轮被名单挡掉的片子数（界面上显示「已隐藏 N 部」用）
     @Published private(set) var hiddenCardCount = 0
 
+    /// 现在到底有没有「移除过的片」。
+    ///
+    /// 片墙一屏几千张卡，每张都要问一句「这条被藏了吗」。一条都没藏过的人
+    /// （大多数）本来就不该付这份钱 —— 有了这个开关，整片墙那次过滤直接跳过。
+    var hasHiddenAny: Bool { !hiddenKeys.isEmpty || !CloudLibrary.shared.removed.isEmpty }
+
+    // MARK: - 每条的重活只算一次（切区不再重跑正则）
+    //
+    // 切一个区 = 整表过一遍：判「这算不算欧美片」（正则）、抠厂牌 / 日期（正则）、
+    // 算「藏没藏」（片名切词）。几千条 × 每次切区，A10X 上就是那「卡一阵」。
+    // 这里按 id 记住结果，条目内容真变了（stamp 不一样）才重算。
+
+    /// 判定结果的「内容指纹」：影响结果的那几个字段变了，缓存就作废。
+    private struct ItemStamp: Equatable {
+        let title: String
+        let file: String
+        let code: String
+        let studio: String
+        let hint: String
+        init(_ it: VideoItem) {
+            title = it.title
+            file = it.fileName
+            code = it.code
+            studio = it.studio
+            hint = it.vgHint + "|" + it.seriesHint
+        }
+    }
+
+    private var wLikeMemo: [String: (stamp: ItemStamp, value: Bool)] = [:]
+    private var wInfoMemo: [String: (stamp: ItemStamp, value: WesternScene.Info)] = [:]
+    private var dayKeyMemo: [String: (stamp: ItemStamp, value: Int)] = [:]
+    private var hideMemo: [String: (stamp: ItemStamp, hit: Bool)] = [:]
+
+    /// 这算不算欧美片（正则，贵）
+    private func westernLikeCached(_ it: VideoItem) -> Bool {
+        let s = ItemStamp(it)
+        if let m = wLikeMemo[it.id], m.stamp == s { return m.value }
+        let v = Self.westernLike(it)
+        if wLikeMemo.count > 40000 { wLikeMemo.removeAll(keepingCapacity: true) }
+        wLikeMemo[it.id] = (s, v)
+        return v
+    }
+
+    /// 片名里抠出来的厂牌 / 日期 / 词表（正则，贵）
+    private func westernInfoCached(_ it: VideoItem) -> WesternScene.Info {
+        let s = ItemStamp(it)
+        if let m = wInfoMemo[it.id], m.stamp == s { return m.value }
+        let v = WesternScene.info(it.displayTitle)
+        if wInfoMemo.count > 40000 { wInfoMemo.removeAll(keepingCapacity: true) }
+        wInfoMemo[it.id] = (s, v)
+        return v
+    }
+
+    /// 发行日期拍成 yyyymmdd（月份-日期那种还要问 Calendar，贵）
+    private func dayKey(_ it: VideoItem) -> Int {
+        let s = ItemStamp(it)
+        if let m = dayKeyMemo[it.id], m.stamp == s { return m.value }
+        let v = Self.dateKey(Self.releaseDate(it))
+        if dayKeyMemo.count > 40000 { dayKeyMemo.removeAll(keepingCapacity: true) }
+        dayKeyMemo[it.id] = (s, v)
+        return v
+    }
+
     /// 收藏的真正载体：一个 JSON 文件（Documents/nv-favorites.json）。
     ///
     /// 以前存在 UserDefaults 里，两处都很脆：
@@ -661,6 +724,7 @@ final class AppStore: ObservableObject {
         }
         guard added > 0 else { return }
         d.set(Array(hiddenKeys), forKey: hiddenKey)
+        hideMemo.removeAll(keepingCapacity: true)
         NVTrace.mark("hidden-migrated", "老清理名单 \(legacy.count) 部 · 认到 \(matched) 部 · 记下 \(added) 个键")
     }
 
@@ -699,7 +763,16 @@ final class AppStore: ObservableObject {
     /// 老面板（115 库 → 清理）现在还在用，它只记 id；不认这一份的话，
     /// 从那儿删掉的片在主屏 / 新片榜上照样出现 —— 「删了没删」有一半是这么来的。
     private func isHiddenEverywhere(_ item: VideoItem) -> Bool {
-        Self.isHidden(item, hidden: hiddenKeys, removed: CloudLibrary.shared.removed)
+        // 一条都没藏过（大多数人）：不用算，直接放行。片墙几千张卡，这一句省的是几万次切词。
+        if hiddenKeys.isEmpty && CloudLibrary.shared.removed.isEmpty { return false }
+        if CloudLibrary.shared.removed.contains(item.id) { return true }
+        guard !hiddenKeys.isEmpty else { return false }
+        let s = ItemStamp(item)
+        if let m = hideMemo[item.id], m.stamp == s { return m.hit }
+        let hit = Self.hideKeys(for: item).contains(where: { hiddenKeys.contains($0) })
+        if hideMemo.count > 40000 { hideMemo.removeAll(keepingCapacity: true) }
+        hideMemo[item.id] = (s, hit)
+        return hit
     }
 
     /// 同一套判定，但两份名单直接给进来。
@@ -722,6 +795,7 @@ final class AppStore: ObservableObject {
         guard !keys.isEmpty else { return 0 }
         for k in keys { hiddenKeys.insert(k) }
         UserDefaults.standard.set(Array(hiddenKeys), forKey: hiddenKey)
+        hideMemo.removeAll(keepingCapacity: true)
         rebuild()
         return 1
     }
@@ -731,6 +805,7 @@ final class AppStore: ObservableObject {
         guard !hiddenKeys.isEmpty else { return }
         hiddenKeys.removeAll()
         UserDefaults.standard.removeObject(forKey: hiddenKey)
+        hideMemo.removeAll(keepingCapacity: true)
         rebuild()
     }
 
@@ -1236,7 +1311,7 @@ final class AppStore: ObservableObject {
 
         // 卡卡欧美中文字幕：按发行/上架日期 新 → 旧，最新的顶在最左边
         if section == .home && category == .kakaSub {
-            list = Self.sortedNewerFirst(list)
+            list = sortedNewerFirst(list)
         }
 
         // 女优专区（Melissa / Jessi）：4K 排前面，其余按日期
@@ -1291,7 +1366,7 @@ final class AppStore: ObservableObject {
                 }
             } else {
                 // 选中了某一家（那就是这家厂商的专区）：按日期新→旧
-                list = Self.sortedNewerFirst(list)
+                list = sortedNewerFirst(list)
             }
         }
 
@@ -1395,8 +1470,8 @@ final class AppStore: ObservableObject {
         var groups: [String: [Int]] = [:]
         // 七大厂的片 + 115 里扫出来的欧美片（Brazzers / RickysRoom / 按日期命名那批）
         // 一起进去重；日本片有番号，走上面那条路就够了
-        for (i, it) in list.enumerated() where Self.westernLike(it) {
-            let info = WesternScene.info(it.displayTitle)
+        for (i, it) in list.enumerated() where westernLikeCached(it) {
+            let info = westernInfoCached(it)
             infos[i] = info
             // 桶 = 厂牌（认不出就用 studio，再不行用第一个实词）+ 发行日期，
             // 组里再靠词表判（没日期就只能靠片名逐词对上，绝不乱并）
@@ -1474,11 +1549,11 @@ final class AppStore: ObservableObject {
     /// 以前是把 dateKey 塞在比较器里现算——一次排序几万次比较，
     /// 每次都扫一遍日期字符串、四位日期还要问一次 Calendar（系统里最慢的调用之一）。
     /// 现在每条只算一次，之后比较全是整数。
-    private static func sortedNewerFirst(_ list: [VideoItem]) -> [VideoItem] {
+    private func sortedNewerFirst(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
         var keys: [String: Int] = [:]
         keys.reserveCapacity(list.count)
-        for it in list where keys[it.id] == nil { keys[it.id] = dateKey(releaseDate(it)) }
+        for it in list where keys[it.id] == nil { keys[it.id] = dayKey(it) }
         return list.sorted { a, b in
             let ka = keys[a.id] ?? 0
             let kb = keys[b.id] ?? 0

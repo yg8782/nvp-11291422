@@ -94,9 +94,12 @@ struct XxxClubView: View {
             Text((failure ?? "") + "\n\n（点「复制诊断」把原文发我，我照着调）")
         }
         .task {
-            // 先把「哪些已经在本地下好」对齐一遍，再决定片墙上放哪些卡
+            // 进来的顺序很要紧：**先读服务器那份片单索引**（本地那份 JSON，几百毫秒上屏），
+            // 只有索引也确实一条都没有，才去站上现场抓。
+            // 以前是先看 cards 空不空、空了直接抓站 —— 索引还在读的时候 cards 当然是空的，
+            // 于是每切进这一区都先跑一趟现场抓站，站又慢，就成了用户说的「切到这区卡很久」。
+            await club.refreshFeedIfStale()
             club.refreshLocalDone()
-            // 进来先有东西看：片墙空才去抓，别每切一次都重新抓
             if club.cards.isEmpty { await club.feed() }
             await club.harvest()
             // 收割完状态可能变了（刚下完一条），再对齐一次
@@ -106,9 +109,6 @@ struct XxxClubView: View {
             await club.verifyStaleDone()
         }
         // 有没下完的条目就每 15 秒问一次 115；下完了这条 task 自己停
-        // 进页面先拿服务器那份片单索引：有缓存先上屏，超过 6 小时顺手更新。
-        // 这一步不看站上脸色 —— 站挂了、被挡了，索引照样能搜。
-        .task { await club.refreshFeedIfStale() }
         .task(id: club.pendingCount) {
             guard club.pendingCount > 0 else { return }
             while !Task.isCancelled {
@@ -969,7 +969,9 @@ struct XxxClubView: View {
             list = list.filter { $0.studio == club.boardStudio }
         }
         // 用户在主屏「移除」过的片：墙上也不再挂（跟新片榜 / 各专区同一份名单）
-        list = list.filter { !store.isHiddenItem($0) }
+        // 一条都没移除过的人(大多数)直接跳过这趟:这面墙四千多张卡,
+        // 每张都算一次「藏没藏」,切进这区就是那阵卡。
+        if store.hasHiddenAny { list = list.filter { !store.isHiddenItem($0) } }
         return list
     }
 
@@ -1096,22 +1098,28 @@ struct XxxClubView: View {
         GeometryReader { geo in
             let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
             let gap = cover.gap
-            // 跟主屏其它区同一套卡片尺寸（2:3 竖框、同一列宽），
-            // 横版剧照在框里铺满，不再出现「这一区卡片比别人大一圈」
-            let columnWidth = cover.columnWidth
+            // 这一面墙全是欧美片：卡片按官网横版剧照的规格(1256×704 -> 16:9)摆，
+            // 一排按「中号」那一档算列数。以前这里跟日本区共用 2:3 竖框，
+            // 横图塞进竖框只能占一半，看着就是「图小一圈、大小还参差」。
+            let columnWidth = cover.wideColumnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
+            let cardPx = ((geo.size.width - 52 - CGFloat(max(0, cols - 1)) * gap)
+                          / CGFloat(max(1, cols))) * UIScreen.main.scale
+            // 小图档只有 360px 宽、官图小档 628px；卡比它大就直接取原图，别糊。
+            let wantBigCover = cardPx > 480
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
                           alignment: .leading,
                           spacing: 24) {
                     ForEach(shown) { item in
                         VideoCard(item: item,
-                                  coverURL: store.coverURL(for: item, thumb: true),
+                                  coverURL: store.coverURL(for: item, thumb: !wantBigCover),
                                   record: store.record(for: item),
                                   isFavorite: store.isFavorite(item),
                                   titleSize: cover.titleFont,
-                                  coverWide: false,
+                                  coverWide: true,
                                   brand: nil,
+                                  zoneAspect: VGScene.wideAspect,
                                   isNew: false,
                                   tapped: { tap(item) },
                                   onFav: { store.toggleFavorite(item) },

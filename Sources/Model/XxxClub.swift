@@ -1487,7 +1487,7 @@ final class XxxClub: ObservableObject {
         // 先把上次落盘那份读上来：磁盘里只存「有状态的几条」，
         // 目录本身在这里补回来，不然进页面会先看到一面空墙。
         if records.count < 80 {
-            let c = XxxClubFeed.cachedItems()
+            let c = await XxxClubFeed.cachedItems()
             if !c.isEmpty {
                 ingest(c)
                 feedCount = c.count

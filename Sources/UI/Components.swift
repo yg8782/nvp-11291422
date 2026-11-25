@@ -18,6 +18,10 @@ struct CoverImage: View {
     var vignette: Bool = true
     /// 强制打码（详情页大图等）
     var forcePrivacy: Bool = false
+    /// 日本区那张官网横图（800×538，封面+封底拼一张）：
+    /// 解码时按像素把**右半正面**裁出来，再铺进竖卡框。
+    /// 不裁的话横图在竖框里只露中间窄窄一条，就是用户说的「只放一半的一半」。
+    var jacketCrop: Bool = false
     /// 原图取不到时回一句，外面拿去补一张（比如 115 库那种生来没图的）
     var onPrimaryFail: (() -> Void)? = nil
     /// 要多大像素。0 = 原图（详情页那种大图用）；
@@ -139,7 +143,7 @@ struct CoverImage: View {
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .stroke(Color.white.opacity(0.09), lineWidth: 0.8)
         )
-        .task(id: url?.absoluteString ?? "none") {
+        .task(id: (url?.absoluteString ?? "none") + (jacketCrop ? "|jc" : "")) {
             guard let url else { failed = true; return }
             failed = false
             // 换了一张地址（镜像 -> 官网 -> 站上原图）就得重新给一次失败回调，
@@ -160,7 +164,8 @@ struct CoverImage: View {
                 }
                 await CoverDemandGate.shared.waitForCalm()
                 if Task.isCancelled { return }
-                if let got = await ImageStore.shared.image(url: url, maxPixel: maxPixel) {
+                if let got = await ImageStore.shared.image(url: url, maxPixel: maxPixel,
+                                                           jacketCrop: jacketCrop) {
                     img = got
                     break
                 }

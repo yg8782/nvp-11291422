@@ -245,12 +245,12 @@ final class ImageStore {
     /// 只读不写：删文件走面板那条路（它自己按文件删，删完再叫这里丢内存）。
     var diskCacheDirectory: URL { dir }
 
-    func cached(_ url: URL, maxPixel: Int = 0) -> UIImage? {
-        let key = Self.memoryKey(url, maxPixel: maxPixel) as NSString
+    func cached(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) -> UIImage? {
+        let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString
         if let img = memory.object(forKey: key) { return img }
         let file = dir.appendingPathComponent(hashKey(url.absoluteString) + ".img")
         guard let data = try? Data(contentsOf: file),
-              let img = Self.decoded(data, maxPixel: maxPixel) else {
+              let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
             return nil
         }
         memory.setObject(img, forKey: key, cost: Self.cost(of: img))
@@ -259,8 +259,10 @@ final class ImageStore {
 
     /// 内存缓存按「地址 + 尺寸档」分开存：同一张图，卡片要的是 560px 的小份，
     /// 详情页要的是原图，两者不能互相顶掉（否则进详情页拿到一张糊图）。
-    private static func memoryKey(_ url: URL, maxPixel: Int) -> String {
-        maxPixel > 0 ? url.absoluteString + "#px\(maxPixel)" : url.absoluteString
+    private static func memoryKey(_ url: URL, maxPixel: Int, jacketCrop: Bool = false) -> String {
+        var k = maxPixel > 0 ? url.absoluteString + "#px\(maxPixel)" : url.absoluteString
+        if jacketCrop { k += "#jc" }
+        return k
     }
 
     /// 解码放在后台做。UIImage(data:) 是懒解码，真正解压发生在第一次画到屏幕上那一下，
@@ -271,16 +273,53 @@ final class ImageStore {
     /// 卡片这一层再往前走一步：站上的封面是 800×1200 的原图，解出来一张就是 3.8MB，
     /// 可卡片只有 170～330pt 宽，用不上那么多像素。maxPixel > 0 时直接用 ImageIO
     /// 按目标尺寸解（不是先解大图再缩小），解码时间、内存、贴图上传三样一起降下来。
-    private static func decoded(_ data: Data, maxPixel: Int = 0) -> UIImage? {
-        if maxPixel > 0, let src = CGImageSourceCreateWithData(data as CFData, nil) {
+    /// FANZA/DMM 那张 800×538 是「封面 + 封底」拼在一起的一张横图,
+    /// 右边那一块才是封面正面(比例正好 147:200)。
+    /// 以前整张横图塞进竖卡框,只露出中间窄窄一条 —— 用户说的「只放一半的一半」就是这儿。
+    /// 这里按像素裁右半,卡框和画面对上,一个像素都不留黑边;本来就是竖图的不动。
+    private static func jacketFace(_ cg: CGImage, maxPixel: Int) -> UIImage? {
+        var out = cg
+        if cg.width > cg.height {
+            let panel = Int((Double(cg.height) * (147.0 / 200.0)).rounded())
+            if panel > 40, panel <= cg.width,
+               let cut = cg.cropping(to: CGRect(x: cg.width - panel, y: 0, width: panel, height: cg.height)) {
+                out = cut
+            }
+        }
+        if maxPixel > 0, out.width > maxPixel, let small = resized(out, width: maxPixel) {
+            out = small
+        }
+        let img = UIImage(cgImage: out)
+        return img.preparingForDisplay() ?? img
+    }
+
+    /// 只是把裁出来的那一块缩到卡片档(在高斯之外的后台线程跑,不占主线程)
+    private static func resized(_ cg: CGImage, width: Int) -> CGImage? {
+        let h = max(1, Int((Double(cg.height) * Double(width) / Double(cg.width)).rounded()))
+        guard let ctx = CGContext(data: nil, width: width, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: h))
+        return ctx.makeImage()
+    }
+
+    private static func decoded(_ data: Data, maxPixel: Int = 0, jacketCrop: Bool = false) -> UIImage? {
+        // 要裁「右半正面」的时候,目标尺寸得按面板反着推:
+        // 面板宽 = 高 × 0.735,而横版源图是按宽封顶的,所以先把源图按接近原生的尺寸解出来
+        // (800 宽的源最多也就 800),裁完再缩到卡片要的档 —— 反过来先缩再裁会只剩一百多像素,放大更糊。
+        let decodePixel = jacketCrop ? max(maxPixel, 1000) : maxPixel
+        if decodePixel > 0, let src = CGImageSourceCreateWithData(data as CFData, nil) {
             let opts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
+                kCGImageSourceThumbnailMaxPixelSize: decodePixel
             ]
             if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                return UIImage(cgImage: cg)
+                guard jacketCrop else { return UIImage(cgImage: cg) }
+                return jacketFace(cg, maxPixel: maxPixel)
             }
             return nil
         }
@@ -290,22 +329,22 @@ final class ImageStore {
         return raw
     }
 
-    func image(url: URL, maxPixel: Int = 0) async -> UIImage? {
-        if let hit = cached(url, maxPixel: maxPixel) { return hit }
+    func image(url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> UIImage? {
+        if let hit = cached(url, maxPixel: maxPixel, jacketCrop: jacketCrop) { return hit }
 
         // 装在本机的那批封面（file://）直接读，别再往缓存目录里复制一份
         if url.isFileURL {
             guard let data = try? Data(contentsOf: url),
-                  let img = Self.decoded(data, maxPixel: maxPixel) else {
+                  let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
                 return nil
             }
             memory.setObject(img,
-                             forKey: Self.memoryKey(url, maxPixel: maxPixel) as NSString,
+                             forKey: Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString,
                              cost: Self.cost(of: img))
             return img
         }
 
-        let key = Self.memoryKey(url, maxPixel: maxPixel)
+        let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
         lock.lock()
         if let existing = inflight[key] {
             lock.unlock()
@@ -319,7 +358,7 @@ final class ImageStore {
                 self.lock.unlock()
             }
             await self.gate.acquire()
-            let got = await self.fetch(url, maxPixel: maxPixel)
+            let got = await self.fetch(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
             await self.gate.release()
             guard let (data, img) = got else { return nil }
             self.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
@@ -373,7 +412,7 @@ final class ImageStore {
 
     /// 取一张图：先按原地址取，不行再带一个一次性参数重试一次（绕开 CDN 上残留的坏缓存）；
     /// 还不行就换另一个图床域名再走一遍。
-    private func fetch(_ url: URL, maxPixel: Int = 0) async -> (Data, UIImage)? {
+    private func fetch(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> (Data, UIImage)? {
         var bases = [url]
         if let alt = Self.alternateHost(url) { bases.append(alt) }
         // 已知不通的域名排到后面；两个都通就按原顺序
@@ -385,7 +424,7 @@ final class ImageStore {
             var connectFailed = false
             for attempt in 0..<2 {
                 let target = attempt == 0 ? base : busted(base)
-                switch await probe(target, maxPixel: maxPixel) {
+                switch await probe(target, maxPixel: maxPixel, jacketCrop: jacketCrop) {
                 case .ok(let data, let img):
                     noteHost(base.host, ok: true)
                     ImageDiag.shared.hit()
@@ -408,7 +447,7 @@ final class ImageStore {
                 guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { continue }
                 comps.path = String(base.path.dropLast(6)) + ".jpg"
                 guard let big = comps.url else { continue }
-                switch await probe(big, maxPixel: maxPixel) {
+                switch await probe(big, maxPixel: maxPixel, jacketCrop: jacketCrop) {
                 case .ok(let data, let img):
                     ImageDiag.shared.hit()
                     return (data, img)
@@ -427,7 +466,7 @@ final class ImageStore {
         case fail(String)
     }
 
-    private func probe(_ url: URL, maxPixel: Int = 0) async -> Probe {
+    private func probe(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> Probe {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 8
@@ -459,10 +498,11 @@ final class ImageStore {
         if ct.hasPrefix("text/") || ct.contains("html") || ct.contains("json") || ct.contains("xml") {
             return .fail("不是图（\(ct)）")
         }
-        guard let img = Self.decoded(data, maxPixel: maxPixel) else { return .fail("解不出图") }
+        guard let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else { return .fail("解不出图") }
         // 站点缺图时会甩一张「正在生成」的占位图（90×122 那种小方块），
         // 放大铺满卡片就是一片糊。尺寸这么小的当失败处理，宁可留骨架，不显示糊图。
-        guard img.size.width >= 160, img.size.height >= 160 else {
+        let minSide: CGFloat = jacketCrop ? 110 : 160
+        guard img.size.width >= minSide, img.size.height >= minSide else {
             return .fail("图太小 \(Int(img.size.width))×\(Int(img.size.height))")
         }
         return .ok(data, img)

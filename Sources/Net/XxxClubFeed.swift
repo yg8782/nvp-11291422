@@ -89,7 +89,7 @@ enum XxxClubFeed {
 
     /// 取索引。返回 (条目, 说明)；网络不通但本地有缓存时也给缓存 + 一句实话。
     static func load(force: Bool = false) async -> (items: [XxxClubFeedItem], note: String) {
-        guard let u = url else { return (cached(), "没配索引地址，先用上次那份") }
+        guard let u = url else { return (await cachedOffMain(), "没配索引地址，先用上次那份") }
 
         var req = URLRequest(url: u, timeoutInterval: 30)
         req.cachePolicy = force ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
@@ -99,20 +99,27 @@ enum XxxClubFeed {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200, !data.isEmpty else {
-                return (cached(), "索引没取到（\(code)），先用上次那份")
+                return (await cachedOffMain(), "索引没取到（\(code)），先用上次那份")
             }
             let env = try JSONDecoder().decode(Envelope.self, from: data)
-            guard !env.items.isEmpty else { return (cached(), "索引是空的，先用上次那份") }
+            guard !env.items.isEmpty else { return (await cachedOffMain(), "索引是空的，先用上次那份") }
             if let f = cacheFile { try? data.write(to: f, options: .atomic) }
             return (env.items, "索引 \(env.items.count) 部")
         } catch {
-            let c = cached()
+            let c = await cachedOffMain()
             return (c, c.isEmpty ? "索引没取到（网络不通），等会儿再试" : "网络不通，先用上次那份（\(c.count) 部）")
         }
     }
 
     /// 上次落盘那份（进页面先上屏用，不等网络）。
-    static func cachedItems() -> [XxxClubFeedItem] { cached() }
+    ///
+    /// ⚠️ 解码放后台：这份索引 1.6MB、四千多条，在主线程上解一遍就是一两秒，
+    /// 「切到片墙要卡好一阵」有一半是这儿。界面这边只等结果，不占主线程。
+    static func cachedItems() async -> [XxxClubFeedItem] { await cachedOffMain() }
+
+    private static func cachedOffMain() async -> [XxxClubFeedItem] {
+        await Task.detached(priority: .utility) { cached() }.value
+    }
 
     private static func cached() -> [XxxClubFeedItem] {
         guard let f = cacheFile, let d = try? Data(contentsOf: f),

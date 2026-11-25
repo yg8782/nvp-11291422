@@ -1029,11 +1029,25 @@ struct RootView: View {
             // 的原始规格 800×538 摆框，官图整张铺进去，不裁不变形。
             let japanWideZone = store.section == .home
                 && (store.category == .jasna || store.category == .ltx
-                    || store.category == .ltxLadaPack)
+                    || store.category == .ltxLadaPack || store.category == .missav
+                    || store.category == .cloudLada || store.category == .cloudLtx
+                    || store.category == .cloud4k || store.category == .cloudOther)
+            // 日系这三个区：官网那张 800×538 是「封面 + 封底」拼的一张横图，
+            // 卡片框按**右半正面**的比例（147:200）摆，取图时按像素裁右半 ——
+            // 这样整张铺满、不裁不变形，一屏也不再「这张露身子那张露脑袋」。
             let zoneAspect: CGFloat? = westernWideZone ? VGScene.wideAspect
-                                    : (japanWideZone ? CoverStore.officialWideAspect : nil)
-            let columnWidth = cover.columnWidth
+                                    : (japanWideZone ? CoverStore.officialPosterAspect : nil)
+            // 欧美区走宽列宽（横版卡本来就该更宽）；日本区仍用竖版那一档。
+            // 同一档「中」在两区出来的卡大小一致，横屏切过去不再像换了个 App。
+            let columnWidth = westernWideZone ? cover.wideColumnWidth : cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
+            // 一张卡在屏幕上实际多宽，换算成像素：小图档够不够大就照这个判。
+            // 站上那档小图只有 360px 宽、官图小档 628px，可 12.9 寸横屏一排四张时
+            // 一张卡有六百多像素——小图硬顶上去就是用户说的「封面不清楚」。
+            // 卡比小图档大，就直接取原图那一档，别糊。
+            let cardPx = ((geo.size.width - 52 - CGFloat(max(0, cols - 1)) * gap)
+                          / CGFloat(max(1, cols))) * UIScreen.main.scale
+            let wantBigCover = cardPx > 480
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // 主页上分类条下面那条「分类名 + 共 N 部」整条不要了（你要求删的
@@ -1073,13 +1087,14 @@ struct RootView: View {
                         if store.section == .rank {
                             ForEach(Array(renderedItems.enumerated()), id: \.element.id) { idx, item in
                                 VideoCard(item: item,
-                                          coverURL: store.coverURL(for: item, thumb: true),
+                                          coverURL: store.coverURL(for: item, thumb: !wantBigCover),
                                           record: store.record(for: item),
                                           isFavorite: store.isFavorite(item),
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
                                           zoneAspect: zoneAspect,
+                                          zoneJacketCrop: japanWideZone,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
@@ -1098,13 +1113,14 @@ struct RootView: View {
                         } else {
                             ForEach(renderedItems) { item in
                                 VideoCard(item: item,
-                                          coverURL: store.coverURL(for: item, thumb: true),
+                                          coverURL: store.coverURL(for: item, thumb: !wantBigCover),
                                           record: store.record(for: item),
                                           isFavorite: store.isFavorite(item),
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
                                           zoneAspect: zoneAspect,
+                                          zoneJacketCrop: japanWideZone,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
@@ -1376,6 +1392,9 @@ struct VideoCard: View {
     /// 官图整张铺满、一个像素都不裁；没对上官网的条目在同一个框里居中裁，
     /// 一屏出来大小完全一致，不会再有「有高有矮」。
     var zoneAspect: CGFloat? = nil
+    /// 日系破解区：官网横图（800×538，封面+封底拼一张）取图时裁出右半正面。
+    /// 只在这一区开，别的区照旧走原来的取图链。
+    var zoneJacketCrop: Bool = false
     /// 兼容老调用：单条固定比例
     var fixedAspect: CGFloat? = nil
     var rankNo: Int? = nil
@@ -1425,6 +1444,14 @@ struct VideoCard: View {
         return !coverWide && fixedAspect == nil && coverRatio > 1.2
     }
 
+    /// 这一格是不是要按「官网横图裁右半正面」来取图。
+    /// 只对**确实拿到了官网那张横图**的条目开：站上那张竖版海报不裁，
+    /// 不然一张竖图被当成横图去裁右半，就只剩个边角了。
+    private var jacketFace: Bool {
+        guard zoneJacketCrop else { return false }
+        return CoverStore.shared.hasOfficialWideCover(for: item) && (zoneAspect ?? 1) < 1
+    }
+
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
     /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
     private var titleLine: Text {
@@ -1462,8 +1489,12 @@ struct VideoCard: View {
                    // 一屏十几张大图同时驻留内存，A10X 上光解码就能把滚动拖死。
                    // 横框（官网横图）卡片宽约 300pt，@2x 也就 600 出头；给 720 足够，
                    // 再大只是让 A10X 多解一遍、多占一份内存。
-                   maxPixel: (zoneAspect ?? 0) > 1.2 || coverWide ? 720 : 420,
-                              wideFrame: coverWide, fitWhole: coverFitWhole)
+                   // 裁右半那一档还得再高一截:横图裁完只剩 0.735 的宽,
+                   // 卡片 @2x 要 460 上下,给 520 才不至于放大发虚。
+                   maxPixel: jacketFace ? 520
+                                         : ((zoneAspect ?? 0) > 1.2 || coverWide ? 720 : 420),
+                              wideFrame: coverWide, fitWhole: coverFitWhole,
+                              jacketCrop: jacketFace)
                         .aspectRatio(coverRatio, contentMode: .fit)
                         .allowsHitTesting(false)
 
@@ -1659,6 +1690,9 @@ struct CardCover: View {
     var wideFrame: Bool = false
     /// 官网横图（FANZA 800×538）：整张显示，一个像素都不裁。
     var fitWhole: Bool = false
+    /// 官网那张横图里只取**右半正面**（147:200），铺进竖卡框。
+    /// 不裁的话横图在竖框里只露中间窄窄一条 —— 用户说的「只放一半的一半」。
+    var jacketCrop: Bool = false
     /// 日本带番号那批：官方大图补到以后换成本机这张。
     /// 只在这一格换，不牵动整屏的封面地址缓存。
     @State private var vendor: URL?
@@ -1707,7 +1741,7 @@ struct CardCover: View {
             // 卡片宽 170～330pt，用不着 800×1200 的原图：按 560px 解，一张 0.8MB 变 0.2MB。
             // 标题在封面下面，封面自己那层渐晕也去掉——一屏四十张卡，省的是四十次合成。
             CoverImage(url: url, corner: 12, fallback: item.displayTitle,
-                       vignette: false,
+                       vignette: false, jacketCrop: jacketCrop,
                        onPrimaryFail: {
                            // 这一格挂了：往后挪一格（镜像 -> 官网 -> 站上原图），
                            // 全试完还没图才去问兜底补图。
