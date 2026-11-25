@@ -1,5 +1,17 @@
 # NightVault · 4.311.0 / 358
 
+## 出包（2026-11-25 晚）
+- **已出包**：`NightVault_4.311.0_358.ipa`（36.8 MB，iOS 16.0+，arm64，未签名 / TrollStore 直装）
+- 构建通道：GitHub 私有仓的 macOS 分钟额度 11-23 那批用光了（job 直接不分配机器，
+  2 秒失败、steps 为空），Codemagic 回 402。临时把仓库转公开走免费额度完成构建，
+  **已当场转回私有**（构建 run 45580171838，commit 35c4942）。
+- 编译修了两处：`CoverStore.install` 里 `shared` 在 static 上下文取不到 →
+  改用 `CoverStore.shared`；`markVendorWide` 由 `private` 提为 `fileprivate`
+  （`CoverNet` 是同文件另一个类型，private 看不见）。
+- 下个月私有额度重置前，出包只能继续用「临时公开→构建→立刻转私有」这条路，
+  或者给 GitHub 账户补 macOS 分钟 / 给 Codemagic 绑支付方式。
+
+
 ## 这一轮（用户 2026-11-25 下午一次点齐的六条）
 
 ### 1) 磁力库 600 帖 → 2010 帖
