@@ -45,6 +45,13 @@ final class CoverStore: ObservableObject {
     /// 放这里，界面照样显示这张卡（不至于是一块黑），但只要条件具备就还会去问一次。
     private let softKey = "nv.cover.soft.v1"
     private var soft: [String: String] = [:]
+    /// 哪些 key 存的是**官网原图**（FANZA / DMM 的 package 大图，800×538 横版）。
+    ///
+    /// 用户的原话是「封面和官网一致，规格也一致」——那卡片框就得按官网这张的
+    /// 真实比例摆，不能再拿 2:3 的竖框去裁它。但站上那批 360×540 的缩略图
+    /// 该走竖框，两者不能混，所以这里单独记一份（只记文件名，重启后仍然有效）。
+    private let vendorWideKey = "nv.cover.vendorwide.v1"
+    private var vendorWide: Set<String> = []
     private let sweepKey = "nv.cover.sweep.v2"
     private let fullKey = "nv.cover.full.v2"
 
@@ -115,6 +122,10 @@ final class CoverStore: ObservableObject {
         if let d = UserDefaults.standard.data(forKey: softKey),
            let m = try? JSONDecoder().decode([String: String].self, from: d) {
             soft = m
+        }
+        if let d = UserDefaults.standard.data(forKey: vendorWideKey),
+           let m = try? JSONDecoder().decode([String].self, from: d) {
+            vendorWide = Set(m)
         }
         // 抓取规则升级过之后，以前判失败的那批要重新试一遍。
         // 不清这个，欧美那屏灰块得等半小时才轮得到重试。
@@ -359,7 +370,9 @@ final class CoverStore: ObservableObject {
     /// 只动日本带番号的条目，欧美那批仍走片墙借图，互不牵扯。
     private let vendorGenKey = "nv.cover.vendorGen"
     /// 1：第一版。把站上那批 360×540 / 拼图封面换成片商官网的大图。
-    static let vendorGen = 1
+    /// 2：官网大图**原样存**（800×538，不再裁成 2:3），卡片框跟官网一个规格。
+    ///    抬这一版会把老客户端里那批「被裁过」的官图整批重取一次。
+    static let vendorGen = 2
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -378,6 +391,28 @@ final class CoverStore: ObservableObject {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty, let name = hits[key], ready.contains(name) else { return nil }
         return dir.appendingPathComponent(name)
+    }
+
+    /// FANZA / DMM 官方 package 大图的原始规格：**800 × 538**（横版）。
+    /// 官网商品页主图就是这一张；它家竖版只有 147×200，放大就是糊的，不能拿来当封面。
+    static let officialWideAspect: CGFloat = 800.0 / 538.0
+
+    /// 这一条存的是不是官网那张横版原图。
+    /// 界面拿它决定卡片框按哪个比例摆：官网的按 800×538 原样摆（不裁），
+    /// 其余（站上缩略图 / 占位卡）仍走 2:3 竖框。
+    func hasOfficialWideCover(for item: VideoItem) -> Bool {
+        let key = CoverStore.key(code: item.code, title: item.displayTitle)
+        guard !key.isEmpty, vendorWide.contains(key),
+              let name = hits[key], ready.contains(name) else { return false }
+        return true
+    }
+
+    /// 记下「这条存的是官网原图」，顺手落盘（重启后卡片框不会突然变回竖的）
+    private func markVendorWide(_ key: String) {
+        guard !key.isEmpty, vendorWide.insert(key).inserted else { return }
+        if let d = try? JSONEncoder().encode(Array(vendorWide)) {
+            UserDefaults.standard.set(d, forKey: vendorWideKey)
+        }
     }
 
     /// 整批换成官方大图：只在世代号变了的那一次动手，之后不再重来。
@@ -811,15 +846,22 @@ private enum CoverNet {
         // 别让一千多部每部都白等一次超时（那会把整个补图队列堵死）。
         if vendorFirst, CoverNet.vendorAllowed() {
             var got: String? = nil
+            var wide = false
             if let remote = await resolve(code: code, title: title),
                let url = URL(string: remote),
                let data = await download(url), let img = UIImage(data: data),
-               img.size.width >= 480, img.size.height >= 270, !isBlank(img),
-               let name = save(img, key: key, dir: dir) {
-                got = name
+               img.size.width >= 480, img.size.height >= 270, !isBlank(img) {
+                // 官网 package 大图是横版 800×538。这种**原样存**（不裁 2:3、不缩 600），
+                // 卡片框也按这个比例摆 —— 用户要「封面和官网一致，规格也一致」。
+                // 其余落到这里的（个别厂商给的是竖版原图）照老规矩裁成 2:3。
+                wide = img.size.width > img.size.height * 1.15 && img.size.width >= 700
+                if let name = save(img, key: key, dir: dir, keepOriginal: wide) {
+                    got = name
+                }
             }
             if let name = got {
                 CoverNet.vendorOK()
+                if wide { shared.markVendorWide(key) }
                 return (name, "官网")
             }
             CoverNet.vendorFailed()
@@ -922,11 +964,17 @@ private enum CoverNet {
         return save(img, key: key, dir: dir)
     }
 
-    static func save(_ img: UIImage, key: String, dir: URL) -> String? {
+    /// - Parameter keepOriginal: 官网那张（FANZA / DMM 800×538）**原样保存**：
+    ///   不裁 2:3、不缩成 600。用户要的是「封面和官网一致，规格也一致」——
+    ///   以前所有图都过 `poster()` 裁成 2:3，官网横图左右各砍一截，
+    ///   卡片上看到的和官网上的根本不是同一张构图。这一档只给官网原图走。
+    static func save(_ img: UIImage, key: String, dir: URL, keepOriginal: Bool = false) -> String? {
         // 480 → 600：iPad 上卡片能到 330pt，@2x 就是 660px，480 宽看着是糊的。
         // 2:3 存成 600×900，一张约 90KB，一千多部也就百来兆，值。
-        let resized = shrink(poster(img), maxWidth: 600)
-        guard let jpeg = resized.jpegData(compressionQuality: 0.8) else { return nil }
+        // 官网原图给到 800 宽（官网本来就 800，等于不缩），jpeg 质量也高一点。
+        let resized = keepOriginal ? shrink(img, maxWidth: 800)
+                                   : shrink(poster(img), maxWidth: 600)
+        guard let jpeg = resized.jpegData(compressionQuality: keepOriginal ? 0.92 : 0.8) else { return nil }
         let name = fileName(for: key)
         let dest = dir.appendingPathComponent(name)
         do {

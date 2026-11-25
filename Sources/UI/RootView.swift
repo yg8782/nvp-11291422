@@ -13,8 +13,6 @@ struct RootView: View {
     /// 边滚边补就是一路卡。现在这一信号只在卡片自己那一格里生效（见 CardCover）。
     @State private var selected: VideoItem?
     @State private var showSettings = false
-    /// 磁力库：片单库每天抓的那批「无码高清」帖子，独立一页
-    @State private var showMagnets = false
     /// 主屏封面大小（设置里能改）。用 @State 存一份：KernelSettings 不是可观察对象，
     /// 设置页里改完关掉，这里读一次新值才会重新算列数、重排一次网格。
     @State private var coverLevel = KernelSettings.coverSize.rawValue
@@ -76,7 +74,8 @@ struct RootView: View {
                     if store.section == .favorite && store.favMissingCount > 0 {
                         favoriteFixBar
                     }
-                    if store.section == .home && store.hiddenCardCount > 0 {
+                    if store.section == .home && store.hiddenCardCount > 0
+                        && store.category != .magnet {
                         hiddenBar
                     }
                     if !crashLine.isEmpty {
@@ -108,9 +107,6 @@ struct RootView: View {
             // 「一整页控件首次布局」撞在同一帧里，主线程容易直接堵死（表现就是闪退）。
             SettingsCover()
                 .environmentObject(store)
-        }
-        .fullScreenCover(isPresented: $showMagnets) {
-            MagnetLibraryView()
         }
         // 长按卡片「在 115 里删除」：先说清是删网盘那份、进回收站能恢复
         .alert("在 115 里删掉这部？", isPresented: Binding(
@@ -416,10 +412,12 @@ struct RootView: View {
         // 都并进这两格，画质（4K / 1080P）交给下面的筛选条
         // 「LTX&LADA 合集」紧跟 115 库：115 里那个合集文件夹的镜像，
         // 网盘里新丢进去的片扫一次就自己进这一格
-        let list: [VaultCategory] = [.latest, .jasna, .ltx, .missav,
-                                     .western, .star, .eu4k, .kakaSub, .eutvb, .eutvbPack,
+        // 按你的要求：第一格「最新上架」整格拿掉，换成「磁力库」；
+        // 「知名女优」「国产」这两格也一起撤了。
+        let list: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
+                                     .western, .eu4k, .kakaSub, .eutvb, .eutvbPack,
                                      .xxxclub, .melissa, .jessi, .ltxLadaPack, .local,
-                                     .domestic, .cloud115]
+                                     .cloud115]
         return list
     }
 
@@ -582,10 +580,6 @@ struct RootView: View {
                             store.category = cat
                             store.studio = ""
                         }
-                    }
-                    // 磁力库：不在片库里，点开是一整页（封面 / 介绍图 / 磁力）
-                    CategoryChip(title: "磁力库", selected: false) {
-                        showMagnets = true
                     }
                 }
                 .padding(.horizontal, 26)
@@ -790,6 +784,10 @@ struct RootView: View {
                 // 本地库：占用、按番号对缺口、只留本地开关，全在这一页
                 LocalVaultView()
                     .environmentObject(store)
+            } else if store.section == .home && store.category == .magnet {
+                // 磁力库：原来「最新上架」那一整片的位置，现在归它。
+                // 开 App 默认停在这一格，进来直接是一面封面墙，不是空白片单。
+                MagnetLibraryView(embedded: true)
             } else if store.section == .home && store.category == .xxxclub {
                 // XXXClub 在线：独立一页（片墙 / 演员合集 / 点开就下），
                 // 数据不走 store，全在 XxxClub 自己那儿
@@ -1375,6 +1373,25 @@ struct VideoCard: View {
     var canDeleteInCloud: Bool = false
     var onDeleteInCloud: () -> Void = {}
 
+    /// 当前封面的「刷新世代」。官网大图是后台一张张补的，补到之后这条的封面
+    /// 就从站上那张缩略图换成了官网原图，框的比例也得跟着从 2:3 变成 800×538。
+    /// item 是 struct，光靠它不会重算，所以订阅一下世代号。
+    @State private var coverGen = 0
+
+    /// 封面框的比例：
+    /// - 官网原图 → 按官网自己的比例（Vixen 320×362、FANZA 800×538）
+    /// - 欧美区 → 16:9 横框
+    /// - 其余 → 2:3 竖框
+    private var coverRatio: CGFloat {
+        fixedAspect ?? (coverWide ? 16.0 / 9.0 : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0))
+    }
+
+    /// 官网横图（FANZA 800×538）：整张显示，一个像素都不裁。
+    /// 用户要的是「封面和官网一致」——铺满模式比例差一点点就会切边。
+    private var coverFitWhole: Bool {
+        !coverWide && fixedAspect == nil && coverRatio > 1.2
+    }
+
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
     /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
     private var titleLine: Text {
@@ -1408,11 +1425,9 @@ struct VideoCard: View {
                     // 别的片照旧 2:3。官网主图是竖版但偏方，塞进 2:3 会被裁掉两边，
                     // 用户要的是「按官网的标准」——那就别裁、别变形。
                     CardCover(item: item, primary: coverURL,
-                              maxPixel: coverWide ? 760 : (item.officialCoverRatio == nil ? 560 : 760),
-                              wideFrame: coverWide)
-                        .aspectRatio(fixedAspect ?? (coverWide ? 16.0 / 9.0
-                                     : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0)),
-                                     contentMode: .fit)
+                              maxPixel: coverRatio > 1.2 ? 800 : (coverWide ? 760 : (item.officialCoverRatio == nil ? 560 : 760)),
+                              wideFrame: coverWide, fitWhole: coverFitWhole)
+                        .aspectRatio(coverRatio, contentMode: .fit)
                         .allowsHitTesting(false)
 
                     // 左上角原来挂番号，现在番号挪到封面下面那一行（跟 missav 一样），
@@ -1584,6 +1599,12 @@ struct VideoCard: View {
                 guard coverURL == nil else { return }
                 CoverStore.shared.claim(item)
             }
+            .onReceive(CoverStore.shared.$rev) { g in
+                // 官网大图是后台一张张补的。补到这一条之后，封面从站上那张缩略图
+                // 换成官网原图，框的比例也要从 2:3 换成 800×538 —— 这里订阅一下
+                // 世代号，让这张卡重算一次（不订阅的话要等滚动出去再回来才变）。
+                coverGen = g
+            }
     }
 }
 
@@ -1599,6 +1620,8 @@ struct CardCover: View {
     var maxPixel: Int = 560
     /// 框是横的（欧美区）：里面放竖版海报要居中，别裁。
     var wideFrame: Bool = false
+    /// 官网横图（FANZA 800×538）：整张显示，一个像素都不裁。
+    var fitWhole: Bool = false
     /// 日本带番号那批：官方大图补到以后换成本机这张。
     /// 只在这一格换，不牵动整屏的封面地址缓存。
     @State private var vendor: URL?
@@ -1650,7 +1673,8 @@ struct CardCover: View {
                            CoverStore.shared.claim(item)
                        },
                        maxPixel: maxPixel,
-                       tallFit: wideFrame)
+                       tallFit: wideFrame,
+                       fitWhole: fitWhole)
                 .onAppear { pickVendor() }
                 .onReceive(CoverStore.shared.$rev) { _ in pickVendor() }
         } else {
@@ -1678,7 +1702,8 @@ private struct WaitingCover: View {
                    vignette: false,
                    onPrimaryFail: { CoverStore.shared.claim(item) },
                    maxPixel: maxPixel,
-                   tallFit: wideFrame)
+                   tallFit: wideFrame,
+                   fitWhole: !wideFrame && (item.officialCoverRatio ?? 0) > 1.2)
             .onAppear { local = CoverStore.shared.cover(for: item) }
             .onReceive(CoverStore.shared.$rev) { _ in
                 let u = CoverStore.shared.cover(for: item)

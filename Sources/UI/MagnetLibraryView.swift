@@ -9,6 +9,10 @@ import UIKit
 struct MagnetLibraryView: View {
     @ObservedObject private var lib = MagnetLibrary.shared
     @Environment(\.dismiss) private var dismiss
+    /// 嵌在主页里当第一格（原来「最新上架」那一整片的位置）。
+    /// 这样它不再是弹出的独立页：不要右上角那颗 ×，标题压小一点，
+    /// 顶上也不会跟主页顶栏重复一层。
+    var embedded: Bool = false
 
     @State private var query = ""
     @State private var region = "all"
@@ -29,7 +33,7 @@ struct MagnetLibraryView: View {
                 Theme.bg.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    MLHeadBar(lib: lib, colsPref: $colsPref) { dismiss() }
+                    MLHeadBar(lib: lib, colsPref: $colsPref, embedded: embedded) { dismiss() }
                     MLFilterBar(query: $query, region: $region, studio: $studio,
                                 studios: lib.topStudios())
                     content(cols: cols, imgH: imgH)
@@ -157,6 +161,8 @@ struct MagnetLibraryView: View {
 private struct MLHeadBar: View {
     @ObservedObject var lib: MagnetLibrary
     @Binding var colsPref: Int
+    /// 嵌在主页里：不显示右上角 ×，标题小一号、上下留白收一点
+    var embedded: Bool = false
     var onClose: () -> Void
 
     private var colsLabel: String {
@@ -183,7 +189,7 @@ private struct MLHeadBar: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(Theme.gold)
                     Text("磁力库")
-                        .font(.system(size: 21, weight: .black))
+                        .font(.system(size: embedded ? 17 : 21, weight: .black))
                         .foregroundColor(Theme.text)
                 }
                 Text("无码高清 · 每天抓一次 · 共 \(lib.items.count) 条 / \(lib.dayCount) 天")
@@ -234,17 +240,19 @@ private struct MLHeadBar: View {
             .buttonStyle(.plain)
             .disabled(lib.loading)
 
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(Theme.dim)
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(Color.white.opacity(0.06)))
+            if !embedded {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(Theme.dim)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 18)
-        .padding(.top, 14)
+        .padding(.top, embedded ? 6 : 14)
         .padding(.bottom, 8)
     }
 }

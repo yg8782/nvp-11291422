@@ -39,7 +39,7 @@ final class AppStore: ObservableObject {
     @Published var errorText: String?
     @Published var lastUpdated: String = ""
 
-    @Published var category: VaultCategory = .latest {
+    @Published var category: VaultCategory = .magnet {
         didSet {
             // 换专区就把画质 / 厂牌这两个筛选清掉。
             // 以前它们会跟着带过去：在别的区点了「1080P」，再点进「115·4K无码」，

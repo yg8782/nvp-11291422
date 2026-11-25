@@ -202,8 +202,16 @@ struct VideoItem: Identifiable, Hashable {
     /// 而且**封面大小按官网的标准** —— 官网主图就是 320×362（2 倍 640×724），
     /// 所以卡片框也按这个比例摆，别拿 2:3 的框去裁它（裁掉的是官方构图的两边）。
     var officialCoverRatio: CGFloat? {
-        guard let s = vixenScene, !s.cover.isEmpty else { return nil }
-        return 320.0 / 362.0
+        // ① Vixen Group 八个系列：官网竖版主图 320×362
+        if let s = vixenScene, !s.cover.isEmpty { return 320.0 / 362.0 }
+        // ② 日本带番号那批：封面换成 FANZA / DMM 官网那张之后，
+        //    卡片框也按官网原规格 **800×538（横版）** 摆 —— 用户要的是
+        //    「封面和官网一致，规格也一致」，那就不能再拿 2:3 的竖框去裁它。
+        //    还没补到官图时返回 nil，走原来的 2:3 竖框（站上那张缩略图是竖的）。
+        if CoverStore.shared.hasOfficialWideCover(for: self) {
+            return CoverStore.officialWideAspect
+        }
+        return nil
     }
 
     var vixenScene: VGScene? {
@@ -329,6 +337,9 @@ struct VideoItem: Identifiable, Hashable {
 /// 分类。匹配规则贴着站上真实数据来，不瞎猜。
 enum VaultCategory: String, CaseIterable, Identifiable {
     case latest
+    /// 磁力库：独立一页（片单库每天抓的那批「无码高清」帖子），
+    /// 排在主页第一格，进来的默认就是它，不再走「最新上架」那一大片。
+    case magnet
     case western
     case star
     case jasna
@@ -365,6 +376,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .latest:      return "最新上架"
+        case .magnet:      return "磁力库"
         case .western:     return "欧美大厂"
         case .star:        return "知名女优"
         case .jasna:       return "Jasna 无码破解"
@@ -397,6 +409,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .latest:      return "sparkles"
+        case .magnet:      return "link"
         case .western:     return "globe.americas"
         case .star:        return "star.circle.fill"
         case .jasna:       return "flame.fill"
@@ -431,6 +444,10 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         switch self {
         case .latest:
             return true
+        case .magnet:
+            // 磁力库不在片单里，条目另有一份数据（MagnetLibrary），
+            // 走独立视图渲染，所以这格按片单筛永远是 0，别去碰 items。
+            return false
         case .western:
             // 七大厂 + 115 网盘里扫出来的欧美片（Brazzers / RickysRoom / 按日期命名那批）
             return item.isWesternContent

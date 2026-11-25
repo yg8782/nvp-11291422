@@ -24,6 +24,12 @@ struct DetailView: View {
 
     private var record: WatchRecord? { store.record(for: item) }
 
+    /// 官网横图（FANZA / DMM 的 800×538）：详情页这格也按官网原规格摆，不裁。
+    /// 用户要的是「封面和官网一致，规格也一致」，详情页是同一张图，不能这里又裁一刀。
+    private var wideOfficialCover: Bool {
+        (item.officialCoverRatio ?? 0) > 1.2
+    }
+
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
@@ -141,8 +147,10 @@ struct DetailView: View {
     private var mainInfo: some View {
         HStack(alignment: .top, spacing: 22) {
             CoverImage(url: coverURL, corner: 14, fallback: item.displayTitle,
-                       onPrimaryFail: { CoverStore.shared.claim(item) })
-                .frame(width: 210, height: 315)
+                       onPrimaryFail: { CoverStore.shared.claim(item) },
+                       fitWhole: wideOfficialCover)
+                .frame(width: wideOfficialCover ? 300 : 210,
+                       height: wideOfficialCover ? (300 / CoverStore.officialWideAspect) : 315)
                 .shadow(color: .black.opacity(0.7), radius: 26, x: 0, y: 14)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)

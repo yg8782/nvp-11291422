@@ -26,6 +26,11 @@ struct CoverImage: View {
     /// 框是横的（欧美区 16:9）。这时候反过来：竖版海报不铺满（铺满会把上下裁掉大半），
     /// 改成整张居中、四周用同一张图压暗垫底；横版剧照才铺满。
     var tallFit: Bool = false
+    /// 整张完整显示，一个像素都不裁。
+    /// 只给「官网原图 + 卡片框同比例」那一种用（FANZA 800×538）：
+    /// 用户要的是封面和官网一模一样，铺满模式哪怕比例只差一点也会切边。
+    /// 别处仍走铺满，免得整面墙大小参差。
+    var fitWhole: Bool = false
 
     @ObservedObject private var security = VaultSecurity.shared
     @State private var image: UIImage?
@@ -74,7 +79,7 @@ struct CoverImage: View {
                     // 再裁一次等于每张卡多走一遍离屏渲染，滚动时白烧 GPU
                     Image(uiImage: image)
                         .resizable()
-                        .scaledToFill()
+                        .aspectRatio(contentMode: fitWhole ? .fit : .fill)
                         .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                         .opacity(appeared ? 1 : 0)
                 } else if failed {
@@ -222,8 +227,10 @@ struct CategoryChip: View {
         Button(action: action) {
             VStack(spacing: 7) {
                 HStack(spacing: 4) {
+                    // 专区这一排字按你的要求放大了：15 → 18，选中加粗。
+                    // iPad 上手指点这一格本来就容易点到隔壁，字大了顺手。
                     Text(title)
-                        .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                        .font(.system(size: 18, weight: selected ? .bold : .medium))
                         .foregroundColor(selected ? Theme.gold : Theme.dim)
                         .fixedSize()
                     if badge > 0 {
@@ -237,11 +244,11 @@ struct CategoryChip: View {
                 }
                 Rectangle()
                     .fill(Theme.gold)
-                    .frame(height: 2)
+                    .frame(height: 3)
                     .opacity(selected ? 1 : 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
