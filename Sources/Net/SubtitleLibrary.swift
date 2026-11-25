@@ -193,6 +193,100 @@ final class SubtitleLibrary: ObservableObject {
         return (ok, fail, firstPath)
     }
 
+    /// 「加载本地字幕」用的导入：从「文件」里选的这一条，原样收进字幕库并返回落盘路径。
+    ///
+    /// 跟上面 `importFiles` 的差别，都是实际踩出来的：
+    ///   · **认 .zip / .gz 字幕包**：站上下的字幕常常是一个 srt 套在压缩包里，
+    ///     带密码的那种也按「站点配置 → 字幕包解压密码」试一遍，不用用户先解压；
+    ///   · **保留原扩展名**：.ass / .ssa / .vtt 直接存原样（mpv 认，样式不丢），
+    ///     只有压缩包才落成 .srt；
+    ///   · **同名覆盖**：用户改完字幕重新选一次，挂上的就该是新那份，别留一堆 `(1)`。
+    @discardableResult
+    func importLocalFiles(_ urls: [URL])
+        -> (ok: Int, fail: Int, firstPath: String?, names: [String], errors: [String]) {
+        guard !urls.isEmpty else { return (0, 0, nil, [], []) }
+        busy = true
+        defer { busy = false }
+
+        var ok = 0, fail = 0
+        var firstPath: String?
+        var names: [String] = []
+        var errors: [String] = []
+
+        for url in urls {
+            let needsScope = url.startAccessingSecurityScopedResource()
+            defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
+
+            let display = url.lastPathComponent
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                fail += 1; errors.append("「\(display)」读不出来"); continue
+            }
+            // 字幕再大也就几 MB，几十 MB 的一定不是字幕，别把内存撑爆
+            guard data.count <= 48 * 1024 * 1024 else {
+                fail += 1; errors.append("「\(display)」太大了，不像字幕文件"); continue
+            }
+
+            let ext = url.pathExtension.lowercased()
+            let isArchive = ext == "zip" || ext == "gz"
+                || (data.count >= 2 && data[data.startIndex] == 0x50 && data[data.index(after: data.startIndex)] == 0x4b)
+
+            var text: String?
+            var saveExt = ext
+            if isArchive {
+                // 包里抽出来的统一是 SRT 文本（ass 也转过来了）
+                text = SubtitleParsing.subtitleText(from: data)
+                saveExt = "srt"
+            } else if SubtitleStore.extensions.contains(ext) {
+                text = Self.decodeText(data)?.text
+            }
+            // 扩展名不认识、或者按文本解失败（网盘有时把类型改掉）：再当压缩包 / 裸字幕试一次
+            if text == nil {
+                text = SubtitleParsing.subtitleText(from: data)
+                if text != nil, !SubtitleStore.extensions.contains(saveExt) { saveExt = "srt" }
+            }
+            guard var body = text, !body.isEmpty else {
+                fail += 1; errors.append("「\(display)」不是字幕：认不出时间轴"); continue
+            }
+            let looksLikeSub = body.contains("-->") || body.contains("[Script Info]") || body.contains("Dialogue:")
+            guard looksLikeSub else {
+                fail += 1; errors.append("「\(display)」里没有字幕内容"); continue
+            }
+
+            // 落盘名字：压缩包按包名（去掉 .zip）存成 .srt，其余按原名
+            let base = url.deletingPathExtension().lastPathComponent
+            if saveExt.isEmpty || saveExt == "gz" { saveExt = "srt" }
+            let name = Self.sanitize(base.isEmpty ? "本地字幕" : base) + "." + saveExt
+
+            let dest = SubtitleStore.subtitleDir.appendingPathComponent(name)
+            do {
+                // 统一成 UTF-8 + LF：老播放器不认 BOM，CRLF 也有读串行的
+                body = body.replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                // BOM 留着的话，老播放器第一行会冒方块
+                if body.hasPrefix("\u{FEFF}") { body.removeFirst() }
+                try body.write(to: dest, atomically: true, encoding: .utf8)
+                var m = meta[name] ?? Meta()
+                m.encoding = isArchive ? "UTF-8（从压缩包取出）" : (Self.decodeText(data)?.encoding ?? "UTF-8")
+                meta[name] = m
+                cuesCache.removeValue(forKey: name)
+                ok += 1
+                names.append(name)
+                if firstPath == nil { firstPath = dest.path }
+            } catch {
+                fail += 1; errors.append("「\(display)」存不进字幕库")
+            }
+        }
+
+        saveMeta()
+        reload()
+        if ok > 0 {
+            message = "本地字幕进来了 \(ok) 条" + (fail > 0 ? "，\(fail) 条没认出来" : "")
+        } else if let first = errors.first {
+            message = first
+        }
+        return (ok, fail, firstPath, names, errors)
+    }
+
     /// 文件名里去掉 / 和 : 这类落不了盘的字符
     private static func sanitize(_ raw: String) -> String {
         raw.replacingOccurrences(of: "/", with: "_")

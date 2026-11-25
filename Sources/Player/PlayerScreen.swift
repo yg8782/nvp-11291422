@@ -1383,7 +1383,6 @@ struct PlayerScreen: View {
     /// 进度条粗细（设置里能调，播放页的设置面板里也能当场调）
     @State private var barSize: KernelSettings.BarSize = KernelSettings.barSize
     @State private var showSpeedMenu = false
-    @State private var showSubImporter = false
     @State private var showOptions = false
     /// 控制条「音轨」按钮弹出的音轨选择面板
     @State private var showAudioPanel = false
@@ -3982,14 +3981,6 @@ struct PlayerScreen: View {
             frameCheck = nil
             saveProgress()
         }
-        .sheet(isPresented: $showSubImporter) {
-            DocumentPicker(types: allowedSubtitleTypes, allowsMultiple: false) { urls in
-                showSubImporter = false
-                handleSubtitlePick(urls)
-            } onCancel: {
-                showSubImporter = false
-            }
-        }
         .fullScreenCover(isPresented: $showCloudLogin) {
             Login115View()
         }
@@ -4052,7 +4043,7 @@ struct PlayerScreen: View {
             PlaybackOptionsView(engine: engine,
                                 item: item,
                                 barSize: $barSize,
-                                onPickSubtitle: { showOptions = false; showSubImporter = true },
+                                onPickSubtitle: { openLocalSubtitlePicker() },
                                 onClose: { showOptions = false },
                                 flash: { flash($0) })
         }
@@ -5173,8 +5164,8 @@ struct PlayerScreen: View {
                     }
                 } else {
                     Text(subMissed
-                         ? "这部没找到匹配的中文字幕。可以输番号或片名再搜一次，也能导入本地字幕文件。"
-                         : "进页面就自动找，找不到可以在这里手动搜，或导入本地字幕文件。")
+                         ? "这部没找到匹配的中文字幕。字幕已经下到本机的话，点下面「加载本地字幕」直接从「文件」里选，挂上就记住这部片了。"
+                         : "进页面就自动找。已经下好字幕的，点「加载本地字幕」从「文件」里选一条，下次开播自动挂。")
                         .font(.system(size: 12))
                         .foregroundColor(Theme.dim)
                         .fixedSize(horizontal: false, vertical: true)
@@ -5238,15 +5229,18 @@ struct PlayerScreen: View {
                     }
 
                     Button {
-                        showSubPanel = false
-                        showSubImporter = true
+                        openLocalSubtitlePicker()
                     } label: {
-                        Text("导入本地")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(Theme.gold)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Capsule().stroke(Theme.gold.opacity(0.4), lineWidth: 1))
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.badge.plus").font(.system(size: 10, weight: .bold))
+                            Text("加载本地字幕")
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Theme.gold)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Theme.gold.opacity(0.16)))
+                        .overlay(Capsule().stroke(Theme.gold.opacity(0.55), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
@@ -5591,14 +5585,6 @@ struct PlayerScreen: View {
         }
     }
 
-    private var allowedSubtitleTypes: [UTType] {        var types: [UTType] = []
-        for ext in SubtitleStore.extensions {
-            if let t = UTType(filenameExtension: ext) { types.append(t) }
-        }
-        if types.isEmpty { types = [.plainText] }
-        return types
-    }
-
     // MARK: - 控制层
 
     private var controls: some View {
@@ -5703,7 +5689,7 @@ struct PlayerScreen: View {
             .buttonStyle(.plain)
 
             Button {
-                showSubImporter = true
+                openLocalSubtitlePicker()
             } label: {
                 Image(systemName: "captions.bubble")
                     .font(.system(size: 19, weight: .semibold))
@@ -8682,29 +8668,78 @@ struct PlayerScreen: View {
         }
     }
 
-    private func handleSubtitlePick(_ urls: [URL]) {
-        guard !urls.isEmpty else { flash("取消选择"); return }
-        // 走字幕库：顺手把 GBK / Big5 转成 UTF-8（不然挂上去是一屏乱码），
-        // 选了好几个也一起收进来，以后开播自动挂
-        let r = SubtitleLibrary.shared.importFiles(urls)
-        // 一次选了好几条的话，优先挂跟当前这部片对得上的那条，别挂错
-        let matched = SubtitleLibrary.shared.entry(for: item)?.url.path
-        if let path = matched ?? r.firstPath {
-            engine.addSubtitle(path: path)
-            engine.setSubVisible(true)
-            subOff = false
-            applySubOffset(path)
-            // 你自己导入的这条：片子自带中文轨也不撤。
-            // 体检结果也一起清掉，免得拿上一条的结论来判这条
-            manualSub = true
-            remoteSub = path
-            localSubHealth = nil
-            localSubHandedOver = false
-            subIsChinese = true
-            flash(r.ok > 1 ? "字幕已挂上（一共导进来 \(r.ok) 条）" : "字幕已挂上")
-        } else {
-            flash("字幕没读进来：看看是不是 .srt / .ass 文件")
+    // MARK: - 加载本地字幕
+
+    /// 从「文件」里挑一条字幕，挂到正在播的这部片上。
+    ///
+    /// 面板里那颗「加载本地字幕」、控制条那颗字幕图标、播放设置里的「载入字幕」，
+    /// 三处都走这一条路 —— 以前三处各弹各的（其中两处还是套在 sheet 里面再弹
+    /// UIDocumentPicker），iPadOS 16 上经常点一下什么也不发生，选了文件也没回调。
+    /// 现在统一：先把自己这些面板收掉，等转场走完再把系统文件选择器直接
+    /// present 到最顶层控制器上。
+    private func openLocalSubtitlePicker() {
+        showSubPanel = false
+        showOptions = false
+        showAudioPanel = false
+        subTip = "正在打开「文件」…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            LocalSubtitlePick.present { urls in
+                self.handleSubtitlePick(urls)
+            } onCancel: {
+                self.subTip = nil
+                self.flash("没选字幕文件")
+            }
         }
+    }
+
+    private func handleSubtitlePick(_ urls: [URL]) {
+        guard !urls.isEmpty else { subTip = nil; flash("没选字幕文件"); return }
+
+        let lib = SubtitleLibrary.shared
+        // 收进字幕库：顺手把 GBK / Big5 转成 UTF-8（不然挂上去是一屏乱码），
+        // 站上下的那种 .zip 字幕包也在这里面直接拆开，不用先解压
+        let r = lib.importLocalFiles(urls)
+
+        guard let fallback = r.firstPath else {
+            let why = r.errors.first ?? "这份认不出来"
+            subTip = why + "。支持 .srt / .ass / .ssa / .vtt，带字幕的 .zip 也能直接选。"
+            flash(why)
+            return
+        }
+
+        // 一次选了好几条：优先挂跟当前这部片对得上的那条，别挂错
+        let picked = Set(r.names)
+        let imported = lib.entries.filter { picked.contains($0.id) }
+        let matchedInPick = lib.entry(for: item).flatMap { e in imported.first(where: { $0.id == e.id }) }
+        let target = matchedInPick?.url.path ?? fallback
+        let entry = imported.first(where: { $0.url.path == target })
+
+        // 挂载走跟自动匹配同一套（体检 → 挂 → 记偏移），
+        // 别在这里另起一条只改面板不动内核的路
+        guard mountLocalSubtitle(target, item: item) else {
+            subTip = "这条字幕一句都解析不出来（时间轴坏了？），换一份再试。"
+            flash("字幕解析不出来，换一份试试")
+            return
+        }
+        // 你自己亲手选的这条：不许自动匹配回头把它抢掉
+        manualSub = true
+
+        // 记住「这条就是这部片的」：下次开播直接挂，不用再选一遍
+        if let e = entry, e.boundItemID != item.id {
+            lib.bind(e, to: item)
+        }
+
+        // 115 浏览器播那条路：同一份字幕也交给页面里的浮层，
+        // 不然网页播还是没字（浮层吃的是 SRT 正文，.ass 那边解不出轴就不动它）
+        if show115Web {
+            let text = (try? String(contentsOfFile: target, encoding: .utf8)) ?? ""
+            if text.contains("-->") { web115Sub = text }
+        }
+
+        let name = URL(fileURLWithPath: target).lastPathComponent
+        let health = localSubHealth.map { " · " + $0.summary } ?? ""
+        subTip = "已加载本地字幕：\(name)" + health + (r.ok > 1 ? "（这次一共进来 \(r.ok) 条）" : "")
+        flash("本地字幕已挂上 · \(name)")
     }
 
     private func timeText(_ s: Double) -> String {

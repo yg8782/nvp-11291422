@@ -374,7 +374,7 @@ struct PlaybackOptionsView: View {
                                     engine.setSubDelay(subDelay)
                                     SubOffsetStore.save(subDelay, for: item)
                                 }
-                                pill("载入字幕", "doc.badge.plus") { onPickSubtitle() }
+                                pill("加载本地字幕", "folder.badge.plus") { onPickSubtitle() }
                             }
                         }
 

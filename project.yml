@@ -96,6 +96,7 @@ targets:
       - path: Sources/Net/MissAVActress.swift
       - path: Sources/Net/RealtimeSource.swift
       - path: Sources/Player/KernelSettings.swift
+      - path: Sources/Player/LocalSubtitlePick.swift
       - path: Sources/Player/MPVPlayerController.swift
       - path: Sources/Player/EmbeddedSubProbe.swift
       - path: Sources/Player/MetalLayer.swift
@@ -162,8 +163,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.304.0"
-        CURRENT_PROJECT_VERSION: "350"
+        MARKETING_VERSION: "4.305.0"
+        CURRENT_PROJECT_VERSION: "351"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

@@ -9,7 +9,6 @@ struct SubtitleLibraryView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var importing = false
     @State private var query = ""
     @State private var binding: SubtitleLibrary.Entry?
     @State private var previewing: SubtitleLibrary.Entry?
@@ -59,14 +58,6 @@ struct SubtitleLibraryView: View {
                         .foregroundColor(Theme.gold)
                 }
             }
-            .sheet(isPresented: $importing) {
-                DocumentPicker(types: [.item], allowsMultiple: true) { urls in
-                    importing = false
-                    _ = lib.importFiles(urls)
-                } onCancel: {
-                    importing = false
-                }
-            }
             .sheet(item: $binding) { entry in
                 SubtitleBindSheet(entry: entry)
                     .environmentObject(store)
@@ -94,7 +85,11 @@ struct SubtitleLibraryView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    importing = true
+                    // 直接弹到最顶层控制器：套 sheet 里再起 UIDocumentPicker，
+                    // iPadOS 16 上经常「点一下没反应」
+                    LocalSubtitlePick.present { urls in
+                        _ = lib.importLocalFiles(urls)
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "square.and.arrow.down")
