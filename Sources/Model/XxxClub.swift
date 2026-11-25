@@ -2385,6 +2385,30 @@ final class XxxClub: ObservableObject {
             case .unknown:
                 // 列表接口没通，不敢推翻，按成功走，后面轮询接着核
                 break
+            case .missing where r.duplicate:
+                // 115 回「任务已存在」：这条它早就收过了。
+                // 任务列表只留最近的一批，早下完、任务被清掉的那条文件其实还在网盘里，
+                // 按片名去盘里把它找出来直接接上，别让用户回网页版再粘一遍（粘了也是同样一句）。
+                if let pc = await Cloud115.shared.searchPickcode(name: records[i].title) {
+                    records[i].submittedAt = Date().timeIntervalSince1970
+                    if await resolve(idx: i, rawID: pc, name: records[i].title) {
+                        records[i].wanted = false
+                        save()
+                        if let item = Self.card(records[i]) { return .ready(item) }
+                    }
+                    records[i].status = 1
+                    records[i].wanted = true
+                    save()
+                    return .queued(records[i].note.isEmpty ? "网盘里已经有这部了，正在接上" : records[i].note)
+                }
+                records[i].status = -1
+                records[i].submittedAt = 0
+                records[i].wanted = false
+                records[i].note = "115 说这条它早就收过了（重复任务），但任务列表和网盘里都没找到现成的文件——"
+                    + "要么还在排队，要么任务早被清了。过几分钟再点这张卡核一次；"
+                    + "实在没有就点「复制磁力」挑另一条种子。"
+                save()
+                return .failed(records[i].note)
             case .missing:
                 records[i].status = -1
                 records[i].submittedAt = 0

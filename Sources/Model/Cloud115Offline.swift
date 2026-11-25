@@ -155,16 +155,16 @@ final class Cloud115Offline {
     }
 
     /// 把一个磁力链丢进 115 云下载。cid 是保存目录（"0" = 根目录）。
-    func submit(magnet: String, cid: String = "0") async -> (ok: Bool, note: String) {
+    func submit(magnet: String, cid: String = "0") async -> (ok: Bool, note: String, duplicate: Bool) {
         defer { lastSubmitTrace = lastTrace }
         guard let cookie = Cloud115.shared.savedCookie, !cookie.isEmpty else {
             lastTrace = "还没有 115 登录态"
-            return (false, "115 还没登录，先把网盘登录上")
+            return (false, "115 还没登录，先把网盘登录上", false)
         }
         let plan = Self.submitPlan(raw: magnet)
         guard !plan.isEmpty else {
             lastTrace = "这条里找不到 infohash：\(String(magnet.prefix(80)))"
-            return (false, "这条链接里找不到 infohash，没法离线下载")
+            return (false, "这条链接里找不到 infohash，没法离线下载", false)
         }
         lastTrace = "提交形态：" + plan.map { $0.label }.joined(separator: " → ")
 
@@ -180,12 +180,13 @@ final class Cloud115Offline {
             traces.append("\(a.label)：\(r.trace)")
             if r.ok {
                 lastTrace = traces.joined(separator: " ／ ")
-                return (true, "")
+                return (true, "", false)
             }
-            // 115 说「已经有这条了」——那就是成了，交给后面的列表核实
-            if r.note.contains("重复") {
+            // 115 说「已经有这条了」——任务早就在它那边了，但这不等于盘里已经有这部片：
+            // 可能早就下完（任务被清了）、也可能还挂着。交给上层去核，别当失败。
+            if r.note.contains("重复") || r.note.contains("已存在") {
                 lastTrace = traces.joined(separator: " ／ ")
-                return (true, "")
+                return (true, "", true)
             }
             notes.append(r.note)
             if Self.stopAfter(r.note) { fatal = true; break }
@@ -195,16 +196,16 @@ final class Cloud115Offline {
         if !fatal, let first = plan.first, let link = Self.api(first.ac),
            let r = await kernelCall(url: link, form: first.form(cid: cid), cookie: cookie) {
             traces.append("内核·\(first.label)：\(r.trace)")
-            if r.ok || r.note.contains("重复") {
+            if r.ok || r.note.contains("重复") || r.note.contains("已存在") {
                 lastTrace = traces.joined(separator: " ／ ")
-                return (true, "")
+                return (true, "", r.note.contains("重复") || r.note.contains("已存在"))
             }
             notes.append(r.note)
         }
 
         lastTrace = traces.isEmpty ? "一次都没发出去" : traces.joined(separator: " ／ ")
         let note = notes.first(where: { !$0.isEmpty }) ?? "云下载没接上"
-        return (false, note)
+        return (false, note, false)
     }
 
     private struct Reply {

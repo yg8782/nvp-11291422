@@ -4,7 +4,14 @@ on:
     branches: [ main ]
   workflow_dispatch:
 jobs:
-  probe:
+  probe-linux:
+    name: probe ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: hello
+        run: uname -a
+  probe-macos-intel:
     name: probe macos-13
     runs-on: macos-13
     timeout-minutes: 10
@@ -13,4 +20,3 @@ jobs:
         run: |
           uname -a
           xcodebuild -version || true
-          ls /Applications | grep -i xcode || true
