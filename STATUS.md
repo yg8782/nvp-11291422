@@ -1,5 +1,22 @@
 # NightVault · 4.315.0 / 362
 
+## 出包记录（2026-11-25 23:40）
+
+- Actions run 45642325145 · `e0e8a75` · completed success
+- 产物核对：`CFBundleShortVersionString 4.315.0` / `CFBundleVersion 362` / `com.nightvault.player`
+- 二进制里 `Sophia Locke` 字符串 13 处，专题表确实编进去了
+- 交付文件：`NightVault_4.315.0_362.ipa`（36.9MB）
+
+## 用户口径确认（2026-11-25 夜续）
+
+用户原话：「Interracial / BBC 我不做黑人专题，做的是索菲娅专题」。
+
+- 专题里**不设**任何肤色/种族类目，也**不设** Interracial / BBC 筛选格。
+- 已知她名下 Dogfart 系那批（Black Owned / Cuckold Sessions / Interracial Pass /
+  Big Cock Bully）**一条都不进这一格**。
+- 这一格的口径只有一条：她本人 + 一对一 + 1080P 起，4K 排前。
+- 以后往这一格加片子，只按「场次形态 + 画质 + 时长」筛，不按肤色分栏。
+
 ## 这一轮（用户 2026-11-25 夜：要 Sophia Locke 的专题）
 
 ### 需求
