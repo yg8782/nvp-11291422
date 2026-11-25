@@ -591,12 +591,14 @@ final class CoverStore: ObservableObject {
             }
             let snapshotHits = self.hits
             let snapshotMiss = self.miss
+            let hk = self.hitsKey
+            let mk = self.missKey
             DispatchQueue.global(qos: .utility).async {
                 if let d = try? JSONEncoder().encode(snapshotHits) {
-                    UserDefaults.standard.set(d, forKey: CoverStore.hitsKey)
+                    UserDefaults.standard.set(d, forKey: hk)
                 }
                 if let d = try? JSONEncoder().encode(snapshotMiss) {
-                    UserDefaults.standard.set(d, forKey: CoverStore.missKey)
+                    UserDefaults.standard.set(d, forKey: mk)
                 }
             }
         }
