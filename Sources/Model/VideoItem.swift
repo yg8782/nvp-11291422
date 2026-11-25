@@ -96,6 +96,11 @@ struct VideoItem: Identifiable, Hashable {
         // 用户核过专区里混着的那几条 1080，就是这么被算成 4K 的。
         let hay = (title + " " + fileName).lowercased()
         if hay.contains("1080p") || hay.contains("1080i") { return false }
+        // 画质字段（站上详情页那个分类）自己写明是 1080 / 720 / 480 的，同样不算 4K。
+        // 用户点出来的就是这种：片名里没写 1080p，但站上把这条归在 1080 档，
+        // 上游又给它打了「4K」标 —— 以前只看片名，于是它带着 1080P 角标混进 4K 区。
+        let r = res.uppercased()
+        if r.contains("1080") || r.contains("720") || r.contains("480") { return false }
         if qualityRank == 3 { return true }
         if tags.contains("4K") { return true }
         return playPath.lowercased().contains("/4k/")
@@ -403,20 +408,6 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 欧美TVB 这一区只收 4K（默认开）。
-    ///
-    /// 这一区的定位就是「8 大厂的新片、画质 4K」，所以默认只留 4K。
-    /// 留一个开关不是为了宽松，是给「4K 还没下全」的时候一个退路：
-    /// 离线那批还在 115 里排队时，这一区不至于空着。
-    /// 开关在主屏这一区顶上那一行（周更条）里，一键切。
-    static var eutvbOnly4K: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: "nv.eutvb.only4k") == nil { return true }
-            return UserDefaults.standard.bool(forKey: "nv.eutvb.only4k")
-        }
-        set { UserDefaults.standard.set(newValue, forKey: "nv.eutvb.only4k") }
-    }
-
     /// 收藏要看外部状态，单独处理
     func matches(_ item: VideoItem, favorites: Set<String>) -> Bool {
         switch self {
@@ -489,8 +480,10 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             //   · 4K 用的是 is4KQuality（res 字段 + 4K 标签 + 4K 播放路径，三路认）
             // Slayed / Vixen Plus 照旧不算，别人家的厂牌名也算不出来。
             guard !item.strictStudio.isEmpty else { return false }
-            if VaultCategory.eutvbOnly4K { return item.is4KQuality }
-            return true
+            // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
+            // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），
+            // 这一区就会连 1080 一起铺出来，卡片上明写着 1080P 还躺在 4K 区里。
+            return item.is4KQuality
         case .xxxclub:
             // 这一区不吃商品库：片全在 XxxClub 自己的片墙里，主屏用专门页面渲染。
             // 这里返回 false 是为了别让 store 那边的筛选把它当普通区算一遍。

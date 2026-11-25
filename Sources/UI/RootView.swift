@@ -26,8 +26,12 @@ struct RootView: View {
     @State private var importMsg: String?
     /// 欧美 8 大厂周更的进度（跑的时候这一行会跟着变）
     @ObservedObject private var weekly = StudioWeekly.shared
-    /// 欧美TVB 只收 4K（这一区的默认口径）。改完让 store 重算一次筛选。
-    @State private var euOnly4K = VaultCategory.eutvbOnly4K
+    /// 欧美TVB 区顶上那排「官网新片」点开的那一场
+    @State private var officialPick: VGScene?
+    /// 官网总账读完 / 更新后把那一排刷一遍
+    @State private var officialTick = 0
+    /// 片墙（XXXClub）本体：只为了官网总账更新后这一排能刷出来
+    @ObservedObject private var club = XxxClub.shared
     /// 只留本地：开着的时候顶栏挂一个小标，别让人忘了自己在断网状态
     @ObservedObject private var localOnly = LocalOnlyMode.shared
     /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
@@ -420,25 +424,15 @@ struct RootView: View {
 
             Spacer(minLength: 6)
 
-            // 这一区只放 4K：默认开。给一颗能点的：
-            // 4K 那批还在 115 里离线时，先临时放宽看看 1080 的，不至于空一屏。
-            Button {
-                euOnly4K.toggle()
-                VaultCategory.eutvbOnly4K = euOnly4K
-                store.invalidateFilter()
-            } label: {
-                Text(euOnly4K ? "只收 4K" : "全部画质")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(euOnly4K ? Theme.gold : Theme.dim)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().stroke(euOnly4K ? Theme.gold.opacity(0.55)
-                                                  : Color.white.opacity(0.16),
-                                         lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
+            // 这一区就是「8 系列 · 只收 4K」，固定口径，不再给能关的开关。
+            // 以前那颗「全部画质 / 只收 4K」的开关关过一次，这一区就整片铺出 1080，
+            // 卡片上明写着 1080P 还躺在 4K 区里 —— 用户指的就是这个。
+            Text("只收 4K")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(Theme.gold)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(Capsule().stroke(Theme.gold.opacity(0.55), lineWidth: 1))
 
             Button {
                 Task { await StudioWeekly.shared.runNow() }
@@ -1029,6 +1023,10 @@ struct RootView: View {
                             .padding(.bottom, 12)
                     }
 
+                    if euZone {
+                        officialNewBar
+                    }
+
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap),
                                              count: cols),
                               alignment: .leading,
@@ -1128,7 +1126,151 @@ struct RootView: View {
                 // 从主屏切到收藏页时 onAppear 不一定再走一遍：这条兜住
                 if now == .favorite { Task { await store.autoFillFavorites() } }
             }
+            .onReceive(NotificationCenter.default.publisher(for: VixenGroupCatalog.readyNote)) { _ in
+                // 官网总账是开机后异步读的：读完了把顶上那排「官网新片」刷出来
+                officialTick &+= 1
+            }
+            .sheet(isPresented: Binding(get: { officialPick != nil },
+                                        set: { if !$0 { officialPick = nil } })) {
+                if let s = officialPick { officialNewDetail(s) }
+            }
         }
+    }
+
+    // MARK: - 官网新片（官网已发、站上还没搬）
+
+    /// 用户原话：「今天官网新片客户端上根本就没更新，你看看官网就知道了」。
+    ///
+    /// 站上（XXXClub）搬新片天生迟一两天：官网 11-25 发的，站上要等搬运。
+    /// 等不到的这一两天，这一区看着就像停更。所以把官网总账里
+    /// 「比手上最新一条还新」的场次直接摆出来——官方封面、官方日期、官方演员，
+    /// 卡片上写清「站上还没资源」，不冒充当可播的片。
+    private var officialNewBar: some View {
+        let scenes = club.officialNewScenes
+        return Group {
+            if scenes.isEmpty {
+                EmptyView()
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.gold)
+                        Text("官网新片 · 站上还没资源 \(scenes.count) 部")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Theme.gold)
+                        Spacer(minLength: 6)
+                        Text("站上搬来后点「更新片单」")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Theme.dim)
+                            .lineLimit(1)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 12) {
+                            ForEach(scenes, id: \.id) { s in
+                                Button { officialPick = s } label: { officialNewCell(s) }
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .padding(.horizontal, 26)
+                .padding(.bottom, 14)
+            }
+        }
+    }
+
+    private func officialNewCell(_ s: VGScene) -> some View {
+        let cw: CGFloat = 118
+        let ch = cw * 362 / 320
+        return VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .bottomLeading) {
+                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                           corner: 9,
+                           fallback: s.title,
+                           vignette: true,
+                           maxPixel: 380,
+                           tallFit: true)
+                    .frame(width: cw, height: ch)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Text("站上还没资源")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(5)
+            }
+            Text(s.series)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(Theme.gold)
+                .lineLimit(1)
+            Text(s.title)
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.text.opacity(0.9))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            Text(s.date)
+                .font(.system(size: 10))
+                .foregroundColor(Theme.dim)
+                .lineLimit(1)
+        }
+        .frame(width: cw, alignment: .leading)
+    }
+
+    /// 点开一场「官网新片」：官方封面 + 官方日期 + 演员，并说明站上还没有。
+    private func officialNewDetail(_ s: VGScene) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(s.series)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(Theme.gold)
+                Spacer(minLength: 0)
+                Button { officialPick = nil } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.dim)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                               corner: 12,
+                               fallback: s.title,
+                               maxPixel: 900,
+                               tallFit: true)
+                        .frame(width: 240, height: 240 * 362 / 320)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Text(s.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("发片日期 \(s.date)")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Theme.gold)
+                    if !s.models.isEmpty {
+                        Text("演员 " + s.models.joined(separator: "、"))
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("这是官网已经发出的新片,站上(XXXClub)还没搬进来。站上一有资源,点主屏顶上「更新片单」就会进这一区。")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bg.ignoresSafeArea())
     }
 }
 

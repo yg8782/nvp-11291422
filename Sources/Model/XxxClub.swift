@@ -176,10 +176,21 @@ final class XxxClub: ObservableObject {
         }
     }
 
-    /// 这条算不算 4K（老记录里 quality 可能写成 2160P / UHD）
+    /// 这条算不算 4K。
+    ///
+    /// 用户点出来的是这一种：卡片角标明写 1080P，却躺在「只收 4K」的片区里。
+    /// 根在这儿 —— 以前只认 `quality` 字段，而这个字段在入库时
+    /// 「抓不到画质就一律写成 4K」（见 merge）。于是一堆 1080 的老片被盖上了 4K 章。
+    /// 现在片名 / 文件名的证据优先：明写 1080p、720p 的一律不是 4K，不管字段怎么写。
     static func is4K(_ r: Record) -> Bool {
+        let hay = (r.title + " " + (r.fname ?? "")).uppercased()
+        if hay.contains("1080P") || hay.contains("1080I")
+            || hay.contains("720P") || hay.contains("480P") { return false }
         let q = r.quality.uppercased()
-        return q.contains("4K") || q.contains("2160") || q == "UHD"
+        if q.contains("1080") || q.contains("720") || q.contains("480") { return false }
+        if q.contains("4K") || q.contains("2160") || q == "UHD" { return true }
+        // 字段空着（站上那页没写画质）就看片名：写着 2160p / 4K / UHD 的算
+        return hay.contains("2160P") || hay.contains("2160") || hay.contains("4K") || hay.contains("UHD")
     }
 
     static func isBigStudio(_ name: String) -> Bool {
@@ -345,13 +356,19 @@ final class XxxClub: ObservableObject {
         // 只按日期倒序的话，一家厂牌一晚上连发几部，整屏就全是它
         // （TushyRaw 连着四张，看着像重复，其实是四部不同的片）。
         // 这里先按厂牌分桶，再轮流取：第一屏天然是各家最新一条。
-        let pairs = records.compactMap { r -> (studio: String, card: VideoItem)? in
+        //
+        // 但分桶之前**必须先按发行日期排一遍**：spreadStudios 是「按天切、天序照入参」，
+        // 入参是记录数组原本的顺序（入库先后），不是日期顺序。以前漏了这一步，
+        // 一部 2021 年的老片被站上今天重搬，天序就跟着它入库的位置往前插
+        // —— 顶上一排看到 2021 年的片，就是这儿来的。
+        let ordered = records.compactMap { r -> (record: Record, studio: String, card: VideoItem)? in
             // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
             // 「全部」那一档在视图里再滤掉，跟原来一样。
             guard let c = Self.makeCard(r, hideLocal: false) else { return nil }
-            return (Self.studioBucket(r), c)
+            return (r, Self.studioBucket(r), c)
         }
-        cards = Self.spreadStudios(pairs)
+        .sorted { Self.newer($0.record, $1.record) }
+        cards = Self.spreadStudios(ordered.map { (studio: $0.studio, card: $0.card) })
         rebuildCoverIndex()
     }
 
@@ -715,6 +732,46 @@ final class XxxClub: ObservableObject {
         }
     }
 
+    /// 官网已经发了、但片墙上还没有的那几场。
+    ///
+    /// 只拿来在「欧美TVB」区顶上摆一排提示，不进主库、不算可播片。
+    /// 站上哪天一搬进来，这一排自然少一条。
+    ///
+    /// 用户原话：「今天官网新片客户端上根本就没更新，你看看官网就知道了」。
+    /// 以前是拿「这一家手上最新到哪天」当基准去比：索引一滞后，官网今天发的那场
+    /// 永远比墙上最新那条差一截，于是这一排永远是空的（看着就是客户端没更新）。
+    /// 现在改成按日期开窗：官网最近两周发过的场次里，墙上还没有的就摆出来，
+    /// 今天发的排最前面 —— 谁家今天发了新片，一眼能看见。
+    var officialNewScenes: [VGScene] {
+        guard !records.isEmpty else { return [] }
+        // 墙上已经有的：官网场景 id 优先；没有 id 的老记录按「系列 + 发片日期」认
+        var have = Set<String>()
+        for r in records {
+            let d = String((r.date.isEmpty ? (r.addedAt ?? "") : r.date).prefix(10))
+            if let id = r.vg, !id.isEmpty { have.insert("id:" + id) }
+            if let s = r.series, !s.isEmpty, d.count >= 10 {
+                have.insert("sd:" + MagnetParse.flatLower(s) + "|" + d)
+            }
+        }
+        let today = VideoItem.dayString(Date())
+        guard let startDate = Calendar.current.date(byAdding: .day, value: -14, to: Date()) else { return [] }
+        let start = VideoItem.dayString(startDate)
+        var out: [VGScene] = []
+        var seen = Set<String>()
+        for series in VixenGroupCatalog.seriesNames {
+            var per = 0
+            for s in VixenGroupCatalog.shared.scenes(series: series, from: start, through: today) {
+                if have.contains("id:" + s.id) { continue }
+                if have.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date) { continue }
+                guard seen.insert(s.id).inserted else { continue }
+                out.append(s)
+                per += 1
+                if per >= 4 { break }
+            }
+        }
+        return out.sorted { $0.date > $1.date }
+    }
+
     /// 分桶用的厂牌名：记录上有就用记录的，空着从片名里认，都认不出归到一堆。
     /// 只做归一化，不把 Tushy / TushyRaw 合成一家——它们是两个厂牌，合了又变成刷屏。
     private static func studioBucket(_ r: Record) -> String {
@@ -949,15 +1006,17 @@ final class XxxClub: ObservableObject {
         let studioName = Self.studioName(r)
         if filtered {
             // 用户的口径：
-            //   · 8 大厂 —— 只要 4K（1080 的一律不上墙）
+            //   · 8 系列 —— 只要 4K（1080 的一律不上墙）
             //   · 其他厂 —— 不限画质，但同一部片的多个版本里取最高画质那一版
             //     （这一步在 collapse/better 里做：先比 4K、再比体积）
             //   · 顶栏那颗「只收 4K」是额外的一道全局过滤，默认关
-            if onlyStudios {
-                if !isBigStudio(studioName) || !is4K(r) { return nil }
-            } else if only4K && !is4K(r) {
-                return nil
-            }
+            //
+            // 8 系列这条是**无条件的**：以前它挂在「只看 8 系列」那颗开关下面，
+            // 开关一关，1080 的卡就跟着铺上来（用户截图里那张 Deeper 1080P 就是）。
+            // 八家的片只有 4K 才上墙，跟开关无关；开关管的是「别家要不要一起显示」。
+            if isBigStudio(studioName), !is4K(r) { return nil }
+            if onlyStudios && !isBigStudio(studioName) { return nil }
+            if only4K && !is4K(r) { return nil }
             // 已经在本地（「欧美TVB」区）下好、115 直链能播的，片墙不再给「点开就下」的卡：
             // 这部不需要再下一次了，去处由顶栏那条「本地已下载完成」统一交代。
             // 搜索态（filtered = false）也不过这道 —— 用户主动搜的片，得让他看见、
@@ -2034,9 +2093,16 @@ final class XxxClub: ObservableObject {
         var added = 0
 
         for h in hits {
+            // 画质字段的填法：片名里明写 1080p 的一律按 1080P 记（站上标签再写 4K 也不认，
+            // 用户点出来的那批「角标 1080P 却躺在 4K 区」就是这么来的）；
+            // 片名写 2160p/4K 或者确实从 4K 分类抓来的才算 4K；其它就按站上给的记，空着就空着。
+            let hay = h.title.uppercased()
+            var q = h.quality
+            if hay.contains("1080P") || hay.contains("1080I") { q = "1080P" }
+            else if hay.contains("720P") { q = "720P" }
+            else if h.is4K || hay.contains("2160") || hay.contains("4K") || hay.contains("UHD") { q = "4K" }
             // 空画质 = 从 4K 分类里抓来的，按 4K 算：站上那一栏本身就只有 2160p，
             // 标题里不一定写 2160p，不这么算整区会空一片。
-            let q = h.is4K ? "4K" : (h.quality.isEmpty ? "4K" : h.quality)
             // 列表页没给厂牌时，从片名里认一个写进记录：
             // 不写的话，这条记录永远是「无厂牌」，既进不了 8 大厂筛选，也排不进厂牌分桶。
             var st = h.studio

@@ -190,6 +190,24 @@ final class VixenGroupCatalog {
     }
 
     /// 按 id 取官方场景（有的记录只存了 id）
+    /// 某一系列里、发片日期落在 [from, through] 这几天的场次，新的在前。
+    ///
+    /// 片墙顶上那条「官网新片」用它：按日期开窗，而不是拿「墙上最新到哪天」当基准。
+    /// 用户点出来的问题就是基准法算不动 —— 索引滞后两天，官网今天发的那场就永远差一截，
+    /// 结果是「今天官网新片客户端上根本没更新」。
+    func scenes(series: String, from: String, through: String, limit: Int = 6) -> [VGScene] {
+        guard !from.isEmpty, !through.isEmpty, from <= through else { return [] }
+        lock.lock()
+        let list = bySeries[series] ?? []
+        lock.unlock()
+        var out = list.map(\.scene).filter {
+            !$0.cover.isEmpty && $0.date >= from && $0.date <= through
+        }
+        out.sort { $0.date > $1.date }
+        // 一家最多几条就够摆一屏，别把这一排变成官网目录
+        return Array(out.prefix(limit))
+    }
+
     func scene(id: String) -> VGScene? {
         lock.lock(); defer { lock.unlock() }
         return byID[id]

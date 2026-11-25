@@ -33,10 +33,17 @@ struct XxxClubView: View {
     @State private var showVerify = false
     /// 图集（长按卡片看这一部的全套截图）
     @State private var gallery: XxxClub.Record? = nil
+    /// 点开的「官网新片」（官网已发、站上还没搬来的那几场）
+    @State private var officialPick: VGScene?
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            // 官网今天发的、站上还没搬来的片：以前只有「欧美TVB」区顶上有一排，
+            // 片墙这边完全看不到，用户体感就是「客户端根本没更新」。
+            if actorFilter == nil, !club.searching, !club.officialNewScenes.isEmpty {
+                officialNewStrip
+            }
             if actorFilter == nil, !club.searching, !club.actors.isEmpty { actorBar }
             content
         }
@@ -52,6 +59,10 @@ struct XxxClubView: View {
         }
         .sheet(item: $gallery) { r in
             XxxClubGallery(record: r) { gallery = nil }
+        }
+        .sheet(isPresented: Binding(get: { officialPick != nil },
+                                    set: { if !$0 { officialPick = nil } })) {
+            if let s = officialPick { officialNewDetail(s) }
         }
         .sheet(isPresented: $showVerify) {
             SiteVerifyView(base: XxxClub.verifyBase) { ok in
@@ -109,6 +120,132 @@ struct XxxClubView: View {
             club.readyItem = nil
             playItem = ready
         }
+    }
+
+    // MARK: - 官网新片（官网已发、站上还没搬）
+
+    /// 用户原话：「今天官网新片客户端上根本就没更新，你看看官网就知道了」。
+    ///
+    /// 站上搬新片天生迟一两天。官网总账里已经有今天这场，就得先摆出来，
+    /// 让人看见「今天确实有新片，只是站上还没资源」，而不是一片「停更」的样子。
+    private var officialNewStrip: some View {
+        let scenes = Array(club.officialNewScenes.prefix(12))
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                Text("官网新片 \(scenes.count) 部 · 站上还没资源")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                Spacer(minLength: 6)
+                Text("官网今日已发")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Theme.dim)
+                    .lineLimit(1)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 11) {
+                    ForEach(scenes, id: \.id) { s in
+                        Button { officialPick = s } label: { officialNewCell(s) }
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    private func officialNewCell(_ s: VGScene) -> some View {
+        let cw: CGFloat = 104
+        let ch = cw * 362 / 320
+        return VStack(alignment: .leading, spacing: 4) {
+            ZStack(alignment: .bottomLeading) {
+                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                           corner: 8,
+                           fallback: s.title,
+                           vignette: true,
+                           maxPixel: 360,
+                           tallFit: true)
+                    .frame(width: cw, height: ch)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("还没资源")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                    .padding(.horizontal, 4).padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(4)
+            }
+            Text(s.series)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(Theme.gold)
+                .lineLimit(1)
+            Text(s.title)
+                .font(.system(size: 9.5))
+                .foregroundColor(Theme.text.opacity(0.88))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            Text(s.date)
+                .font(.system(size: 9))
+                .foregroundColor(Theme.dim)
+                .lineLimit(1)
+        }
+        .frame(width: cw, alignment: .leading)
+    }
+
+    private func officialNewDetail(_ s: VGScene) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                           corner: 10,
+                           fallback: s.title,
+                           vignette: false,
+                           maxPixel: 500,
+                           tallFit: true)
+                    .frame(width: 96, height: 96 * 362 / 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(s.series)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Theme.gold)
+                    Text(s.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("发行 \(s.date)")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim)
+                    if !s.models.isEmpty {
+                        Text(s.models.joined(separator: " · "))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Theme.dim)
+                            .lineLimit(3)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            Text("官网今天已经发了这一场，站上（XXXClub）还没搬资源，所以还下不了。搬来之后点顶栏「更新片单」，它就会进片墙。")
+                .font(.system(size: 12))
+                .foregroundColor(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                officialPick = nil
+            } label: {
+                Text("知道了")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 10).stroke(Theme.gold.opacity(0.5)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bg.ignoresSafeArea())
     }
 
     // MARK: - 顶栏

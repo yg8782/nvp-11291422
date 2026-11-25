@@ -1536,7 +1536,7 @@ final class AppStore: ObservableObject {
     var studiosInLibrary: [String] {
         // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
         // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
-        let only4K = section == .home && category == .eutvb && VaultCategory.eutvbOnly4K
+        let only4K = section == .home && category == .eutvb
         // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
         let strict = section == .home && category == .eutvb
         return VideoItem.studios.filter { name in
