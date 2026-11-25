@@ -368,6 +368,9 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     case xxxclub
     case melissa
     case jessi
+    /// Sophia Locke 专题：一对一长片，全部 1080P 起，4K 优先。
+    /// 条目不在片单里，在 `SophiaSpecial` 那份内置表里，走独立页面渲染。
+    case sophia
     case milfy
     case local
     case favorite
@@ -401,6 +404,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .xxxclub:     return "XXXClub 在线"
         case .melissa:     return "Melissa Stratton"
         case .jessi:       return "Jessi Rae"
+        case .sophia:      return "Sophia Locke"
         case .milfy:       return "MILFY"
         case .local:       return "本地视频"
         case .favorite:    return "我的收藏"
@@ -434,6 +438,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .xxxclub:     return "bolt.horizontal"
         case .melissa:     return "sparkles.rectangle.stack"
         case .jessi:       return "flame.fill"
+        case .sophia:      return "heart.circle.fill"
         case .milfy:       return "crown.fill"
         case .local:       return "folder.badge.plus"
         case .favorite:    return "heart.fill"
@@ -538,6 +543,10 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             return item.tags.contains("Melissa Stratton")
         case .jessi:
             return item.tags.contains("Jessi Rae")
+        case .sophia:
+            // 跟磁力库 / XXXClub 一样：条目不在片单里，这一格有专门页面渲染。
+            // 这里返回 false，别让 store 把整库片当她的片筛一遍。
+            return false
         case .milfy:
             return item.tags.contains("MILFY") || item.label.uppercased() == "MILFY"
         case .local:

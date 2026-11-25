@@ -416,7 +416,7 @@ struct RootView: View {
         // 「知名女优」「国产」这两格也一起撤了。
         let list: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
                                      .western, .eu4k, .kakaSub, .eutvb, .eutvbPack,
-                                     .xxxclub, .melissa, .jessi, .ltxLadaPack, .local,
+                                     .xxxclub, .melissa, .jessi, .sophia, .ltxLadaPack, .local,
                                      .cloud115]
         return list
     }
@@ -774,6 +774,10 @@ struct RootView: View {
 
     private var headerCountText: String {
         if store.section == .rank { return "按上架时间排序 · \(visibleItems.count) 部" }
+        // 专题这一格不读片单，计数得走它自己那份表，不然顶上是「共 0 部」
+        if store.section == .home && store.category == .sophia {
+            return "共 \(SophiaSpecial.all.count) 部 · 4K \(SophiaSpecial.uhdCount) 部 · 1080P 起"
+        }
         return "共 \(visibleItems.count) 部"
     }
 
@@ -794,6 +798,10 @@ struct RootView: View {
                 // 数据不走 store，全在 XxxClub 自己那儿
                 XxxClubView()
                     .environmentObject(store)
+            } else if store.section == .home && store.category == .sophia {
+                // Sophia Locke 专题：一对一长片，1080P 起、4K 优先。
+                // 条目是内置表，不读片单，所以不经过 store 的筛选。
+                SophiaSpecialView()
             } else if store.section == .home && store.category == .cloud115 {
                 Cloud115LibraryView()
             } else if store.loading && store.items.isEmpty {
