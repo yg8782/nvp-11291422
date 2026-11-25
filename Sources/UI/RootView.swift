@@ -24,6 +24,8 @@ struct RootView: View {
     /// 导入进度 0...1，-1 表示还没开始
     @State private var importPct: Double = -1
     @State private var importMsg: String?
+    /// 长按卡片「在 115 里删除」：先记下这一条，确认框里问一次
+    @State private var pendingCloudDelete: VideoItem?
     /// 欧美 8 大厂周更的进度（跑的时候这一行会跟着变）
     @ObservedObject private var weekly = StudioWeekly.shared
     /// 欧美TVB 区顶上那排「官网新片」点开的那一场
