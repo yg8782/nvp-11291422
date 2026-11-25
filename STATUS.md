@@ -1,5 +1,22 @@
 # 夜匣 · 当前状态（2026-11-25）
 
+## 345 这一轮（用户截图：八个系列的卡片整面墙空白胶片，只有零星一两张有图）
+### 病根
+官图全部直连各家官网 CDN（`cdn.vixen.com` / `cdn.blacked.com` …）。用户网络里这些域名
+连不上（TLS/SNI 被掐），`ImageStore` 连续两张失败就把该主机压 3 分钟 → 走官图的片全空白；
+站上那批图（imgxclub）一直正常，所以只有这八个系列空。343 版还不认 `application/octet-stream`，也会全空。
+### 这一版的修法
+1. **官图全部搬到自家站**：3910 张原图（原尺寸 640×724、原样不压）上传到
+   `https://magnet-vault.web.zaka.live/vg/<sha256(原地址)前20位>.jpg`（398MB，rsync 完毕）。
+2. 新增 `Sources/Net/CoverMirror.swift`：官网 CDN 的地址运行时按同一算法换成镜像地址；
+   镜像根地址进站点配置 `cover.mirror`，以后换机器不用重装。
+3. `AppStore.computeCoverURL` 出口统一过镜像；片墙下载列表、演员栏两处直连也改了。
+4. 卡片 `CardCover` 改三级回退：镜像 → 官网原址 → 站上原图；`CoverImage` 换地址时重置失败回调。
+### 以后重新镜像
+`Resources/vixen-group.json` 的 `scenes[].cover` 逐个 curl 到 `vg/`，再
+`rsync -az vg root@部署机:/var/www/magnet-vault/`。地址变了就是新文件名，得重跑一遍。
+
+
 ## 344 这一轮（用户截图：点 Tushy 一片空白，八个系列全都没封面）
 
 ### 三个病根
