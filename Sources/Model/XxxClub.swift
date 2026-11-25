@@ -305,9 +305,9 @@ final class XxxClub: ObservableObject {
                 if !scene.date.isEmpty, records[i].date != scene.date {
                     records[i].date = scene.date; changed = true
                 }
-                if !scene.cover.isEmpty, records[i].cover != scene.cover {
+                if !scene.displayCover.isEmpty, records[i].cover != scene.displayCover {
                     if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
-                    records[i].cover = scene.cover; changed = true
+                    records[i].cover = scene.displayCover; changed = true
                 }
                 continue
             }
@@ -316,7 +316,7 @@ final class XxxClub: ObservableObject {
             records[i].vg = scene.id
             records[i].vgTitle = scene.title
             if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
-            if !scene.cover.isEmpty { records[i].cover = scene.cover }
+            if !scene.displayCover.isEmpty { records[i].cover = scene.displayCover }
             if !scene.date.isEmpty { records[i].date = scene.date }
             changed = true
         }
@@ -988,6 +988,27 @@ final class XxxClub: ObservableObject {
 
     /// 别处来借封面：片名 / 厂牌 / 发行日期对得上「同一部片」就还那张原图，
     /// 片墙上没有这部（或者它也没图）就返回 nil，调用方照自己的老路兜底。
+    /// 只走「厂牌 + 日期 + 片名全对上」这一条，一点相似度都不掺。
+    ///
+    /// 给「欧美TVB 中文合集」那种老片格子用：那一格以前完全不借图，
+    /// 结果九成卡片空着；可放开来借（下面那个 `cover` 的后两条路）又会
+    /// 把 B 片的图贴到 A 片上。这里只留最硬的那条：厂牌、日期、片名
+    /// 三样全对得上才算同一部，对不上宁可空着。
+    func coverStrict(title: String, studio: String, date: String) -> String? {
+        guard !coverIndex.isEmpty else { return nil }
+        let key = Self.filmKey(title: title, studio: studio, date: date)
+        let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let head = parts.isEmpty ? "" : String(parts[0])
+        let body = parts.count > 2 ? String(parts[2]) : ""
+        guard !body.isEmpty else { return nil }
+        let tokens = body.split(separator: "-").map(String.init)
+        let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+        for c in coverIndex[lead] ?? [] where Self.sameFilm(c.tokens, tokens) {
+            return c.cover
+        }
+        return nil
+    }
+
     func cover(title: String, studio: String, date: String) -> String? {
         if coverIndex.isEmpty && coverNameIndex.isEmpty && coverPool.isEmpty { return nil }
         // 一、厂牌+日期+片名全对上，最可靠

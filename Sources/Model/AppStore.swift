@@ -960,15 +960,17 @@ final class AppStore: ObservableObject {
         // 官网那张图先换到咱们自己的镜像站再往下走：
         // 官网 CDN（cdn.vixen.com 那几家）在用户网络里连不上，直连就是整面墙空白。
         guard let raw = computeCoverURLRaw(for: item, thumb: thumb) else { return nil }
-        return CoverMirror.mapIfNeeded(raw)
+        return CoverMirror.mapIfNeeded(raw, thumb: thumb)
     }
 
     private func computeCoverURLRaw(for item: VideoItem, thumb: Bool = false) -> URL? {
         // Vixen Group 八个系列：封面用官网那张（用户要的「正规官图」）。
         // 只认官网核过的场景，没核过的不硬凑 —— 凑一张别片的图比没图更糟。
-        if let scene = item.vixenScene, !scene.cover.isEmpty,
+        // 用官网那张**横版**原图（1256×704）：用户要的就是「封面跟官网一致、规格也一致」。
+        // 老总账没有 wide 字段时 displayCover 自动退回竖版，不会整条没图。
+        if let scene = item.vixenScene, !scene.displayCover.isEmpty,
            !packCoverBlocked.contains(item.id),
-           Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.cover) {
+           Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.displayCover) {
             return u
         }
         if item.source == "local" {
@@ -984,6 +986,17 @@ final class AppStore: ObservableObject {
         // 片墙上没有这部（或者它也没图）就走下面的老路，不硬凑。
         if Self.wantsXxxClubCover(item), let borrowed = Self.xxxClubCover(item) {
             return borrowed
+        }
+        // 「欧美TVB 中文合集」/「卡卡」这两格不走上一条（怕借错片），
+        // 但完全不借就九成空白。这里只开最硬的那一条：厂牌 + 日期 + 片名
+        // 三样全对上才借，对不上照旧留占位 —— 宁可少一张，不贴错一张。
+        if (item.tags.contains(VideoItem.eutvbPackTag) || item.tags.contains(VideoItem.kakaTag)),
+           let raw = XxxClub.shared.coverStrict(title: item.title,
+                                                studio: item.studio,
+                                                date: item.date),
+           raw.lowercased().hasPrefix("http"),
+           let u = URL(string: raw) {
+            return u
         }
         // 日本带番号的那批：官方大图到手就用本机这张（600×900、没水印），
         // 站上那份 360×540 的缩略图 / 二手站拼图只在还没补到的时候顶一下。

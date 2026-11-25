@@ -202,8 +202,9 @@ struct VideoItem: Identifiable, Hashable {
     /// 而且**封面大小按官网的标准** —— 官网主图就是 320×362（2 倍 640×724），
     /// 所以卡片框也按这个比例摆，别拿 2:3 的框去裁它（裁掉的是官方构图的两边）。
     var officialCoverRatio: CGFloat? {
-        // ① Vixen Group 八个系列：官网竖版主图 320×362
-        if let s = vixenScene, !s.cover.isEmpty { return 320.0 / 362.0 }
+        // ① Vixen Group 八个系列：官网**横版**那张 1256×704
+        //    （以前报的是竖版 320×362，卡片就按竖框裁 —— 官网的构图左右被切掉一截）
+        if let s = vixenScene, !s.displayCover.isEmpty { return VGScene.wideAspect }
         // ② 日本带番号那批：封面换成 FANZA / DMM 官网那张之后，
         //    卡片框也按官网原规格 **800×538（横版）** 摆 —— 用户要的是
         //    「封面和官网一致，规格也一致」，那就不能再拿 2:3 的竖框去裁它。

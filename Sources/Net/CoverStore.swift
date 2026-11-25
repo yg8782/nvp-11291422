@@ -372,7 +372,11 @@ final class CoverStore: ObservableObject {
     /// 1：第一版。把站上那批 360×540 / 拼图封面换成片商官网的大图。
     /// 2：官网大图**原样存**（800×538，不再裁成 2:3），卡片框跟官网一个规格。
     ///    抬这一版会把老客户端里那批「被裁过」的官图整批重取一次。
-    static let vendorGen = 2
+    /// 3：官图改从**自家镜像**取（`cover.mirror.dmm`）。以前这条链第一步是
+    ///    `pics.dmm.co.jp`，国内基本连不上，十次九次超时 —— 用户装了几版都说
+    ///    「官网更新的图一张也没看到」，根子就在这儿。抬这一版会把之前失败过的
+    ///    那批全部重新问一遍（旧图不删，新的到了同名覆盖）。
+    static let vendorGen = 3
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -400,6 +404,19 @@ final class CoverStore: ObservableObject {
     /// 这一条存的是不是官网那张横版原图。
     /// 界面拿它决定卡片框按哪个比例摆：官网的按 800×538 原样摆（不裁），
     /// 其余（站上缩略图 / 占位卡）仍走 2:3 竖框。
+    /// 日本片那条的「官网原址」候选，按可信度排好（800×538 的 digital 那条排第一）。
+    ///
+    /// 卡片取图是一条链：**自家镜像 → 官网原址 → 站上原图**。
+    /// 镜像里万一没这张（新片还没搬过去），第一步挂了要能接着往下走，
+    /// 不然就停在空白那张上了 —— 用户看到的就是「新片没封面」。
+    func vendorOriginals(for item: VideoItem) -> [URL] {
+        guard CoverStore.prefersVendorPoster(item) else { return [] }
+        let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
+        let code = CoverNet.normalizeCode(raw)
+        guard !code.isEmpty else { return [] }
+        return CoverNet.dmmURLs(code).filter { !CoverMirror.isMirrored($0) }
+    }
+
     func hasOfficialWideCover(for item: VideoItem) -> Bool {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty, vendorWide.contains(key),
@@ -1507,7 +1524,11 @@ private enum CoverNet {
                 out.append(u)
             }
         }
-        return out
+        // 自家镜像排在最前面：pics.dmm.co.jp 在国内基本连不上，
+        // 服务器那边已经把 800×538 的官图按番号抓好了，客户端先读自家这台，
+        // 镜像里没有这张（新片还没搬过去）再退回官网原址。
+        let mirrored = out.compactMap { CoverMirror.mirrorURL(for: $0) }
+        return mirrored + out
     }
 
     /// missav 搜索页：只在页面里找「地址本身带着这个番号」的图。

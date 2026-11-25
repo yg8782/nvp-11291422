@@ -19,12 +19,27 @@ enum CoverMirror {
     /// 镜像根地址。能在「设置 -> 站点配置」里改（`cover.mirror`），下次不用重装。
     static var base: String { SiteConfig.base("cover.mirror") }
 
+    /// 日本片商官网（FANZA / DMM）那批官图的镜像根。
+    ///
+    /// 为什么单开一份：`pics.dmm.co.jp` 在国内网络里基本连不上，客户端自己去拿
+    /// 十次有九次超时 —— 用户看到的就是「官网上新了一张也没看到」。
+    /// 现在服务器那边按番号把 800×538 的官图抓下来存好，客户端直接读自家这台。
+    static var dmmBase: String { SiteConfig.base("cover.mirror.dmm") }
+
     /// 需要走镜像的官网 CDN。命中这些主机的图一律换到镜像站。
     static let cdnHosts: Set<String> = [
         "cdn.vixen.com", "cdn.deeper.com", "cdn.tushy.com", "cdn.tushyraw.com",
         "cdn.blacked.com", "cdn.blackedraw.com", "cdn.milfy.com", "cdn.wifey.com",
         "cdn.vixengroup.com"
     ]
+
+    /// 日本片商图库的主机（只放官方 package 大图那一批）。
+    static let dmmHosts: Set<String> = ["pics.dmm.co.jp", "pics.dmm.com"]
+
+    static func isDMM(_ url: URL) -> Bool {
+        guard let h = url.host?.lowercased() else { return false }
+        return dmmHosts.contains(h)
+    }
 
     static func isOfficialCDN(_ url: URL) -> Bool {
         guard let h = url.host?.lowercased() else { return false }
@@ -35,6 +50,14 @@ enum CoverMirror {
             || h.hasSuffix(".milfy.com") || h.hasSuffix(".wifey.com")
     }
 
+    /// 镜像地址带一个版本参数。
+    ///
+    /// 为什么要带：那台站是单页站（找不到的路径回首页 HTML），CDN 又会把这个 HTML
+    /// 缓存一段时间 —— 图后来传上去了，客户端还在拿那份缓存下来的 HTML，
+    /// 表现为「图明明在站上，片子里就是不显示」。换一个版本号就是换一套缓存键，
+    /// 旧的那批脏缓存直接绕开。镜像内容整批换过一次就抬一次这个号。
+    static let mirrorRev = "20261126a"
+
     /// 镜像上那张图的名字（和服务器上搬过去的那份一一对应）
     static func fileName(for original: URL) -> String {
         let s = original.absoluteString
@@ -44,23 +67,36 @@ enum CoverMirror {
     }
 
     /// 官图 → 镜像地址；不是官网 CDN 的返回 nil（别人的图别乱换）
-    static func mirrorURL(for original: URL) -> URL? {
-        guard isOfficialCDN(original) else { return nil }
-        let root = base
+    ///
+    /// - Parameter thumb: 卡片用的小图。官网横版原图 1256×704 有 150KB 左右，
+    ///   一屏四十张就是 6MB；卡片实际只要 620px 宽。镜像那边同时存了一份
+    ///   628×352 的（就是官网列表页自己用的那档），放在 `t/` 子目录里。
+    ///   详情页仍取原图 —— 用户点开要看清楚，这条不省。
+    static func mirrorURL(for original: URL, thumb: Bool = false) -> URL? {
+        var root = ""
+        let isVixen = isOfficialCDN(original)
+        if isVixen { root = base }
+        else if isDMM(original) { root = dmmBase }
+        else { return nil }
         guard !root.isEmpty, var comps = URLComponents(string: root) else { return nil }
-        comps.path = comps.path.hasSuffix("/") ? comps.path + fileName(for: original)
-                                                : comps.path + "/" + fileName(for: original)
+        let name = fileName(for: original)
+        var prefix = comps.path.hasSuffix("/") ? comps.path : comps.path + "/"
+        // 只给 Vixen 那批出小图；DMM 的 800×538 本身就不大，没必要再切一档
+        if thumb && isVixen { prefix += "t/" }
+        comps.path = prefix + name
+        comps.query = "v=" + mirrorRev
         return comps.url
     }
 
     /// 入口：能换就换成镜像，换不了原样返回
-    static func mapIfNeeded(_ url: URL) -> URL {
-        mirrorURL(for: url) ?? url
+    static func mapIfNeeded(_ url: URL, thumb: Bool = false) -> URL {
+        mirrorURL(for: url, thumb: thumb) ?? url
     }
 
     /// 是不是已经指向镜像了（避免重复套一层）
     static func isMirrored(_ url: URL) -> Bool {
         guard let h = url.host?.lowercased() else { return false }
         return h == URL(string: base)?.host?.lowercased()
+            || h == URL(string: dmmBase)?.host?.lowercased()
     }
 }

@@ -167,7 +167,7 @@ struct XxxClubView: View {
         let ch = cw * 362 / 320
         return VStack(alignment: .leading, spacing: 4) {
             ZStack(alignment: .bottomLeading) {
-                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
                            corner: 8,
                            fallback: s.title,
                            vignette: true,
@@ -202,7 +202,7 @@ struct XxxClubView: View {
     private func officialNewDetail(_ s: VGScene) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
                            corner: 10,
                            fallback: s.title,
                            vignette: false,

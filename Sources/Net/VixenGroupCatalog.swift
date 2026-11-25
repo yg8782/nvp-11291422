@@ -21,12 +21,17 @@ struct VGScene: Decodable {
     let date: String       // yyyy-MM-dd（官网的发片日期）
     let title: String
     let models: [String]
+    /// 官网**竖版**主图（640×724）
     let cover: String
+    /// 官网**横版**那张（1256×704）—— 就是官网列表卡片上用的那张。
+    /// 用户要的「封面和官网一致、规格也一致、都是横版」指的就是它。
+    /// 老总账里没有这个字段，解不出来就退回竖版，不至于整片没图。
+    let wide: String
     /// 官网自己标的「还没发」——预排的场次会提前几天出现在片单里。
     /// 用户原话:「Milfy 是 26 号发不是今天」。预排的不许当「今天的新片」摆出来。
     let up: Bool
 
-    enum CodingKeys: String, CodingKey { case id, series, date, title, models, cover, up }
+    enum CodingKeys: String, CodingKey { case id, series, date, title, models, cover, wide, up }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -36,8 +41,16 @@ struct VGScene: Decodable {
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         models = (try? c.decode([String].self, forKey: .models)) ?? []
         cover = (try? c.decode(String.self, forKey: .cover)) ?? ""
+        wide = (try? c.decode(String.self, forKey: .wide)) ?? ""
         up = (try? c.decode(Bool.self, forKey: .up)) ?? false
     }
+
+    /// 要显示的那张：有官网横版就用横版，没有退回竖版。
+    var displayCover: String { wide.isEmpty ? cover : wide }
+
+    /// 官网横版原图的规格（1256 × 704）。卡片框、详情页都按这个比例摆，
+    /// 这样官网那张图整张铺进去、一个像素都不裁。
+    static let wideAspect: CGFloat = 1256.0 / 704.0
 }
 
 final class VixenGroupCatalog {

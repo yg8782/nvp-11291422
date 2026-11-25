@@ -1017,9 +1017,21 @@ struct RootView: View {
             // 以前欧美TVB / 片墙单走 16:9 横框 + 宽列宽，日本区走 2:3 窄列宽——
             // 同一档「中」在两区出来的卡片一个大一个小，横屏切过去像换了个 App。
             // 现在只留一套尺寸，横版剧照在框里铺满（中间裁一条），大小跟别的区一模一样。
-            let euZone = store.section == .home && store.category == .eutvb
-            // 中文合集那一格：卡片框统一按 2:3，跟别的区一个尺寸（用户要的「一样大小」）
-            let packZone = store.section == .home && store.category == .eutvbPack
+            let euZone = store.section == .home
+                && (store.category == .eutvb || store.category == .eutvbPack
+                    || store.category == .western || store.category == .eu4k
+                    || store.category == .kakaSub)
+            // 这四个欧美区（欧美TVB / 欧美4K / 欧美大厂 / 卡卡中字 + 中文合集）：
+            // 卡片框一律按 Vixen Group 官网那张横版原图的比例摆（1256×704）。
+            // 用户要的是「封面和官网一致、规格也一致、都是横版」，而且一屏里不能有高有矮。
+            let westernWideZone = euZone
+            // 日系三个破解区（Jasna / LTX / LTX&LADA 合集）：按 FANZA 官网 package 图
+            // 的原始规格 800×538 摆框，官图整张铺进去，不裁不变形。
+            let japanWideZone = store.section == .home
+                && (store.category == .jasna || store.category == .ltx
+                    || store.category == .ltxLadaPack)
+            let zoneAspect: CGFloat? = westernWideZone ? VGScene.wideAspect
+                                    : (japanWideZone ? CoverStore.officialWideAspect : nil)
             let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             ScrollView {
@@ -1067,7 +1079,7 @@ struct RootView: View {
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
-                                          fixedAspect: packZone ? 2.0 / 3.0 : nil,
+                                          zoneAspect: zoneAspect,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
@@ -1092,7 +1104,7 @@ struct RootView: View {
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
-                                          fixedAspect: packZone ? 2.0 / 3.0 : nil,
+                                          zoneAspect: zoneAspect,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
@@ -1251,11 +1263,13 @@ struct RootView: View {
     }
 
     private func officialNewCell(_ s: VGScene) -> some View {
-        let cw: CGFloat = 118
-        let ch = cw * 362 / 320
+        // 官网这张现在用横版原图（1256×704），格子也按官网比例，
+        // 图整张铺进去，一个像素都不裁。
+        let cw: CGFloat = 168
+        let ch = cw * 704 / 1256
         return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomLeading) {
-                CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
                            corner: 9,
                            fallback: s.title,
                            vignette: true,
@@ -1309,12 +1323,12 @@ struct RootView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    CoverImage(url: URL(string: s.cover).map { CoverMirror.mapIfNeeded($0) },
+                    CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
                                corner: 12,
                                fallback: s.title,
                                maxPixel: 900,
                                tallFit: true)
-                        .frame(width: 240, height: 240 * 362 / 320)
+                        .frame(width: 320, height: 320 * 704 / 1256)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     Text(s.title)
                         .font(.system(size: 15, weight: .semibold))
@@ -1357,10 +1371,12 @@ struct VideoCard: View {
     var coverWide: Bool = false
     /// 封面左上角那枚厂牌记号（VIXEN / BLACKED…）。只给欧美TVB 区传，别处传 nil 就什么都不画。
     var brand: BrandMark.Badge? = nil
-    /// 卡片封面框固定用这个比例，不再一条一条看图片自己的比例。
-    /// 只给「欧美TVB 中文合集」那一格传：那一格是按目录收的，里面有官网主图（320×362）、
-    /// 有竖版海报（2:3）、有抽帧（16:9），每条各按各的比例出来，一屏就有高有矮、大小不一。
-    /// 用户要的是「跟欧美TVB 区一样大小」，那就全按 2:3 排版，整格一个尺寸。
+    /// 整格统一的封面框比例（按官网原图规格来）。
+    /// 欧美四个区传 1256×704、日系三个破解区传 800×538 ——
+    /// 官图整张铺满、一个像素都不裁；没对上官网的条目在同一个框里居中裁，
+    /// 一屏出来大小完全一致，不会再有「有高有矮」。
+    var zoneAspect: CGFloat? = nil
+    /// 兼容老调用：单条固定比例
     var fixedAspect: CGFloat? = nil
     var rankNo: Int? = nil
     /// 这一轮新上来的片（MissAV 破解区自动更新标出来的）
@@ -1384,6 +1400,7 @@ struct VideoCard: View {
     /// - 欧美区 → 16:9 横框
     /// - 其余 → 2:3 竖框
     private var coverRatio: CGFloat {
+        if let zoneAspect { return zoneAspect }
         if let fixedAspect { return fixedAspect }
         if coverWide { return 16.0 / 9.0 }
         // ⚠️ 以前这里是 item.officialCoverRatio：卡片按「这张图自己的高宽比」排，
@@ -1394,10 +1411,18 @@ struct VideoCard: View {
         return 2.0 / 3.0
     }
 
-    /// 官网横图（FANZA 800×538）：整张显示，一个像素都不裁。
+    /// 官网横图（FANZA 800×538 / Vixen 1256×704）：整张显示，一个像素都不裁。
     /// 用户要的是「封面和官网一致」——铺满模式比例差一点点就会切边。
+    ///
+    /// 按「这条到底有没有官图」分开处理：有官图 → 整张铺（比例已经跟框一样，正好填满）；
+    /// 没有（站上那张竖版海报 / 抽帧）→ 居中裁，框的尺寸不变，一屏还是齐的。
     private var coverFitWhole: Bool {
-        !coverWide && fixedAspect == nil && coverRatio > 1.2
+        if let zoneAspect {
+            if let s = item.vixenScene, !s.displayCover.isEmpty { return true }
+            if CoverStore.shared.hasOfficialWideCover(for: item) { return true }
+            return false
+        }
+        return !coverWide && fixedAspect == nil && coverRatio > 1.2
     }
 
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
@@ -1435,7 +1460,9 @@ struct VideoCard: View {
                     CardCover(item: item, primary: coverURL,
                               // 卡片实际宽度就两百来点，@2x 也就四百多像素。以前按 760 解，
                    // 一屏十几张大图同时驻留内存，A10X 上光解码就能把滚动拖死。
-                   maxPixel: coverWide ? 640 : 420,
+                   // 横框（官网横图）卡片宽约 300pt，@2x 也就 600 出头；给 720 足够，
+                   // 再大只是让 A10X 多解一遍、多占一份内存。
+                   maxPixel: (zoneAspect ?? 0) > 1.2 || coverWide ? 720 : 420,
                               wideFrame: coverWide, fitWhole: coverFitWhole)
                         .aspectRatio(coverRatio, contentMode: .fit)
                         .allowsHitTesting(false)
@@ -1644,12 +1671,18 @@ struct CardCover: View {
     /// 镜像没取到时才去总账里找官网原址（现算：滚一屏四十张卡，
     /// 不能每一帧都去总账里按片名匹配一次）。
     @State private var officialOriginal: URL?
+    /// 日本片的两条官网原址（digital 那条是 800×538 的正主）。同样是失败后才现算。
+    @State private var vendorFallbacks: [URL] = []
 
     /// 这一格能试的地址，按可信度排好。
     private var chain: [URL] {
         var out: [URL] = []
         if let p = primary, !out.contains(p) { out.append(p) }
         if let o = officialOriginal, !out.contains(o) { out.append(o) }
+        // 日本片：镜像没这张就往官网那几条原址退（digital → mono），再不行才轮到站上图。
+        // 这一串是**第一次取图失败时才现算**（@State 存着），不是每帧算 ——
+        // 一屏几十张卡，每帧都去归一化番号 + 拼地址，A10X 直接就拖滞了。
+        for u in vendorFallbacks where !out.contains(u) { out.append(u) }
         // 官网彻底不通：退到站上那张原图，宁可换张图也别空着
         let sc = item.siteCover
         if sc.lowercased().hasPrefix("http"), let u = URL(string: sc), !out.contains(u) { out.append(u) }
@@ -1674,10 +1707,14 @@ struct CardCover: View {
                            // 这一格挂了：往后挪一格（镜像 -> 官网 -> 站上原图），
                            // 全试完还没图才去问兜底补图。
                            if officialOriginal == nil,
-                              let s = item.vixenScene?.cover,
+                              let s = item.vixenScene?.displayCover,
                               let u = URL(string: s),
                               u.absoluteString != primary?.absoluteString {
                                officialOriginal = u
+                           }
+                           if vendorFallbacks.isEmpty {
+                               let v = CoverStore.shared.vendorOriginals(for: item)
+                               if !v.isEmpty { vendorFallbacks = v; return }
                            }
                            if step < chain.count - 1 { step += 1; return }
                            CoverStore.shared.claim(item)
