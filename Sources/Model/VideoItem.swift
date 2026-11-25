@@ -135,6 +135,10 @@ struct VideoItem: Identifiable, Hashable {
     /// 「LTX&LADA 合集」这一格的标签：115 里那个合集文件夹下的每一条都挂这个
     static let packTag = "115·LTX&LADA合集"
 
+    /// 「欧美TVB 中文合集」这一格的标签：115 里「历年欧美TVB 4K 中文合集」那个文件夹
+    /// 扫进来的每一条都挂这个。只看目录，不看片名——以后往里丢什么，专区就多什么。
+    static let eutvbPackTag = "欧美TVB·中文合集"
+
     /// 圈定的七家欧美大厂。Slayed、Vixen Plus 已经去掉，不参与任何分组。
     static let studios = ["Blacked", "Blacked Raw", "Tushy", "Tushy Raw",
                           "Vixen", "Deeper", "Milfy", "Wifey"]
@@ -346,6 +350,8 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     /// 115 里「LTX与LADA无码破解合集」那个文件夹的资源，单独一格
     case ltxLadaPack
     case eutvb
+    /// 115 里「历年欧美TVB 4K 中文合集」那个文件夹的资源，单独一格
+    case eutvbPack
     /// XXXClub：磁力站的 4K 片墙，点一下走 115 离线，下完直接播
     case xxxclub
     case melissa
@@ -378,6 +384,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .kakaSub:     return "卡卡欧美中文字幕"
         case .ltxLadaPack: return "LTX&LADA 合集"
         case .eutvb:       return "欧美TVB"
+        case .eutvbPack:   return "欧美TVB 中文合集"
         case .xxxclub:     return "XXXClub 在线"
         case .melissa:     return "Melissa Stratton"
         case .jessi:       return "Jessi Rae"
@@ -409,6 +416,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .kakaSub:     return "captions.bubble"
         case .ltxLadaPack: return "square.stack.3d.up"
         case .eutvb:       return "tv"
+        case .eutvbPack:   return "play.tv"
         case .xxxclub:     return "bolt.horizontal"
         case .melissa:     return "sparkles.rectangle.stack"
         case .jessi:       return "flame.fill"
@@ -490,10 +498,18 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             //   · 4K 用的是 is4KQuality（res 字段 + 4K 标签 + 4K 播放路径，三路认）
             // Slayed / Vixen Plus 照旧不算，别人家的厂牌名也算不出来。
             guard !item.strictStudio.isEmpty else { return false }
+            // 115 里「历年欧美TVB 4K 中文合集」那个文件夹的片有自己一格，
+            // 不再同时挤进这儿（同一部片两处出现，翻起来会以为重复入库了）。
+            if item.tags.contains(VideoItem.eutvbPackTag) { return false }
             // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
             // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），
             // 这一区就会连 1080 一起铺出来，卡片上明写着 1080P 还躺在 4K 区里。
             return item.is4KQuality
+        case .eutvbPack:
+            // 115 里「历年欧美TVB 4K 中文合集」那个文件夹：整块镜像成一格。
+            // 只认扫盘时按目录打的那个标 —— 以后往文件夹里丢什么，这一格就多什么，
+            // 不看片名、不按厂牌猜，别的区的片也不会混进来。
+            return item.tags.contains(VideoItem.eutvbPackTag)
         case .xxxclub:
             // 这一区不吃商品库：片全在 XxxClub 自己的片墙里，主屏用专门页面渲染。
             // 这里返回 false 是为了别让 store 那边的筛选把它当普通区算一遍。

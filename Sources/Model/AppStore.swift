@@ -1129,9 +1129,12 @@ final class AppStore: ObservableObject {
         // 番号硬命中的那次不筛画质——库里只剩 4K 一份时，筛着 1080P 就又把它藏没了。
         if section != .history, section != .favorite, !codeHit {
             list = list.filter { quality.matches($0) }
-            if section == .home && (category == .western || category == .eutvb) && !studio.isEmpty {
+            if section == .home
+                && (category == .western || category == .eutvb || category == .eutvbPack)
+                && !studio.isEmpty {
                 // 欧美TVB 的厂牌跟这一区的门槛同一套（只看片名自己说的身份），
-                // 不然筛选条点进去会蹦出「区里有、但这条不算这家」的片
+                // 不然筛选条点进去会蹦出「区里有、但这条不算这家」的片。
+                // 中文合集那一格是整块目录收的，片名写法不统一，按宽松的厂牌认。
                 if category == .eutvb {
                     list = list.filter { $0.strictStudio == studio }
                 } else {
@@ -1173,7 +1176,8 @@ final class AppStore: ObservableObject {
         //   · 没选厂牌时先按 8 家厂商的顺序归堆（Blacked、Tushy、Vixen… 不混着铺）
         //   · 每一家自己的专区里，一律按发行/上架日期 新 → 旧 从左到右排
         // 以前欧美大厂那格是站上原顺序，翻半天找不到新片；欧美TVB 排过，但没管选中厂牌之后。
-        if section == .home && (category == .western || category == .eutvb) {
+        if section == .home
+            && (category == .western || category == .eutvb || category == .eutvbPack) {
             // 整区一条时间轴：一律按厂商发行日期 新 → 旧。
             // 以前没选厂牌时是先按 8 家归堆、堆内再按日期，翻起来像八条互不相干的时间线；
             // 现在就是一条：最新那部不管哪家都在最前面。选中某一家时自然是这家自己的时间轴。

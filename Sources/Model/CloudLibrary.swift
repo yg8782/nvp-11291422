@@ -567,6 +567,22 @@ final class CloudLibrary {
             || s.contains("pack")
     }
 
+    /// 115 里「历年欧美TVB 4K 中文合集」这类目录：整块镜像成一格。
+    ///
+    /// 认法：目录名里带 tvb，并且带「合集 / 精选 / 中文 / 中字」其中任意一个。
+    /// 实际目录叫「历年欧美TVB 4K 中文合集」——用户要的就是这一格：
+    /// 以后往这个文件夹里丢的片，扫一次就自己进专区，不用改代码。
+    nonisolated static func isEutvbPack(_ name: String) -> Bool {
+        let s = name.lowercased().replacingOccurrences(of: " ", with: "")
+        guard s.contains("tvb") else { return false }
+        return s.contains("合集") || s.contains("精选")
+            || s.contains("中文") || s.contains("中字") || s.contains("sub")
+    }
+
+    /// 「欧美TVB 中文合集」这一格的目录标记
+    static let eutvbPackCat = "115·欧美TVB中文合集"
+
+
     /// 「LTX&LADA 合集」这一格的目录标记
     static let packCat = "115·LTX&LADA合集"
 
@@ -812,9 +828,11 @@ final class CloudLibrary {
         // 卡卡那一格是按目录收的，每一条都是独立片子：
         // 交给 mergeWestern 会被「同厂牌 + 同日期 + 词表相近」当成同一部片的多个版本并掉，
         // 44 部进去只剩下十几部。这一格的节点不参与合并，有多少条就留多少条。
-        let kaka = out.filter { $0.cat == CloudLibrary.kakaCat }
-        let rest = out.filter { $0.cat != CloudLibrary.kakaCat }
-        return mergeWestern(rest) + kaka
+        // 「欧美TVB 中文合集」那一格同理：按目录收的，别让 mergeWestern 按
+        // 「同厂牌 + 同日期」把它们当成同一部片的多版本并掉。
+        let pack = out.filter { $0.cat == CloudLibrary.kakaCat || $0.cat == CloudLibrary.eutvbPackCat }
+        let rest = out.filter { $0.cat != CloudLibrary.kakaCat && $0.cat != CloudLibrary.eutvbPackCat }
+        return mergeWestern(rest) + pack
     }
 
     /// 115 里那批欧美片没有番号，dupKey 对不上，同一部片的 4K / 1080P /
@@ -1122,13 +1140,36 @@ final class CloudLibrary {
                 }
             }
 
+            // 「历年欧美TVB 4K 中文合集」那个文件夹：跟卡卡一样，网盘里有就必须扫，
+            // 不管上面挂了哪些目录——这一格的片只从它来。
+            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
+                for f in rootList.folders where CloudLibrary.isEutvbPack(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                }
+            }
+            // 根目录没有再往下找一层：有人会把它收在「欧美系列4K…」这类大类里。
+            // 只翻已经要扫的那几个目录，不整盘乱翻（115 会限流）。
+            if !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) }) {
+                for t in targets {
+                    guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }
+                    for sub in listed.folders where CloudLibrary.isEutvbPack(sub.name) {
+                        if !targets.contains(where: { $0.cid == sub.pickcode }) {
+                            targets.append((sub.pickcode, sub.name, "欧美"))
+                        }
+                    }
+                }
+            }
+
             for t in targets {
                 progressText = "正在扫「\(t.name)」…"
                 let files: [(CloudFile, String)]
                 do {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
                     // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层
-                    let depth = CloudLibrary.isKakaSeries(t.name) ? 3 : 1
+                    let depth = (CloudLibrary.isKakaSeries(t.name)
+                                 || CloudLibrary.isEutvbPack(t.name)) ? 3 : 1
                     files = try await walk(cid: t.cid, depth: depth, label: t.name)
                 } catch {
                     // 一个目录列不出来不影响别的目录，接着扫下一个。
@@ -1149,6 +1190,8 @@ final class CloudLibrary {
                 // 「LTX与LADA无码破解合集」这类目录：同样整块镜像成一格，
                 // 里面新丢进去的片扫一次就自己进那一区，不用等站上片单
                 let packFolder = CloudLibrary.isLtxLadaPack(t.name)
+                // 「历年欧美TVB 4K 中文合集」那个文件夹：整块归到它自己那一格
+                let eutvbPackFolder = CloudLibrary.isEutvbPack(t.name)
                 for (file, folderName) in files {
                     seenIDs.insert(file.pickcode)
                     // 已经收了的不重复收（同一部片的多版本由 reconcile 合并），
@@ -1157,6 +1200,15 @@ final class CloudLibrary {
                         if kakaFolder, old.cat != CloudLibrary.kakaCat {
                             var v = old
                             v.cat = CloudLibrary.kakaCat
+                            if v.src != "欧美" { v.src = "欧美" }
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
+                        // 欧美TVB 中文合集：老库里按欧美/4K 散着归过的，统一收进这一格
+                        if eutvbPackFolder, old.cat != CloudLibrary.eutvbPackCat {
+                            var v = old
+                            v.cat = CloudLibrary.eutvbPackCat
+                            v.folder = t.name
                             if v.src != "欧美" { v.src = "欧美" }
                             collected[file.pickcode] = v
                             touched += 1
@@ -1180,13 +1232,13 @@ final class CloudLibrary {
                     // 卡卡这一格：folder 固定记成卡卡那个目录名——
                     // 深扫到子文件夹时，folder 会变成「Blacked」「2024」这种名字，
                     // 那样「中字」判定（靠目录名认）就失效了，卡片上的中字标会掉。
-                    let folderLabel = (kakaFolder || packFolder)
+                    let folderLabel = (kakaFolder || packFolder || eutvbPackFolder)
                         ? t.name
                         : (folderName.isEmpty ? t.name : folderName)
                     // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
                     // 它们跟着目录一起被归成欧美片的话，欧美区就废了 —— 逐条按片名再认一次
                     var src = t.src
-                    if src == "欧美", !kakaFolder,
+                    if src == "欧美", !kakaFolder, !eutvbPackFolder,
                        !code.isEmpty || !WesternScene.isWestern(title, folder: folderLabel) {
                         src = "日本无码"
                     }
@@ -1194,8 +1246,9 @@ final class CloudLibrary {
                     // 其余还是按来源/画质分
                     let zone = kakaFolder
                         ? CloudLibrary.kakaCat
-                        : (packFolder ? CloudLibrary.packCat
-                                      : CloudLibrary.zone(src: src, h: 0, res: ""))
+                        : (eutvbPackFolder ? CloudLibrary.eutvbPackCat
+                            : (packFolder ? CloudLibrary.packCat
+                                          : CloudLibrary.zone(src: src, h: 0, res: "")))
                     collected[file.pickcode] = Node(id: file.pickcode, title: title, code: code,
                                                     cat: zone, res: resName, size: file.size, date: "",
                                                     folder: folderLabel,
@@ -1246,7 +1299,9 @@ final class CloudLibrary {
                         // 720 以下不要——但「卡卡欧美中文字幕」那一格例外：
                         // 字幕组转的多半是 480/540 的压缩版，按 720 砍会把这一格砍掉一大半
                         // （44 部进去只剩十几部就是这么来的）。中字优先，画质次之。
-                        if m.height > 0 && m.height < 700, cur.cat != CloudLibrary.kakaCat {
+                        if m.height > 0 && m.height < 700,
+                           cur.cat != CloudLibrary.kakaCat,
+                           cur.cat != CloudLibrary.eutvbPackCat {
                             collected.removeValue(forKey: id)
                             continue
                         }
@@ -1254,8 +1309,8 @@ final class CloudLibrary {
                         v.h = m.height
                         v.res = m.res
                         // 卡卡那一格按目录定，不跟着画质走，否则一探到 4K 就被改成「115·欧美」
-                        v.cat = cur.cat == CloudLibrary.kakaCat
-                            ? CloudLibrary.kakaCat
+                        v.cat = (cur.cat == CloudLibrary.kakaCat || cur.cat == CloudLibrary.eutvbPackCat)
+                            ? cur.cat
                             : CloudLibrary.zone(src: cur.src, h: m.height, res: m.res)
                         collected[id] = v
                         done += 1
@@ -1499,6 +1554,7 @@ final class CloudLibrary {
                                        n.src == "LTX" ? "LTX无码破解" : "Jasna无码破解"]
             case "国产":       tags = ["国产"]
             case "115·卡卡中文字幕": tags = ["欧美", "115·欧美", "卡卡欧美中文字幕"]
+            case "115·欧美TVB中文合集": tags = ["欧美", "115·欧美", VideoItem.eutvbPackTag]
             case "115·LTX&LADA合集":
                 // 合集那一格自己一张卡，同时仍然算进 LTX / Jasna 两路，
                 // 免得这两区因为归并少了一半片
@@ -1513,6 +1569,14 @@ final class CloudLibrary {
             if !tags.contains("卡卡欧美中文字幕"),
                n.cat == CloudLibrary.kakaCat || CloudLibrary.isKakaSeries(n.folder) {
                 tags.append("卡卡欧美中文字幕")
+                if !tags.contains("欧美") { tags.append("欧美") }
+            }
+            // 老库里这一批（扫的时候还没有这一格）：按所在目录名再认一遍。
+            // 只要它躺在「…TVB…中文合集」这种目录里，就补上专区标，
+            // 不用重新扫一遍网盘也能进那一区。
+            if !tags.contains(VideoItem.eutvbPackTag),
+               n.cat == CloudLibrary.eutvbPackCat || CloudLibrary.isEutvbPack(n.folder) {
+                tags.append(VideoItem.eutvbPackTag)
                 if !tags.contains("欧美") { tags.append("欧美") }
             }
             if !n.res.isEmpty { tags.append(n.res) }
@@ -1564,7 +1628,9 @@ final class CloudLibrary {
                 "play": play,
                 "page": page,
                 "source": source,
-                "label": n.cat,
+                // 详情页上直接显示分区名：合集那一格用「欧美TVB·中文合集」这种写法，
+                // 不把内部目录标记（115·…）摆给用户看
+                "label": n.cat == CloudLibrary.eutvbPackCat ? VideoItem.eutvbPackTag : n.cat,
                 "dur": 0,
                 "size": Int(n.size)
             ]

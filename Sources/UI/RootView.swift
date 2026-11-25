@@ -398,7 +398,7 @@ struct RootView: View {
         // 「LTX&LADA 合集」紧跟 115 库：115 里那个合集文件夹的镜像，
         // 网盘里新丢进去的片扫一次就自己进这一格
         let list: [VaultCategory] = [.latest, .jasna, .ltx, .missav,
-                                     .western, .star, .eu4k, .kakaSub, .eutvb,
+                                     .western, .star, .eu4k, .kakaSub, .eutvb, .eutvbPack,
                                      .xxxclub, .melissa, .jessi, .ltxLadaPack, .local,
                                      .domestic, .cloud115]
         return list
@@ -648,6 +648,7 @@ struct RootView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 7) {
                                 if (store.category == .western || store.category == .eutvb
+                                    || store.category == .eutvbPack
                                     || store.category == .eu4k),
                                    !store.studiosInLibrary.isEmpty {
                                     FilterChip(title: "全部系列",
@@ -877,6 +878,7 @@ struct RootView: View {
             case .domestic:  return "国产专区还空着"
             case .missav:    return "MissAV 这边还没取到片单"
             case .kakaSub:   return "卡卡欧美中文字幕还没收到片"
+            case .eutvbPack: return "欧美TVB 中文合集还没收到片"
             case .cloudLada, .cloudLtx, .cloud4k, .cloudOther, .cloud115:
                 if store.hasItemsInCategory { return "这个筛选下没有片" }
                 return "这一类还没有片"
@@ -918,6 +920,8 @@ struct RootView: View {
                 return "国产这一区收的是你 115 里名字带「国产 / 大陆 / 国内」的文件夹，扫到就自动进来，4K 也留在这儿。\n前提是 115 登着：点下面「去 115 库扫一遍」，登录还活着就直接扫；过期了先在那边重登一次。"
             case .missav:
                 return "点一下刷新再试；还是空的，说明这次没拉到，过会儿再来。"
+            case .eutvbPack:
+                return "这一格收的是你 115 里「历年欧美TVB 4K 中文合集」那个文件夹里的片，别处的不混进来。\n去「115 库」点一次同步；扫到就自动进来，以后往里丢新片也是扫一次就进。\n目录改名了就把新名字发我，我把规则补上。"
             case .kakaSub:
                 return "这一格收的是你 115 里「电报卡卡欧美中文字幕视频」那个文件夹里的片，别处的片不会混进来。\n去「115 库」点一次同步，扫到就自动进来；目录改名了就把新名字发我，我把规则补上。\n部数比网盘少，就去「115 库」看那行「卡卡目录列出 N 条」的自查，点一下能复制。"
             case .cloudLada, .cloudLtx, .cloud4k, .cloudOther, .cloud115:
