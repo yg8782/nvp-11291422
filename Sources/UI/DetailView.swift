@@ -14,6 +14,8 @@ struct DetailView: View {
     /// 首帧就和标题、按钮挤在一起算，老 iPad 上容易卡在那一帧。
     /// 先让文字和按钮落位，再把虚化底淡进来，看着一样，但首帧轻得多。
     @State private var bgReady = false
+    /// 「在 115 里删除」的确认框
+    @State private var showCloudDelete = false
 
     private var coverURL: URL? {
         _ = covers.rev
@@ -54,6 +56,22 @@ struct DetailView: View {
                 try? await Task.sleep(nanoseconds: 180_000_000)
                 bgReady = true
             }
+        }
+        .alert("在 115 里删掉这部？", isPresented: $showCloudDelete) {
+            Button("删掉", role: .destructive) {
+                Task { @MainActor in
+                    ToastHub.shared.show("正在删…")
+                    let msg = await CloudLibrary.shared.deleteInCloud(id: item.id)
+                    ToastHub.shared.show(msg)
+                    if msg.hasPrefix("已删掉") {
+                        store.refreshCloud()
+                        dismiss()
+                    }
+                }
+            }
+            Button("算了", role: .cancel) {}
+        } message: {
+            Text("会把这个文件从 115 里删掉（进回收站，30 天内能恢复）。")
         }
         .fullScreenCover(item: $playItem) { target in
             // 起播走两段式：转场那一帧只铺黑底，落定之后才建播放页。
@@ -233,6 +251,29 @@ struct DetailView: View {
                 )
             }
             .buttonStyle(.plain)
+
+            // 115 的片才给：直接在这儿把网盘里那份删掉（进回收站，能恢复）。
+            // 用户要的就是「不喜欢的新片，在它所在的文件夹里就能删」，
+            // 不用再跑去 115 App 里翻目录。
+            if item.source == "115" {
+                Button {
+                    showCloudDelete = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "trash")
+                        Text("删除")
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.42))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 13)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
 
             Spacer()
         }

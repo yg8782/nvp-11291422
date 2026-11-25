@@ -110,6 +110,23 @@ struct RootView: View {
         .fullScreenCover(isPresented: $showMagnets) {
             MagnetLibraryView()
         }
+        // 长按卡片「在 115 里删除」：先说清是删网盘那份、进回收站能恢复
+        .alert("在 115 里删掉这部？", isPresented: Binding(
+            get: { pendingCloudDelete != nil },
+            set: { if !$0 { pendingCloudDelete = nil } }
+        ), presenting: pendingCloudDelete) { target in
+            Button("删掉", role: .destructive) {
+                pendingCloudDelete = nil
+                Task { @MainActor in
+                    ToastHub.shared.show("正在删…")
+                    let msg = await CloudLibrary.shared.deleteInCloud(id: target.id)
+                    ToastHub.shared.show(msg)
+                }
+            }
+            Button("算了", role: .cancel) { pendingCloudDelete = nil }
+        } message: { target in
+            Text("会把这个文件从 115 里删掉(进回收站,30 天内能恢复)。\n\(target.displayTitle)")
+        }
         .alert("本地视频", isPresented: Binding(
             get: { importMsg != nil },
             set: { if !$0 { importMsg = nil } }
@@ -1058,7 +1075,9 @@ struct RootView: View {
                                           onRemove: {
                                               guard store.hideEverywhere(item) > 0 else { return }
                                               ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
-                                          })
+                                          },
+                                          canDeleteInCloud: item.source == "115",
+                                          onDeleteInCloud: { pendingCloudDelete = item })
                             }
                         } else {
                             ForEach(renderedItems) { item in
@@ -1079,7 +1098,9 @@ struct RootView: View {
                                           onRemove: {
                                               guard store.hideEverywhere(item) > 0 else { return }
                                               ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
-                                          })
+                                          },
+                                          canDeleteInCloud: item.source == "115",
+                                          onDeleteInCloud: { pendingCloudDelete = item })
                             }
 
                             // 哨兵格：LazyVGrid 只在它快滑进屏幕时才会创建这一格，
@@ -1339,6 +1360,9 @@ struct VideoCard: View {
     /// 115 库扫进来的条目才给：长按「从库里移除」（只动本机片单，网盘文件不动）
     var canRemove: Bool = false
     var onRemove: () -> Void = {}
+    /// 115 里的条目才给：长按「在 115 里删除」（真删网盘里那份，进回收站能恢复）
+    var canDeleteInCloud: Bool = false
+    var onDeleteInCloud: () -> Void = {}
 
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
     /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
@@ -1529,6 +1553,11 @@ struct VideoCard: View {
                 .onTapGesture { tapped() }
             }
             .contextMenu {
+                if canDeleteInCloud {
+                    Button(role: .destructive) { onDeleteInCloud() } label: {
+                        Label("在 115 里删除（进回收站，能恢复）", systemImage: "trash.slash")
+                    }
+                }
                 if canRemove {
                     Button(role: .destructive) { onRemove() } label: {
                         Label("移除这部（新片榜 / 各专区都不再出现）", systemImage: "trash")

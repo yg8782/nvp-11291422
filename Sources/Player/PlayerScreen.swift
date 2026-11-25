@@ -2460,8 +2460,9 @@ struct PlayerScreen: View {
     /// 这一部在 115 里的 pickcode。115 区出来的条目 id 就是 pickcode；
     /// 别的分区先按番号 / 片名在扫过的库里对一部，对不上再去 115 在线搜一次。
     private func resolve115Pick() async -> String {
-        if item.source == "115", !item.id.isEmpty { return item.id }
+        // 用户在错误卡上点过「换另一份播」时，pending 才是这一趟要播的那份
         if !pending115Pick.isEmpty { return pending115Pick }
+        if item.source == "115", !item.id.isEmpty { return item.id }
         if let node = findIn115() { return node.id }
         guard Cloud115.shared.isLoggedIn else { return "" }
         if let pc = await findIn115OnlineSmart() { return pc }
@@ -2692,6 +2693,40 @@ struct PlayerScreen: View {
     }
 
     /// 屏幕上这张卡对应的条目是不是 115 里已经没了
+    /// 这一趟正在播的那份在 115 里的编号（点过「换另一份播」就听 pending 的）
+    private var current115Pick: String {
+        if !pending115Pick.isEmpty { return pending115Pick }
+        return item.id
+    }
+
+    /// 同一部片在网盘里还存着的其它份（换一份播用）。115 的片才有。
+    private var otherCloudCopies: [(id: String, title: String, res: String, cn: Bool)] {
+        guard item.source == "115" else { return [] }
+        let cur = current115Pick
+        guard !cur.isEmpty else { return [] }
+        return CloudLibrary.shared.otherCopies(of: cur, title: item.title)
+    }
+
+    /// 换另一份播：把这一份记成「播不动」，改成播另一份，重新取一次流。
+    private func switchToAnotherCopy() {
+        guard let other = otherCloudCopies.first else {
+            flash("这部在网盘里没有别的份了")
+            return
+        }
+        let cur = current115Pick
+        if !cur.isEmpty { CloudLibrary.shared.markGone(cur) }
+        pending115Pick = other.id
+        cloudURL = nil
+        cloudError = nil
+        cloudNeedsVerify = false
+        engine.state.failed = nil
+        web115Failed = false
+        westDirectRetried = false
+        westStreamRetried = false
+        flash("换另一份（\(other.res.isEmpty ? "原画质" : other.res)\(other.cn ? "·中字" : "")）再试…")
+        Task { await resolveCloud(fresh: true) }
+    }
+
     private var cloudGone: Bool {
         guard !freeFirst, !cloudNeedsVerify, let e = cloudError else { return false }
         return isGoneTalk(e)
@@ -2774,6 +2809,23 @@ struct PlayerScreen: View {
                         .background(Capsule().fill(Theme.gold))
                 }
                 .buttonStyle(.plain)
+
+                // 同一部片在网盘里还存着别的版本（4K / 1080P / 中字版，或另一个目录里的同名那份）：
+                // 这一份取不出流 / 115 说文件没了，就直接换那一份播，不用退出去翻片库。
+                // 实测同一天同一部片，一份播得动、一份播不动——多一条能走的路，人就少一次干瞪眼。
+                if !otherCloudCopies.isEmpty {
+                    Button {
+                        switchToAnotherCopy()
+                    } label: {
+                        Text("换另一份播")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Capsule().stroke(Theme.gold.opacity(0.7), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 // 登录态判断统一走 cloudLoginBroken：本地写着「已登录」但 115 已经说失效时
                 // 以前这里不给按钮，人就只能看着「没给流」发愣——现在这种时候最该出来

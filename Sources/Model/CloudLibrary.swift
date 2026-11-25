@@ -190,7 +190,32 @@ final class CloudLibrary {
             nodes = list
             refreshCodes()
             mergeWesternOnce()
+            fixEutvbPackOnce()
         }
+    }
+
+    /// 2026-11-25：中文合集那一格的认法改过。
+    ///
+    /// 以前只要目录名里带「合集 / 精选」就算中文合集，把周更自动下载的落地目录
+    /// 「2026欧美TVB4K合集」也吸了进去——那批普通欧美片整批挂到「欧美TVB中文合集」，
+    /// 欧美TVB 区反倒少了几部。这里把误收的按目录名退回去，不用重扫网盘。
+    private func fixEutvbPackOnce() {
+        let flag = "nv.115.eutvbPack.v2"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        UserDefaults.standard.set(true, forKey: flag)
+        guard !nodes.isEmpty else { return }
+        var changed = 0
+        for i in nodes.indices where nodes[i].cat == CloudLibrary.eutvbPackCat {
+            // 目录名还认得出是中文合集（tvb + 中文/中字）就留着
+            if CloudLibrary.isEutvbPack(nodes[i].folder) { continue }
+            var v = nodes[i]
+            v.cat = CloudLibrary.zone(src: v.src, h: v.h, res: v.res)
+            nodes[i] = v
+            changed += 1
+        }
+        guard changed > 0 else { return }
+        nodes = CloudLibrary.reconcile(nodes, preferCN: CloudLibrary.preferCN)
+        save()
     }
 
     /// 老库一次性补做欧美片去重：以前没有这条规则，同一部片的 4K / 1080P
@@ -569,14 +594,18 @@ final class CloudLibrary {
 
     /// 115 里「历年欧美TVB 4K 中文合集」这类目录：整块镜像成一格。
     ///
-    /// 认法：目录名里带 tvb，并且带「合集 / 精选 / 中文 / 中字」其中任意一个。
-    /// 实际目录叫「历年欧美TVB 4K 中文合集」——用户要的就是这一格：
-    /// 以后往这个文件夹里丢的片，扫一次就自己进专区，不用改代码。
+    /// 认法：目录名里带 tvb，**并且带「中文 / 中字」**——这一格的定位是「中文合集」，
+    /// 靠「合集 / 精选」两个字认会把周更自动下载的落地目录「2026欧美TVB4K合集」
+    /// 也吸进来（名字里只有「合集」），结果那批普通欧美片整批跑到中文合集格，
+    /// 欧美TVB 区反倒少了几部（2026-11-25 实测）。
     nonisolated static func isEutvbPack(_ name: String) -> Bool {
         let s = name.lowercased().replacingOccurrences(of: " ", with: "")
         guard s.contains("tvb") else { return false }
-        return s.contains("合集") || s.contains("精选")
-            || s.contains("中文") || s.contains("中字") || s.contains("sub")
+        // 周更下载目录名（「2026欧美TVB4K合集」）永远不算中文合集格，双保险
+        let download = StudioWeekly.defaultFolderName
+            .lowercased().replacingOccurrences(of: " ", with: "")
+        if !download.isEmpty, s == download { return false }
+        return s.contains("中文") || s.contains("中字")
     }
 
     /// 「欧美TVB 中文合集」这一格的目录标记
@@ -1703,6 +1732,81 @@ final class CloudLibrary {
             }
         }
         return nil
+    }
+
+    // MARK: - 在 115 里删片（对应文件夹里那颗删除按钮）
+
+    /// 按 pickcode 找这条片和它所在目录。主条目、备选版本都认。
+    /// 目录 cid 老库里可能没存，取不到就翻一次网盘补上。
+    private func nodeAndCid(for pickcode: String) -> (node: Node, cid: String)? {
+        guard !pickcode.isEmpty else { return nil }
+        for n in nodes {
+            if n.id == pickcode { return (n, n.cid ?? "") }
+            if let a = (n.alts ?? []).first(where: { $0.id == pickcode }) {
+                var v = n
+                v.id = a.id
+                v.title = a.title
+                v.res = a.res
+                v.h = a.h
+                v.size = a.size
+                return (v, a.cid ?? n.cid ?? "")
+            }
+        }
+        return nil
+    }
+
+    /// 在 115 里把这一条删掉（进回收站，能在 115 里恢复）。
+    /// 这是用户自己要的：不喜欢的新片，直接在对它那一格上删。
+    /// 删成功 = 网盘那边确实回了成功，才从本机片单撤掉；失败原样留着，把原因带回去。
+    func deleteInCloud(id: String) async -> String {
+        guard !id.isEmpty else { return "没拿到这部片在 115 里的编号" }
+        guard Cloud115.shared.isLoggedIn else { return "115 还没登录，去「115 库」登录一次再删" }
+        guard let hit = nodeAndCid(for: id) else { return "本机片单里没找到这一条" }
+        var cid = hit.cid
+        if cid.isEmpty { cid = folderID(of: id) ?? "" }
+        if cid.isEmpty, !hit.node.folder.isEmpty {
+            // 老库连目录 id 都没存：按目录名去网盘里对一次（同名多个取第一个）
+            cid = await Cloud115.shared.sameNameFolders(named: hit.node.folder).first ?? ""
+        }
+        let r = await Cloud115.shared.deleteItems(fids: [id], parent: cid)
+        if r.ok > 0 {
+            _ = remove(ids: [id])
+            clearGone(id)
+            return "已删掉（在 115 回收站里，能恢复）"
+        }
+        return r.note.isEmpty ? "115 没删掉，稍后再试" : r.note
+    }
+
+    /// 同一部片在网盘里还存着的**其它**版本（换一份播用）。
+    /// 先看合并出来的 alts（同一部片的 4K / 1080P / 中字版），
+    /// 一条备选都没有时再按片名在库里找同名条目——有些片两个版本分在两个目录，
+    /// 扫盘时没被合成一部，这种也能找出来。
+    func otherCopies(of id: String, title: String) -> [(id: String, title: String, res: String, cn: Bool)] {
+        var out: [(id: String, title: String, res: String, cn: Bool)] = []
+        var seen = Set<String>([id])
+        for v in versions(of: id) where v.id != id {
+            guard !v.id.isEmpty, !removed.contains(v.id), seen.insert(v.id).inserted else { continue }
+            out.append((id: v.id, title: v.title, res: v.res, cn: v.cn))
+        }
+        if out.isEmpty {
+            let key = CloudLibrary.dupKey(title, code: "")
+            guard !key.isEmpty else { return out }
+            for n in nodes {
+                guard n.id != id, !removed.contains(n.id) else { continue }
+                let other = CloudLibrary.dupKey(n.title, code: n.code)
+                guard !other.isEmpty, other == key || (other.count > 12 && key.count > 12
+                     && (other.contains(key) || key.contains(other))) else { continue }
+                guard seen.insert(n.id).inserted else { continue }
+                out.append((id: n.id, title: n.title, res: n.is4K ? "4K" : n.res,
+                            cn: CloudLibrary.cnScore(title: n.title, folder: n.folder) > 0))
+            }
+        }
+        // 中字优先、画质高的在前
+        out.sort { x, y in
+            if x.cn != y.cn { return x.cn }
+            return x.res == "4K" && y.res != "4K"
+        }
+        return out
     }
 
     /// 单独把一条 Node 转成片单条目（版本切换时用）
