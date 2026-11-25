@@ -551,6 +551,15 @@ final class AppStore: ObservableObject {
         // 已经下好的从片墙撤下来、改成「本地已下载完成」（v306）。
         NotificationCenter.default.post(name: .nvLibraryChanged, object: nil)
 
+        // 日本区官图换代（本版：横版 → 官方竖版大图）必须**每次都过一下**：
+        // 它自带世代号，第 4 代只跑一次，之后是空转。
+        // 放在下面那个 `sameContent { return }` 之后是不行的 ——
+        // 装上新版打开时片单跟上次一模一样，一进门就 return，
+        // 换代永远不会触发，用户看到的还是老横图。
+        CoverStore.shared.refreshVendorPosters(merged)
+        // 上次没换完的（中途退出、或者片单是分几次到的）：接着换
+        CoverStore.shared.resumePortrait(merged)
+
         // 片单实际没变就别再来一遍：清封面地址缓存、八千条重新排队补图、
         // 走一遍周更/占位图体检——这几步以前每次刷新都会跑，
         // 启动那几秒里 refreshCloud 会被连着调三四次，等于白烧三四遍 CPU。
@@ -566,9 +575,6 @@ final class AppStore: ObservableObject {
         // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
         // 卡片上就永远是黑的/糊的
         CoverStore.shared.refreshOfficialPosters(coverScope)
-        // 日本带番号那批：站上是 360×540 的缩略图 / 二手站拼图，
-        // 换成片商官网的大图（只做一次，世代号记在本地，不会每次刷新都重来）
-        CoverStore.shared.refreshVendorPosters(coverScope)
         // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
         CoverStore.shared.purgeBlanksIfNeeded()
     }

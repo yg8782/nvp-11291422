@@ -452,63 +452,99 @@ final class CoverStore: ObservableObject {
 
     /// 整批换成官方大图：只在世代号变了的那一次动手，之后不再重来。
     ///
+    /// 官图换代队列（可续跑）。
+    ///
     /// **不删旧图、不清 hits**：升级是「后台一张张换」，旧封面一直顶在屏幕上，
     /// 新图下完同名覆盖、当场换过去。删了再补的话，用户装上新版会看到满屏空白，
     /// 以为封面全丢了。
+    private let portraitKey = "nv.cover.portraitPending"
+    private var portraitPending: [String] = []
+    private var portraitLoaded = false
+    private var portraitItems: [String: VideoItem] = [:]
+    private var portraitPumping = false
+
+    private func loadPortraitPending() {
+        guard !portraitLoaded else { return }
+        portraitLoaded = true
+        if let d = UserDefaults.standard.data(forKey: portraitKey),
+           let arr = try? JSONDecoder().decode([String].self, from: d) {
+            portraitPending = arr
+        }
+    }
+
+    private func savePortraitPending() {
+        if let d = try? JSONEncoder().encode(portraitPending) {
+            UserDefaults.standard.set(d, forKey: portraitKey)
+        }
+    }
+
+    /// 片单到了之后接着换：每次取一批（24 张），取完隔一会儿再来下一批。
+    /// 这样既不会一拥而上把并发占满，也不怕中途被杀 —— 队列在 UserDefaults 里。
+    func resumePortrait(_ list: [VideoItem]) {
+        guard !list.isEmpty else { return }
+        loadPortraitPending()
+        guard !portraitPending.isEmpty else { return }
+        var map: [String: VideoItem] = [:]
+        map.reserveCapacity(portraitPending.count)
+        for it in list {
+            let k = CoverStore.key(code: it.code, title: it.displayTitle)
+            if !k.isEmpty { map[k] = it }
+        }
+        portraitItems = map
+        pumpPortraitPending()
+    }
+
+    private func pumpPortraitPending() {
+        guard !portraitPumping else { return }
+        loadPortraitPending()
+        guard !portraitPending.isEmpty else { return }
+        portraitPumping = true
+        let batch = Array(portraitPending.prefix(24))
+        portraitPending.removeFirst(min(24, portraitPending.count))
+        savePortraitPending()
+        for k in batch {
+            if let it = portraitItems[k] {
+                claim(it, force: true)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            guard let self else { return }
+            self.portraitPumping = false
+            if !self.portraitPending.isEmpty { self.pumpPortraitPending() }
+        }
+    }
+
     func refreshVendorPosters(_ list: [VideoItem]) {
         let now = UserDefaults.standard.integer(forKey: vendorGenKey)
         guard now < CoverStore.vendorGen else { return }
-        UserDefaults.standard.set(CoverStore.vendorGen, forKey: vendorGenKey)
+        // ⚠️ 世代号要等**确认这一批真有东西要换**之后再记。
+        // 以前是进门就记：冷启动第一帧片单还没到、list 是空的，号照样被记成新一版，
+        // 等片单到了这道门就再也进不来 —— 用户装上新版发现「图还是老的」。
 
         // 换代：以前存的是「横版官图」（800×538），卡片靠现场裁右半；
         // 这一版开始统一存**裁好的竖版大图**（720×980，来自官网 2184×1468 原图）。
-        // 那批横图作废 —— 只作废「标记为横版」的那些，别的图一张不动。
-        // 作废后卡片先退回站上那张图（不是空白），再后台换成竖版大图。
-        let stale = vendorWide
-        if !stale.isEmpty {
-            let d = dir
-            for k in stale {
-                if let name = hits[k] {
-                    ImageStore.shared.forget(d.appendingPathComponent(name))
-                    try? FileManager.default.removeItem(at: d.appendingPathComponent(name))
-                    ready.remove(name)
-                }
-                hits.removeValue(forKey: k)
-                miss.removeValue(forKey: k)
-            }
-            vendorWide.removeAll()
-            if let encoded = try? JSONEncoder().encode(Array(vendorWide)) {
-                UserDefaults.standard.set(encoded, forKey: vendorWideKey)
-            }
-            saveHits()
-            saveMiss()
-            bumpRev()
-        }
-
+        //
+        // 换法：不删旧图（删了就是满屏空白），而是把这一批的 key 记进一个**可续跑的队列**，
+        // 一张张重取、同名覆盖。中途退出/被杀，下次启动接着换，不会停在半路。
         let targets = list.filter { CoverStore.prefersVendorPoster($0) }
         guard !targets.isEmpty else { return }
-        // 这一批以前失败过的（半小时冷却）也一起放开：换源了当然要重新问
+        UserDefaults.standard.set(CoverStore.vendorGen, forKey: vendorGenKey)
+
+        loadPortraitPending()
+        var keys: [String] = []
+        keys.reserveCapacity(targets.count)
         for it in targets {
             let k = CoverStore.key(code: it.code, title: it.displayTitle)
-            if !k.isEmpty { miss.removeValue(forKey: k) }
+            if !k.isEmpty { keys.append(k); miss.removeValue(forKey: k) }
         }
+        // 只把「还标着横版」的和所有目标一起排进去；已经换好的（不在 vendorWide 里）也排一次，
+        // 反正同名覆盖，取到就更新。
+        portraitPending = keys
+        savePortraitPending()
         saveMiss()
-        // ⚠️ 别一次性把两千多条塞进队列：取图只有 5 条并发，
-        // 一拥而上会把滚到眼前的那几张也堵在后面，用户看到的就是「一片空」。
-        // 现在分小批、每秒一批往队列里送，滚到哪儿哪儿都是先换好的。
-        if !targets.isEmpty {
-            DispatchQueue.global(qos: .utility).async {
-                var i = 0
-                while i < targets.count {
-                    let chunk = Array(targets[i..<min(i + 24, targets.count)])
-                    DispatchQueue.main.async {
-                        for it in chunk { CoverStore.shared.claim(it, force: true) }
-                    }
-                    i += 24
-                    Thread.sleep(forTimeInterval: 1.2)
-                }
-            }
-        }
+        pumpPortraitPending()
+        // 不在这里一次性塞两千多条：交给 pumpPortraitPending，一次 24 张，
+        // 滚到哪儿哪儿先换好，剩下的下一拍继续。
     }
 
     /// 这条的封面该不该按官网海报来。
@@ -969,7 +1005,7 @@ private enum CoverNet {
             if let remote = await resolve(code: code, title: title),
                let url = URL(string: remote),
                let data = await download(url), let img = UIImage(data: data) {
-                let bigEnough = img.size.width >= 480 && img.size.height >= 270
+                let bigEnough = img.size.width >= 480 && img.size.height >= 270 && !isBlank(img)
                 // 官方图有两种规格：
                 // · 横版拼图（800×538 / 2184×1468）—— 左半封底、右半才是封面正面
                 // · 竖版正面（有些厂给的就是竖的）
