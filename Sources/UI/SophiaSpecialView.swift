@@ -1,18 +1,50 @@
 import SwiftUI
 
-/// Sophia Locke 专题页。
+/// Sophia Locke 专区（115 直链版）。
 ///
-/// 这一格不读片单：条目全在 `SophiaSpecial` 那份内置表里（时长、画质、对手都核过）。
-/// 播放走原站的网页播放器（`WebEmbedView`）—— 她的片高清档要登录才给直链，
-/// 但内嵌播放器是公开的，而且在 App 里是全屏、没有地址栏。
+/// 和上一版的区别：以前这一格是内置的「原站在线看」清单，点开嵌原站播放器。
+/// 用户要的是**只看自己 115 里的片**、直接走 115 直链，所以那一整套在线条目删了：
+/// 现在这一格的内容 = 115 网盘里她的片（4K / 1080P，去重取最高画质），
+/// 点开就是 115 自己的播放链路，不经过任何第三方页面。
 struct SophiaSpecialView: View {
 
-    /// 默认只看一对一：用户点这一格要的就是单男场，合演那几部想看再勾。
-    @State private var filters: Set<SophiaSpecial.Filter> = [.solo]
-    @State private var keyword = ""
-    @State private var picked: SophiaScene?
+    @EnvironmentObject var store: AppStore
+    @ObservedObject private var frames = CloudFrameQueue.shared
 
-    private var items: [SophiaScene] { SophiaSpecial.items(filters, keyword: keyword) }
+    enum Filter: String, CaseIterable, Identifiable {
+        case all, uhd, hd
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .all: return "全部"
+            case .uhd: return "4K"
+            case .hd:  return "1080P"
+            }
+        }
+    }
+
+    @State private var filter: Filter = .all
+    @State private var keyword = ""
+    @State private var all: [VideoItem] = []
+    @State private var playFile: CloudFile?
+    @State private var loading = true
+
+    private var shown: [VideoItem] {
+        let k = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return all.filter { it in
+            let rank = SophiaVault.qualityRank(it)
+            switch filter {
+            case .all: break
+            case .uhd: if rank != 3 { return false }
+            case .hd:  if rank != 2 { return false }
+            }
+            guard !k.isEmpty else { return true }
+            return it.title.lowercased().contains(k) || it.fileName.lowercased().contains(k)
+        }
+    }
+
+    private var uhdCount: Int { all.filter { SophiaVault.qualityRank($0) == 3 }.count }
+    private var hdCount: Int { all.filter { SophiaVault.qualityRank($0) == 2 }.count }
 
     private let columns = [GridItem(.adaptive(minimum: 236, maximum: 340), spacing: 14)]
 
@@ -21,13 +53,12 @@ struct SophiaSpecialView: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 filterBar
-                if items.isEmpty {
+                if shown.isEmpty {
                     emptyBlock
                 } else {
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        ForEach(items) { s in
-                            Button { picked = s } label: { card(s) }
-                                .buttonStyle(.plain)
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(shown) { it in
+                            card(it)
                         }
                     }
                 }
@@ -37,9 +68,17 @@ struct SophiaSpecialView: View {
             .padding(.bottom, 40)
         }
         .scrollDismissesKeyboard(.immediately)
-        .sheet(item: $picked) { s in
-            SophiaSceneSheet(scene: s)
+        .task { rebuild() }
+        .onChange(of: store.items.count) { _ in rebuild() }
+        .fullScreenCover(item: $playFile) { file in
+            CloudPlayerScreen(file: file)
         }
+    }
+
+    private func rebuild() {
+        let list = SophiaVault.pickCached(from: store.items)
+        all = list
+        loading = list.isEmpty && store.items.isEmpty
     }
 
     // MARK: - 头
@@ -47,33 +86,32 @@ struct SophiaSpecialView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(SophiaSpecial.title)
+                Text("Sophia Locke")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(Theme.text)
-
-                Text(SophiaSpecial.subtitle)
+                Text("你 115 里的片 · 走 115 直链")
                     .font(.system(size: 11.5))
                     .foregroundColor(Theme.gold.opacity(0.9))
             }
 
-            Text(SophiaSpecial.bio)
+            Text("这一格只收你 115 网盘里她本人的片：4K 与 1080P，同片多版本只留画质最高那一份，"
+                 + "720P 以下的低画质已经剔掉。点开直接走 115 播放，不经过任何原站页面。")
                 .font(.system(size: 12))
                 .foregroundColor(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                stat("\(SophiaSpecial.all.count)", "部")
-                stat("\(SophiaSpecial.uhdCount)", "部 4K")
-                stat("\(SophiaSpecial.soloCount)", "部一对一")
-                stat(longestText, "最长一部")
+                stat("\(all.count)", "部")
+                stat("\(uhdCount)", "部 4K")
+                stat("\(hdCount)", "部 1080P")
+                if loading {
+                    Text("正在读 115 片库…")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.dim.opacity(0.8))
+                }
             }
             .padding(.top, 2)
         }
-    }
-
-    private var longestText: String {
-        let m = (SophiaSpecial.all.map(\.minutes).max() ?? 0)
-        return "\(m) 分钟"
     }
 
     private func stat(_ value: String, _ label: String) -> some View {
@@ -97,10 +135,10 @@ struct SophiaSpecialView: View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(SophiaSpecial.Filter.allCases) { f in
-                        let on = filters.contains(f)
+                    ForEach(Filter.allCases) { f in
+                        let on = filter == f
                         Button {
-                            if on { filters.remove(f) } else { filters.insert(f) }
+                            filter = f
                         } label: {
                             Text(f.title)
                                 .font(.system(size: 12, weight: on ? .semibold : .regular))
@@ -115,17 +153,16 @@ struct SophiaSpecialView: View {
                 }
             }
 
-            // 关键词：片名 / 原名 / 对手名都能搜
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(Theme.dim)
-                TextField("搜片名/对手", text: $keyword)
+                TextField("搜片名", text: $keyword)
                     .font(.system(size: 12))
                     .foregroundColor(Theme.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .frame(width: 104)
+                    .frame(width: 96)
                 if !keyword.isEmpty {
                     Button { keyword = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -147,11 +184,13 @@ struct SophiaSpecialView: View {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(.system(size: 26, weight: .ultraLight))
                 .foregroundColor(Theme.dim.opacity(0.5))
-            Text("这几个条件凑一起没有片")
-                .font(.system(size: 13))
+            Text(emptyText)
+                .font(.system(size: 12))
                 .foregroundColor(Theme.dim)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Button {
-                filters.removeAll()
+                filter = .all
                 keyword = ""
             } label: {
                 Text("清空条件")
@@ -165,205 +204,96 @@ struct SophiaSpecialView: View {
             .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 60)
+        .padding(.vertical, 50)
+    }
+
+    private var emptyText: String {
+        if !keyword.isEmpty { return "搜不到这个关键词，换个写法试试。" }
+        if store.items.isEmpty {
+            return "还没读到 115 片库。\n去「115 库」点一次同步，扫到她那些片就会自动出现在这里。"
+        }
+        return "115 里没扫到她的片。\n片名里带 Sophia Locke / 索菲亚 的都会认；扫完还是空的，就去「115 库」再同步一次。"
     }
 
     // MARK: - 卡片
 
-    private func card(_ s: SophiaScene) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                // 封面框：先用一个 16:9 的空块把高度定下来，再把图铺进去。
-                // CoverImage 内部是 GeometryReader，直接挂 aspectRatio 定不住高度。
-                Color.black
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .overlay {
-                        CoverImage(url: s.thumbURL, corner: 12, fallback: s.title, maxPixel: 720)
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    private func card(_ it: VideoItem) -> some View {
+        let rank = SophiaVault.qualityRank(it)
+        return Button {
+            playFile = CloudFile(pickcode: it.id,
+                                 name: it.title,
+                                 size: SophiaVault.sizeBytes(it),
+                                 isVideo: true)
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    Color.black
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .overlay {
+                            CoverImage(url: coverURL(it), corner: 12,
+                                       fallback: it.title, maxPixel: 760, tallFit: true)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                // 画质角标：4K 用实心金，1080 用半透明黑，扫一眼就知道哪几部能上 4K
-                Text(s.qualityText)
-                    .font(.system(size: 9.5, weight: .heavy))
-                    .foregroundColor(s.uhd ? .black : Theme.text)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(s.uhd ? Theme.gold : Color.black.opacity(0.62))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .padding(7)
+                    Text(SophiaVault.qualityText(rank, it))
+                        .font(.system(size: 9.5, weight: .heavy))
+                        .foregroundColor(rank == 3 ? .black : Theme.text)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(rank == 3 ? Theme.gold : Color.black.opacity(0.62))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .padding(7)
 
-                VStack {
-                    Spacer()
-                    HStack {
+                    VStack {
                         Spacer()
-                        Text(s.durationText)
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(Color.black.opacity(0.66))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.gold.opacity(0.9))
+                            Text("115 直链")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.9))
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 7)
                     }
                 }
-                .padding(7)
-            }
 
-            Text(s.title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundColor(Theme.text)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .padding(.top, 7)
+                Text(it.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .padding(.top, 7)
 
-            Text(s.scene + (s.partner.isEmpty ? "" : " · " + s.partner))
-                .font(.system(size: 10.5))
-                .foregroundColor(Theme.dim)
-                .lineLimit(1)
-                .padding(.top, 2)
-        }
-    }
-}
-
-// MARK: - 详情
-
-private struct SophiaSceneSheet: View {
-    let scene: SophiaScene
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var playing = false
-
-    var body: some View {
-        ZStack {
-            Theme.bg.ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    ZStack(alignment: .topTrailing) {
-                        Color.black
-                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                            .overlay {
-                                CoverImage(url: scene.heroURL ?? scene.thumbURL,
-                                           corner: 0, fallback: scene.title, maxPixel: 1280)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(8)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(10)
-                    }
-
-                    Text(scene.title)
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundColor(Theme.text)
-
-                    Text(scene.original)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(Theme.dim)
-
-                    HStack(spacing: 7) {
-                        badge(scene.qualityText, gold: scene.uhd)
-                        badge(scene.durationText + " 分钟", gold: false)
-                        badge(scene.scene, gold: false)
-                        if !scene.partner.isEmpty { badge(scene.partner, gold: false) }
-                    }
-
-                    Text(scene.note)
-                        .font(.system(size: 12))
-                        .foregroundColor(Theme.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button { playing = true } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
-                            Text("在线播放").font(.system(size: 14, weight: .semibold))
-                        }
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Theme.gold)
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    if let page = scene.pageURL {
-                        Link(destination: page) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "safari").font(.system(size: 12))
-                                Text("打开原站页面").font(.system(size: 12.5))
-                            }
+                HStack(spacing: 6) {
+                    if !it.date.isEmpty {
+                        Text(it.date)
+                            .font(.system(size: 10.5))
                             .foregroundColor(Theme.dim)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(Theme.card)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
                     }
-
-                    Text("这条高清档要原站登录才给直链，所以这里走的是原站播放器：一样全屏、进 App 里播，不给地址栏。")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(Theme.dim.opacity(0.75))
-                        .padding(.top, 2)
+                    Spacer(minLength: 0)
+                    if SophiaVault.sizeBytes(it) > 0 {
+                        Text(SophiaVault.sizeText(it))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Theme.dim.opacity(0.8))
+                    }
                 }
-                .padding(16)
+                .padding(.top, 2)
             }
         }
-        .fullScreenCover(isPresented: $playing) {
-            SophiaPlayerScreen(scene: scene)
+        .buttonStyle(.plain)
+        .onAppear {
+            // 厂商图拿不到的，用视频自己的画面补一张（后台截帧，一次两张）
+            if coverURL(it) == nil { frames.request(it.id) }
         }
     }
 
-    private func badge(_ text: String, gold: Bool) -> some View {
-        Text(text)
-            .font(.system(size: 10.5, weight: gold ? .heavy : .medium))
-            .foregroundColor(gold ? .black : Theme.text.opacity(0.9))
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(gold ? Theme.gold : Theme.cardHi)
-            .clipShape(Capsule())
-    }
-}
-
-// MARK: - 播放
-
-private struct SophiaPlayerScreen: View {
-    let scene: SophiaScene
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.ignoresSafeArea()
-
-            if let url = scene.embedURL {
-                WebEmbedView(url: url)
-                    .ignoresSafeArea()
-            } else {
-                Text("这条地址没拼出来")
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            // 退出键一直留着：网页播放器全屏之后 iOS 的手势返回不一定可靠
-            Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(10)
-                    .background(Color.black.opacity(0.5))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .padding(.leading, 16)
-            .padding(.top, 8)
-        }
-        .statusBarHidden(true)
+    /// 卡片封面：站上有官图就用官图；没有就用本地截好的那一帧（视频画面）。
+    private func coverURL(_ it: VideoItem) -> URL? {
+        if let u = store.coverURL(for: it, thumb: true) { return u }
+        if let p = SophiaVault.existingFrame(for: it.id) { return URL(fileURLWithPath: p) }
+        return nil
     }
 }

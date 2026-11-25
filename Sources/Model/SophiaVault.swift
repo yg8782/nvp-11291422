@@ -1,0 +1,128 @@
+import Foundation
+import UIKit
+import AVFoundation
+
+/// Sophia Locke 专区（115 版）。
+///
+/// 口径（用户 2026-11-26）：
+/// · 只收 **115 网盘里她本人的片**，走 115 直链播放（不再嵌原站播放器）；
+/// · 只要 4K 与 1080P，720P / 480P 这些低画质直接丢；
+/// · 同一部片存了好几份的（4K、1080、中字、不同组）**只留画质最高那一份**；
+/// · 封面能抓厂商就厂商，抓不到就用**视频自己的画面**（115 那条流里截一帧）。
+///
+/// 为什么单独一份、不并进主库：她在 115 里的片名是各家上传者自己写的，
+/// 主库那边靠番号 + 厂牌归并，这类片既没番号也不属于那八家系列，
+/// 塞进去要么被别的区筛掉、要么跟别人的片并成一条。
+enum SophiaVault {
+
+    /// 这一条是不是她。
+    ///
+    /// 115 里的写法五花八门：`Sophia.Locke`、`sophialocke`、`Sophia Locke 4K`、
+    /// 还有中文名「索菲娅 / 索菲亚」。三种都认。
+    static func isSophia(_ it: VideoItem) -> Bool {
+        let raw = it.title + " " + it.fileName
+        let low = raw.lowercased()
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
+        let n = low.filter { $0.isLetter || $0.isNumber }
+        if n.contains("sophialocke") { return true }
+        return n.contains("sophia") && n.contains("locke")
+    }
+
+    /// 画质档：3 = 4K，2 = 1080P，1 = 没写画质，-1 = 低画质（不要）
+    ///
+    /// 优先看 **115 报回来的真实高度**（`pxH`）：网盘里不少片挂在「4K」目录下、
+    /// 片名也写着 4K，实际文件就是 1080 —— 真高度说了算。没有真高度才看片名。
+    static func qualityRank(_ it: VideoItem) -> Int {
+        if it.pxH >= 2000 { return 3 }
+        if it.pxH >= 1000 { return 2 }
+        if it.pxH > 0 && it.pxH < 700 { return -1 }
+        let t = (it.title + " " + it.fileName + " " + it.res).lowercased()
+        if t.contains("2160") || t.contains("4k") || t.contains("uhd") { return 3 }
+        if t.contains("1080") || t.contains("fhd") { return 2 }
+        if t.contains("720") || t.contains("480") || t.contains("360") || t.contains("576") { return -1 }
+        return 1
+    }
+
+    static func qualityText(_ rank: Int, _ it: VideoItem) -> String {
+        switch rank {
+        case 3: return "4K"
+        case 2: return "1080P"
+        case 1: return it.res.isEmpty ? "画质未标" : it.res
+        default: return it.res
+        }
+    }
+
+    /// 去重用的键：同一部片存了 4K / 1080 / 中字 几份，键要一样。
+    /// 先认主库那套 `identityKey`（它按番号/片名归一化），认不出来再自己归一化一遍。
+    static func dedupKey(_ it: VideoItem) -> String {
+        let k = it.identityKey
+        if !k.isEmpty { return k }
+        var t = it.title.lowercased()
+        let junk = ["2160p", "1080p", "720p", "480p", "4k", "uhd", "xxx", ".mp4", ".mkv", ".mov",
+                    "h264", "h265", "hevc", "x264", "x265", "aac", "10bit", "hdr", "中字", "中文字幕",
+                    "[x]", "-p2p", "p2p", "uncensored", "无码"]
+        for j in junk { t = t.replacingOccurrences(of: j, with: " ") }
+        let n = t.filter { $0.isLetter || $0.isNumber }
+        return n.isEmpty ? it.id : String(n.prefix(96))
+    }
+
+    /// 从整份片单里挑出她的片：只留 115 直链的，去重、过滤低画质、4K 排前。
+    static func pick(from all: [VideoItem]) -> [VideoItem] {
+        var best: [String: (item: VideoItem, rank: Int)] = [:]
+        for it in all {
+            // 只认 115 里那份：这一格要的是「点开就走 115 直链」，别的源不掺和
+            guard it.source == "115", !it.id.isEmpty else { continue }
+            guard isSophia(it) else { continue }
+            let rank = qualityRank(it)
+            if rank < 0 { continue }                 // 720P 以下：直接丢
+            let key = dedupKey(it)
+            if let old = best[key] {
+                // 同一部片：画质高的留下；画质一样就留体积大的（完整版）
+                if rank > old.rank || (rank == old.rank && sizeBytes(it) > sizeBytes(old.item)) {
+                    best[key] = (it, rank)
+                }
+            } else {
+                best[key] = (it, rank)
+            }
+        }
+        return best.values
+            .sorted { a, b in
+                if a.rank != b.rank { return a.rank > b.rank }   // 4K 先，其次 1080P
+                if a.item.date != b.item.date { return a.item.date > b.item.date }
+                return a.item.title < b.item.title
+            }
+            .map { $0.item }
+    }
+
+    static func sizeBytes(_ it: VideoItem) -> Int64 { Int64(it.sizeBytes) }
+
+    /// 带缓存的挑片：界面每画一次都要数字（头上一行统计、分页判断），
+    /// 三千多条每次重挑一遍是白烧 —— 片单没变就直接拿上次那份。
+    private static var cacheKey = ""
+    private static var cacheList: [VideoItem] = []
+
+    static func pickCached(from all: [VideoItem]) -> [VideoItem] {
+        let key = "\(all.count)|\(all.first?.id ?? "")|\(all.last?.id ?? "")"
+        if key == cacheKey { return cacheList }
+        let list = pick(from: all)
+        cacheKey = key
+        cacheList = list
+        return list
+    }
+
+    /// 体积写成 12.3 GB / 856 MB
+    static func sizeText(_ it: VideoItem) -> String {
+        let b = it.sizeBytes
+        guard b > 0 else { return "" }
+        let gb = Double(b) / 1_073_741_824
+        if gb >= 1 { return String(format: "%.2f GB", gb) }
+        return String(format: "%.0f MB", Double(b) / 1_048_576)
+    }
+
+    // MARK: - 封面：厂商优先，抓不到就用视频自己的画面
+
+    /// 已经截好的那一帧（走的是通用那套：115 里哪一格都能用）。
+    static func existingFrame(for pickcode: String) -> String? {
+        CloudFrameCover.existing(pickcode)?.path
+    }
+}

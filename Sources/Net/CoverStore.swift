@@ -376,7 +376,10 @@ final class CoverStore: ObservableObject {
     ///    `pics.dmm.co.jp`，国内基本连不上，十次九次超时 —— 用户装了几版都说
     ///    「官网更新的图一张也没看到」，根子就在这儿。抬这一版会把之前失败过的
     ///    那批全部重新问一遍（旧图不删，新的到了同名覆盖）。
-    static let vendorGen = 3
+    /// 4：日本区改成**官方竖版大图**：源换成 `awsimgsrc` 那张 2184×1468 原图，
+    ///    取图时先裁右半正面、存成 720×980 的竖版（不是以前那张 800×538 横版），
+    ///    卡片铺满整格、不裁不变形。抬这一版会把老客户端里那批横版官图作废重取。
+    static let vendorGen = 4
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -437,6 +440,16 @@ final class CoverStore: ObservableObject {
         }
     }
 
+    /// 记下「这条存的是**竖版正面**」：把横版标记撤掉。
+    /// 卡片那边看到「不是横版官图」就不会再对这张竖图裁右半
+    /// —— 以前存横图、卡片裁，是对的；现在存的就是裁好的竖图，再裁一次只剩一条边。
+    fileprivate func markVendorPortrait(_ key: String) {
+        guard !key.isEmpty, vendorWide.remove(key) != nil else { return }
+        if let d = try? JSONEncoder().encode(Array(vendorWide)) {
+            UserDefaults.standard.set(d, forKey: vendorWideKey)
+        }
+    }
+
     /// 整批换成官方大图：只在世代号变了的那一次动手，之后不再重来。
     ///
     /// **不删旧图、不清 hits**：升级是「后台一张张换」，旧封面一直顶在屏幕上，
@@ -447,6 +460,31 @@ final class CoverStore: ObservableObject {
         guard now < CoverStore.vendorGen else { return }
         UserDefaults.standard.set(CoverStore.vendorGen, forKey: vendorGenKey)
 
+        // 换代：以前存的是「横版官图」（800×538），卡片靠现场裁右半；
+        // 这一版开始统一存**裁好的竖版大图**（720×980，来自官网 2184×1468 原图）。
+        // 那批横图作废 —— 只作废「标记为横版」的那些，别的图一张不动。
+        // 作废后卡片先退回站上那张图（不是空白），再后台换成竖版大图。
+        let stale = vendorWide
+        if !stale.isEmpty {
+            let d = dir
+            for k in stale {
+                if let name = hits[k] {
+                    ImageStore.shared.forget(d.appendingPathComponent(name))
+                    try? FileManager.default.removeItem(at: d.appendingPathComponent(name))
+                    ready.remove(name)
+                }
+                hits.removeValue(forKey: k)
+                miss.removeValue(forKey: k)
+            }
+            vendorWide.removeAll()
+            if let encoded = try? JSONEncoder().encode(Array(vendorWide)) {
+                UserDefaults.standard.set(encoded, forKey: vendorWideKey)
+            }
+            saveHits()
+            saveMiss()
+            bumpRev()
+        }
+
         let targets = list.filter { CoverStore.prefersVendorPoster($0) }
         guard !targets.isEmpty else { return }
         // 这一批以前失败过的（半小时冷却）也一起放开：换源了当然要重新问
@@ -455,12 +493,22 @@ final class CoverStore: ObservableObject {
             if !k.isEmpty { miss.removeValue(forKey: k) }
         }
         saveMiss()
-        // ⚠️ 这里以前是对整张片单一次性 claim(force:true)：
-        // 一千多条同时进队列，把取图的 5 条并发全吃光，
-        // 结果屏幕上几百张卡片一起空着等官方图（用户看到的「一整片没封面」），
-        // 官方站还经常慢/超时，一等就是好几分钟。
-        // 现在只把冷却清掉，交给卡片自己按需取（卡片渲染时会带 vendorFirst 去问官网）。
-        // 不抢并发，不堵别人。
+        // ⚠️ 别一次性把两千多条塞进队列：取图只有 5 条并发，
+        // 一拥而上会把滚到眼前的那几张也堵在后面，用户看到的就是「一片空」。
+        // 现在分小批、每秒一批往队列里送，滚到哪儿哪儿都是先换好的。
+        if !targets.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                var i = 0
+                while i < targets.count {
+                    let chunk = Array(targets[i..<min(i + 24, targets.count)])
+                    DispatchQueue.main.async {
+                        for it in chunk { CoverStore.shared.claim(it, force: true) }
+                    }
+                    i += 24
+                    Thread.sleep(forTimeInterval: 1.2)
+                }
+            }
+        }
     }
 
     /// 这条的封面该不该按官网海报来。
@@ -829,6 +877,34 @@ private enum CoverNet {
     static let ua =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
+    /// 官方 package 大图（800×538 / 2184×1468）里，**右半**才是封面正面（147:200）。
+    /// 日本区卡片框就是照这个比例摆的，所以取图这一层先把正面裁出来，
+    /// 存下来的直接是竖版大图 —— 卡片以后不用再裁，也不会「只露一半」。
+    /// 本来就是竖图的（少数厂给竖版）原样返回 nil，交给调用方按竖图处理。
+    static func portraitFace(_ img: UIImage) -> UIImage? {
+        guard let cg = img.cgImage else { return nil }
+        let w = cg.width, h = cg.height
+        guard w > h else { return nil }
+        let panel = Int((Double(h) * (147.0 / 200.0)).rounded())
+        guard panel > 40, panel <= w,
+              let cut = cg.cropping(to: CGRect(x: w - panel, y: 0, width: panel, height: h))
+        else { return nil }
+        // 卡宽最多三百多点，@2x 六百多；给到 800 宽就够，再大只是白占内存。
+        if panel > 800 {
+            let tw = 800
+            let th = max(1, Int((Double(h) * Double(tw) / Double(panel)).rounded()))
+            if let ctx = CGContext(data: nil, width: tw, height: th,
+                                   bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                ctx.interpolationQuality = .high
+                ctx.draw(cut, in: CGRect(x: 0, y: 0, width: tw, height: th))
+                if let scaled = ctx.makeImage() { return UIImage(cgImage: scaled) }
+            }
+        }
+        return UIImage(cgImage: cut)
+    }
+
     // MARK: - 官方大图的熔断
 
     /// 片商官网 / DMM 在国内不是每条线路都通。一条一超时的话，
@@ -892,19 +968,39 @@ private enum CoverNet {
             var wide = false
             if let remote = await resolve(code: code, title: title),
                let url = URL(string: remote),
-               let data = await download(url), let img = UIImage(data: data),
-               img.size.width >= 480, img.size.height >= 270, !isBlank(img) {
-                // 官网 package 大图是横版 800×538。这种**原样存**（不裁 2:3、不缩 600），
-                // 卡片框也按这个比例摆 —— 用户要「封面和官网一致，规格也一致」。
-                // 其余落到这里的（个别厂商给的是竖版原图）照老规矩裁成 2:3。
-                wide = img.size.width > img.size.height * 1.15 && img.size.width >= 700
-                if let name = save(img, key: key, dir: dir, keepOriginal: wide) {
-                    got = name
+               let data = await download(url), let img = UIImage(data: data) {
+                let bigEnough = img.size.width >= 480 && img.size.height >= 270
+                // 官方图有两种规格：
+                // · 横版拼图（800×538 / 2184×1468）—— 左半封底、右半才是封面正面
+                // · 竖版正面（有些厂给的就是竖的）
+                // 日本区卡片框是 147:200 的竖框，所以两种都**统一成竖版**再存：
+                // 横图裁右半，竖图直接用。存的是「大图」，卡片铺满不糊、也不裁。
+                let landscape = img.size.width > img.size.height * 1.15
+                if bigEnough, landscape {
+                    if let face = CoverNet.portraitFace(img),
+                       let name = save(face, key: key, dir: dir, keepOriginal: true) {
+                        got = name
+                    }
+                } else if bigEnough, img.size.width >= 600 {
+                    if let name = save(img, key: key, dir: dir, keepOriginal: true) {
+                        got = name
+                    }
+                } else if bigEnough {
+                    wide = img.size.width > img.size.height * 1.15 && img.size.width >= 700
+                    if let name = save(img, key: key, dir: dir, keepOriginal: wide) {
+                        got = name
+                    }
                 }
             }
             if let name = got {
                 CoverNet.vendorOK()
-                if wide { CoverStore.shared.markVendorWide(key) }
+                // 存的是竖版（已经裁好正面）：把「横版官图」这个标记撤掉，
+                // 卡片就不会再拿这张竖图去裁一次右半。
+                if wide {
+                    CoverStore.shared.markVendorWide(key)
+                } else {
+                    CoverStore.shared.markVendorPortrait(key)
+                }
                 return (name, "官网")
             }
             CoverNet.vendorFailed()
@@ -1514,12 +1610,14 @@ private enum CoverNet {
         var out: [URL] = []
         var seen = Set<String>()
         for cid in cids where seen.insert(cid).inserted {
-            // 官方 package 大图（800×538，无水印）—— **digital 这条排第一**。
-            //
-            // 以前是 mono 那条排前面，而 `mono/movie/adult/<cid>pl.jpg` 对数字版片
-            // 只回一张 90×122 的占位灰图（2.7KB）。它不是 404、是真图，
-            // 所以「能用」这一关过得去，客户端把灰图当官图存了下来 ——
-            // 用户看到的「官网一张图都没上」有一半是这个。
+            // ① 官方**原始大图**（2184×1468）。这是唯一够得上「竖版大图」的源：
+            //    右半正面裁出来还有 1076×1468，卡片铺满也不糊。
+            //    服务器那边已经把这张裁好存成 720×980 的竖版（同一个哈希名），
+            //    客户端取到的就是裁好的那张，不用自己再裁一遍。
+            if let u = URL(string: "https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/\(cid)/\(cid)pl.jpg") {
+                out.append(u)
+            }
+            // ② 次一档：官方 package 图（800×538）。大图没搬上来时退这条。
             if let u = URL(string: "https://pics.dmm.co.jp/digital/video/\(cid)/\(cid)pl.jpg") {
                 out.append(u)
             }

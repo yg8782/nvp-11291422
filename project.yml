@@ -46,7 +46,9 @@ targets:
       - path: Sources/Model/LocalOnlyMode.swift
       - path: Sources/Model/VaultSecurity.swift
       - path: Sources/Model/SophiaSpecial.swift
+      - path: Sources/Model/SophiaVault.swift
       - path: Sources/Model/VideoItem.swift
+      - path: Sources/Net/CloudFrameCover.swift
       - path: Sources/Net/CoverDemandGate.swift
       - path: Sources/Net/CoverMirror.swift
       - path: Sources/Net/CoverPlaceholder.swift
@@ -165,8 +167,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.315.0"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "4.316.0"
+        CURRENT_PROJECT_VERSION: "363"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

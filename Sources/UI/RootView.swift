@@ -181,6 +181,11 @@ struct RootView: View {
             if !open { coverLevel = KernelSettings.coverSize.rawValue }
         }
         .onChange(of: store.section) { _ in renderCap = 150 }
+        // 后台截到一帧视频画面（115 里那些生来没图的片）：把封面缓存作废一次，
+        // 卡片当场换上这张。不订阅的话得等滚出去再滚回来才变。
+        .onReceive(CloudFrameQueue.shared.$rev) { _ in
+            store.refreshCoverCache()
+        }
         .onChange(of: store.category) { cat in
             // 换区就回到第一批，别把上一区滑出来的页数带过来
             renderCap = 150
@@ -776,7 +781,9 @@ struct RootView: View {
         if store.section == .rank { return "按上架时间排序 · \(visibleItems.count) 部" }
         // 专题这一格不读片单，计数得走它自己那份表，不然顶上是「共 0 部」
         if store.section == .home && store.category == .sophia {
-            return "共 \(SophiaSpecial.all.count) 部 · 4K \(SophiaSpecial.uhdCount) 部 · 1080P 起"
+            let list = SophiaVault.pickCached(from: store.items)
+            let uhd = list.filter { SophiaVault.qualityRank($0) == 3 }.count
+            return "共 \(list.count) 部 · 4K \(uhd) 部 · 走 115 直链"
         }
         return "共 \(visibleItems.count) 部"
     }
@@ -1499,9 +1506,10 @@ struct VideoCard: View {
                    // 再大只是让 A10X 多解一遍、多占一份内存。
                    // 裁右半那一档还得再高一截:横图裁完只剩 0.735 的宽,
                    // 卡片 @2x 要 460 上下,给 520 才不至于放大发虚。
-                   maxPixel: jacketFace ? 520
-                                         : ((zoneAspect ?? 0) > 1.2 || coverWide ? 720 : 420),
-                              wideFrame: coverWide, fitWhole: coverFitWhole,
+                   maxPixel: jacketFace ? 760
+                                         : ((zoneAspect ?? 0) > 1.2 || coverWide ? 760 : 620),
+                              wideFrame: coverWide || ((zoneAspect ?? 1) > 1.2),
+                              fitWhole: coverFitWhole,
                               jacketCrop: jacketFace)
                         .aspectRatio(coverRatio, contentMode: .fit)
                         .allowsHitTesting(false)
@@ -1673,6 +1681,8 @@ struct VideoCard: View {
                 // 站上没给封面（115 库整批、本地没抽到帧）：进视野就去公开站问一次。
                 // claim 自己幂等，重复问不会重复排队。
                 guard coverURL == nil else { return }
+                // 115 的片：站上/厂商都拿不到图时，从视频里截一帧顶上（后台两张并发）
+                if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
                 CoverStore.shared.claim(item)
             }
             .onReceive(CoverStore.shared.$rev) { g in

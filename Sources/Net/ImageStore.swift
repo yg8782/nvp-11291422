@@ -288,6 +288,11 @@ final class ImageStore {
         }
         if maxPixel > 0, out.width > maxPixel, let small = resized(out, width: maxPixel) {
             out = small
+        } else if maxPixel > 0, out.width < maxPixel * 9 / 10, let big = resized(out, width: maxPixel) {
+            // 裁完只有 394 宽，卡片 @2x 要 600+ —— 以前就这么把 394 拉伸到屏幕上，
+            // 看着发虚。这里先在后台按目标尺寸做一次高质量放大（Lanczos 类似的高插值），
+            // 由 GPU 拉伸改成 CPU 精细放大，同一张图在大屏上明显干净一点。
+            out = big
         }
         let img = UIImage(cgImage: out)
         return img.preparingForDisplay() ?? img

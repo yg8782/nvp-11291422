@@ -34,7 +34,13 @@ enum HomeSection: String, CaseIterable, Identifiable {
 /// 全局状态：片单、分类、搜索、收藏、观看记录。
 @MainActor
 final class AppStore: ObservableObject {
-    @Published var items: [VideoItem] = [] { didSet { invalidateFilter() } }
+    @Published var items: [VideoItem] = [] {
+        didSet {
+            invalidateFilter()
+            pickCoverBuilt = false
+            catCountCache.removeAll(keepingCapacity: true)
+        }
+    }
     @Published var loading = false
     @Published var errorText: String?
     @Published var lastUpdated: String = ""
@@ -230,6 +236,17 @@ final class AppStore: ObservableObject {
     private var filterDirty = true
     /// 本地封面文件的「在不在」也缓存一下：以前每张卡每帧都去碰一次文件系统
     private var localCoverExists: [String: Bool] = [:]
+    /// 按「专区 + 筛选条件」分开缓存。
+    ///
+    /// 用户点分类条那几个按钮时，以前每次都把三千多条重新 filter 一遍再 sort，
+    /// A10X 上这一下就是肉眼可见的一顿；切回上一个区也一样重算。
+    /// 现在每个组合算一次就存着，来回切是直接拿现成的（最多留 10 组，超出整批丢掉）。
+    private var filterCacheDict: [String: [VideoItem]] = [:]
+
+    private func filterSignature() -> String {
+        "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery)|\(favorites.count)|\(hiddenKeys.count)|\(items.count)|\(missavHits.count)"
+    }
+
     /// 列表签名（主屏靠它判断要不要重新排队补封面）
     private(set) var listSignature: String = ""
 
@@ -997,6 +1014,41 @@ final class AppStore: ObservableObject {
     private var coverURLRev = -1
     private var coverURLBase = ""
 
+    /// 站上片单里「pickcode → 封面路径」的索引。
+    ///
+    /// 为什么要这张表：115 扫进来的条目（115 库、欧美TVB 中文合集、卡卡那几格）
+    /// 自己**不带封面**，站上同一部却是带的（`/eu/<pickcode>.jpg`）。
+    /// 以前这类条目只能去公开站猜、或者最后画一张占位卡 —— 用户看到的
+    /// 「欧美TVB 合集 99% 封面不显示」就是这么来的。其实图一直都在站上，
+    /// 只是客户端没把「同一个 pickcode」对上。这里建一张表，直接对上。
+    private var pickCoverIndex: [String: String] = [:]
+    private var pickCoverBuilt = false
+
+    private func rebuildPickCoverIndex() {
+        var idx: [String: String] = [:]
+        idx.reserveCapacity(items.count)
+        for it in items {
+            let p = it.coverPath
+            guard p.hasPrefix("/") else { continue }
+            let k = it.id.lowercased()
+            guard k.count >= 12 else { continue }
+            if idx[k] == nil { idx[k] = p }
+        }
+        pickCoverIndex = idx
+        pickCoverBuilt = true
+    }
+
+    /// 115 条目按 pickcode 从站上片单里对一张封面回来。
+    private func pickCover(id: String, thumb: Bool) -> URL? {
+        let k = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard k.count >= 12 else { return nil }
+        if !pickCoverBuilt { rebuildPickCoverIndex() }
+        guard let path = pickCoverIndex[k] else { return nil }
+        guard var hosted = URL(string: Self.coverHost + path) else { return nil }
+        if thumb { hosted = Self.thumbed(hosted) }
+        return Self.withCoverRev(hosted)
+    }
+
     /// 「欧美TVB 中文合集」那一格里，被判定「这张官图归别人」的条目。
     /// 同一条官网场景被几张卡同时认领时（同一部片存了两份、或者片名被截断撞上），
     /// 只让最像的那一张用官图，其余的去用自己的站上图或占位卡
@@ -1055,6 +1107,17 @@ final class AppStore: ObservableObject {
                 return URL(fileURLWithPath: item.coverPath)
             }
             return CoverStore.shared.cover(for: item)
+        }
+        // 115 扫进来的条目（115 库 / 欧美TVB 中文合集 / 卡卡 / Lada·LTX 合集）本身没封面：
+        // 先在站上片单里按 **pickcode** 对同一部那张 —— 对上了当场就有图，
+        // 不用等公开站猜、也不用等到画占位卡。这是「那几格九成空白」最直接的一刀。
+        if item.coverPath.isEmpty, let hit = pickCover(id: item.id, thumb: thumb) {
+            return hit
+        }
+        // 站上也对不上的（那几格里最新的片）：用**视频自己的画面**那一帧。
+        // 这是后台截的、存在本机；还没截到就返回 nil，卡片先显示占位卡。
+        if item.coverPath.isEmpty, let f = CloudFrameCover.existing(item.id) {
+            return f
         }
         // 欧美TVB / Melissa Stratton / Jessi Rae 这几格：封面优先用 XXXClub 片墙上那张。
         // 这些区放的就是片墙那批片下完进 115 之后的样子，两边用同一张原图才不割裂；
@@ -1166,6 +1229,15 @@ final class AppStore: ObservableObject {
         filterDirty = true
     }
 
+    /// 截帧补上来一张：封面 URL 那层缓存整批作废，让卡片换成新图。
+    /// 只在真的截到新图时调（一次启动最多几条到几十条），不会一直重算。
+    func refreshCoverCache() {
+        coverURLCache.removeAll(keepingCapacity: true)
+        coverURLNil.removeAll(keepingCapacity: true)
+        coverURLRev = -1
+        objectWillChange.send()
+    }
+
     /// 搜索词去抖。停手 0.22 秒之后才把关键词交给筛选；
     /// 清空则当场生效（点那个小叉、或者切专区时不该还等半秒）。
     private func scheduleQueryApply() {
@@ -1200,9 +1272,18 @@ final class AppStore: ObservableObject {
     }
 
     func filtered() -> [VideoItem] {
-        if !filterDirty { return filterCache }
+        let sig = filterSignature()
+        if !filterDirty {
+            if let hit = filterCacheDict[sig] {
+                filterCache = hit
+                return hit
+            }
+            return filterCache
+        }
         let list = computeFiltered()
         filterCache = list
+        if filterCacheDict.count >= 10 { filterCacheDict.removeAll(keepingCapacity: true) }
+        filterCacheDict[sig] = list
         // 签名便宜，用来判断主屏要不要重新排队补封面
         listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
         filterDirty = false
@@ -1739,8 +1820,19 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 每个专区有多少部。
+    ///
+    /// ⚠️ 这个数字以前是**每次调用都全库 filter 一遍**。分类选择面板一屏要画 25 个专区，
+    /// 每画一次就是 25 × 三千多条 = 十万次匹配 —— 用户点「切换」那一下卡成不动，
+    /// 主要就是这儿。现在按专区缓存一份，片子/收藏变了才重算。
+    private var catCountCache: [String: Int] = [:]
+
     func count(for category: VaultCategory) -> Int {
-        items.filter { category.matches($0, favorites: favorites) }.count
+        if let hit = catCountCache[category.rawValue] { return hit }
+        var n = 0
+        for it in items where category.matches(it, favorites: favorites) { n += 1 }
+        catCountCache[category.rawValue] = n
+        return n
     }
 
     /// 最近看过的，按时间倒序

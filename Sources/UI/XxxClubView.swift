@@ -25,6 +25,11 @@ struct XxxClubView: View {
     /// 搜索框里的字（回车或点「搜索」才真去站上搜）
     @State private var query = ""
     @State private var coverLevel = KernelSettings.coverSize.rawValue
+    /// 片墙一屏交给界面多少张。
+    /// 以前是一次把四千多张卡全塞进 ForEach：光「备数据 + 网格记账」就要一两秒，
+    /// 切进这一区那阵卡就是这么来的。现在先给 120 张，滑到底再要下一批。
+    @State private var renderCap = 120
+    private var wallCards: [VideoItem] { Array(shown.prefix(renderCap)) }
     /// 「本地已下载完成」那张清单
     @State private var showLocalDone = false
     /// 站点体检结果（「查站」那张纸）
@@ -1108,43 +1113,65 @@ struct XxxClubView: View {
             // 小图档只有 360px 宽、官图小档 628px；卡比它大就直接取原图，别糊。
             let wantBigCover = cardPx > 480
             ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
-                          alignment: .leading,
-                          spacing: 24) {
-                    ForEach(shown) { item in
-                        VideoCard(item: item,
-                                  coverURL: store.coverURL(for: item, thumb: !wantBigCover),
-                                  record: store.record(for: item),
-                                  isFavorite: store.isFavorite(item),
-                                  titleSize: cover.titleFont,
-                                  coverWide: true,
-                                  brand: nil,
-                                  zoneAspect: VGScene.wideAspect,
-                                  isNew: false,
-                                  tapped: { tap(item) },
-                                  onFav: { store.toggleFavorite(item) },
-                                  canRemove: true,
-                                  onRemove: {
-                                      guard store.hideEverywhere(item) > 0 else { return }
-                                      ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
-                                  })
-                            .contextMenu {
-                                if let r = club.record(for: item) {
-                                    Button {
-                                        gallery = r
-                                    } label: {
-                                        Label("看图集（\(XxxClub.pictures(of: r).count) 张）",
-                                              systemImage: "photo.on.rectangle.angled")
+                VStack(spacing: 12) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
+                              alignment: .leading,
+                              spacing: 24) {
+                        ForEach(wallCards) { item in
+                            VideoCard(item: item,
+                                      coverURL: store.coverURL(for: item, thumb: !wantBigCover),
+                                      record: store.record(for: item),
+                                      isFavorite: store.isFavorite(item),
+                                      titleSize: cover.titleFont,
+                                      coverWide: true,
+                                      brand: nil,
+                                      zoneAspect: VGScene.wideAspect,
+                                      isNew: false,
+                                      tapped: { tap(item) },
+                                      onFav: { store.toggleFavorite(item) },
+                                      canRemove: true,
+                                      onRemove: {
+                                          guard store.hideEverywhere(item) > 0 else { return }
+                                          ToastHub.shared.show("已移除（顶栏「已隐藏」那里能恢复）")
+                                      })
+                                .contextMenu {
+                                    if let r = club.record(for: item) {
+                                        Button {
+                                            gallery = r
+                                        } label: {
+                                            Label("看图集（\(XxxClub.pictures(of: r).count) 张）",
+                                                  systemImage: "photo.on.rectangle.angled")
+                                        }
                                     }
                                 }
-                            }
+                        }
+                    }
+                    .padding(.horizontal, 26)
+
+                    if shown.count > wallCards.count {
+                        Button {
+                            renderCap = min(renderCap + 120, shown.count)
+                        } label: {
+                            Text("再看一批（还有 \(shown.count - wallCards.count) 部）")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Theme.gold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Theme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 26)
                     }
                 }
-                .padding(.horizontal, 26)
                 .padding(.bottom, 36)
             }
             .refreshable { await club.feed(more: false) }
-            .onAppear { CoverStore.shared.claimAll(Array(shown.prefix(80))) }
+            .onAppear {
+                CoverStore.shared.claimAll(Array(shown.prefix(60)))
+            }
+            .onChange(of: club.boardStudio) { _ in renderCap = 120 }
+            .onChange(of: actorFilter) { _ in renderCap = 120 }
         }
     }
 

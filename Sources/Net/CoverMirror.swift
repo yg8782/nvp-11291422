@@ -34,7 +34,11 @@ enum CoverMirror {
     ]
 
     /// 日本片商图库的主机（只放官方 package 大图那一批）。
-    static let dmmHosts: Set<String> = ["pics.dmm.co.jp", "pics.dmm.com"]
+    ///
+    /// `awsimgsrc.dmm.co.jp` 是同一张官图的**原始大图**（2184×1468），
+    /// 比 `pics.dmm.co.jp` 那档 800×538 大三倍多。日本区要「竖版大图」，
+    /// 就从这张里裁右半正面（裁出来 1076×1468），比拿 800 宽的去撑卡片清楚得多。
+    static let dmmHosts: Set<String> = ["awsimgsrc.dmm.co.jp", "pics.dmm.co.jp", "pics.dmm.com"]
 
     static func isDMM(_ url: URL) -> Bool {
         guard let h = url.host?.lowercased() else { return false }

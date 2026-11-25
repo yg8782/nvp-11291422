@@ -93,8 +93,7 @@ final class XxxClub: ObservableObject {
         /// 以前只存 cover 一张，所以片子的图永远是那一张；离线索引里一页能给四五张。
         var imgs: [String]? = nil
         /// "4K" / "1080P" / ""（站上 4K 分类给的就是 4K，标题不写也按 4K 算）
-        var quality: String
-        var studio: String
+        var quality: String        var studio: String
         /// yyyy-MM-dd（从片名里认的，认不出就是空）
         var date: String
         /// 站上什么时候上的（yyyy-MM-dd）。片墙按它排，才不会把「今天刚上的一部老片」埋掉。
@@ -356,6 +355,15 @@ final class XxxClub: ObservableObject {
 
     /// 记录 → 卡片。可播的走 115（点开就是现成的直链播放），
     /// 还没下的留在 xxxclub 这一路（点一下才开始离线）。
+    /// 卡片缓存：片墙上四千多条，每来一批新片 / 每次本地状态变一下都要重建一遍。
+    /// 以前是每条都重新拼一份字典 + 走一遍 VideoItem 解析，主线程上一两秒就没了。
+    /// 现在按 infohash 缓存，字段没变直接拿上次那张卡。
+    private var cardCache: [String: (sig: String, card: VideoItem)] = [:]
+
+    private static func cardSig(_ r: Record) -> String {
+        "\(r.title)|\(r.cover)|\(r.quality)|\(r.date)|\(r.status)|\(r.fileID)|\(r.note)|\(r.series ?? "")|\(r.vg ?? "")|\((r.imgs ?? []).count)|\(r.deletedInCloud == true)"
+    }
+
     private func rebuildCards() {
         // 只按日期倒序的话，一家厂牌一晚上连发几部，整屏就全是它
         // （TushyRaw 连着四张，看着像重复，其实是四部不同的片）。
@@ -368,7 +376,12 @@ final class XxxClub: ObservableObject {
         let ordered = records.compactMap { r -> (record: Record, studio: String, card: VideoItem)? in
             // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
             // 「全部」那一档在视图里再滤掉，跟原来一样。
+            let sig = Self.cardSig(r)
+            if let hit = cardCache[r.infohash], hit.sig == sig {
+                return (r, Self.studioBucket(r), hit.card)
+            }
             guard let c = Self.makeCard(r, hideLocal: false) else { return nil }
+            cardCache[r.infohash] = (sig, c)
             return (r, Self.studioBucket(r), c)
         }
         .sorted { Self.newer($0.record, $1.record) }
@@ -1071,8 +1084,24 @@ final class XxxClub: ObservableObject {
     ///   - hideLocal: 已经在本地（「欧美TVB」区）下好的要不要从片墙撤掉。
     ///     片墙主网格要撤（撤掉的位置由顶栏那条「本地已下载完成」交代），
     ///     演员作品墙不撤 —— 点进某位演员却少了几部，看着像片丢了。
-    static func makeCard(_ r: Record, filtered: Bool = true, hideLocal: Bool = true) -> VideoItem? {
-        let studioName = Self.studioName(r)
+    /// 卡片封面用哪一张。
+    ///
+    /// 站上列表页那张（`imgxclub` 的 `/p/…`）只有 499×281，卡片放到三百多点宽就发虚；
+    /// 详情页那几张剧照是 **1920×1080** 的真横版大图。用户要「横版官方大图」，
+    /// 那就优先用详情页那张，列表页那张退居兜底（大图挂了还能显示）。
+    /// `/small/`那档是 120×228 的竖缩略图，直接跳过。
+    static func wideCover(_ r: Record) -> String {
+        let imgs = (r.imgs ?? []).filter { !$0.isEmpty }
+        for u in imgs {
+            let low = u.lowercased()
+            if low.contains("/small/") { continue }
+            if low.contains("imgtraffic") || low.contains("imgxclub") { return u }
+        }
+        for u in imgs where !u.lowercased().contains("/small/") { return u }
+        return r.cover
+    }
+
+    static func makeCard(_ r: Record, filtered: Bool = true, hideLocal: Bool = true) -> VideoItem? {        let studioName = Self.studioName(r)
         if filtered {
             // 用户的口径：
             //   · 8 系列 —— 只要 4K（1080 的一律不上墙）
@@ -1122,7 +1151,7 @@ final class XxxClub: ObservableObject {
             "title": r.title,
             "fname": r.fname ?? "",
             "code": "",
-            "cover": r.cover,
+            "cover": Self.wideCover(r),
             "date": r.date,
             "tags": tags,
             "res": r.quality,
