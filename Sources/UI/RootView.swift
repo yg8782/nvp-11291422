@@ -601,8 +601,9 @@ struct RootView: View {
                         showCats = false
                     } label: {
                         HStack(spacing: 10) {
+                            // 跟分类条同一个口径：15 → 17，专区名字一眼看得清
                             Text(cat.title)
-                                .font(.system(size: 15, weight: store.category == cat ? .bold : .regular))
+                                .font(.system(size: 17, weight: store.category == cat ? .bold : .medium))
                                 .foregroundColor(store.category == cat ? Theme.gold : Theme.text)
                             if cat == .missav, !store.missavNewIDs.isEmpty {
                                 Text("\(store.missavNewIDs.count) 新")
