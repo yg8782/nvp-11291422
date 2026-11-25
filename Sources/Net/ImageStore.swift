@@ -447,8 +447,16 @@ final class ImageStore {
         guard let http = response as? HTTPURLResponse else { return .fail("无响应") }
         guard (200...299).contains(http.statusCode) else { return .fail("HTTP \(http.statusCode)") }
         let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        // 站点缺图时返回的是网页，不是图，这种直接当失败
-        if !ct.isEmpty, !ct.hasPrefix("image/") { return .fail("不是图（\(ct)）") }
+        // 站点缺图时返回的是网页，不是图，这种直接当失败。
+        //
+        // 但**不能只认 image/***：Vixen Group 那几家的官网 CDN（cdn.tushy.com 等）
+        // 把竖版主图声明成 application/octet-stream —— 里面装的是正经 JPEG。
+        // 以前这里一律当「不是图」丢掉，结果就是八个系列的片只要走官网封面，
+        // 整面墙全变黑卡（用户看到的就是「全都没封面」）。
+        // 现在只挡明确的网页/文本，到底是不是图交给下面的解码判定。
+        if ct.hasPrefix("text/") || ct.contains("html") || ct.contains("json") || ct.contains("xml") {
+            return .fail("不是图（\(ct)）")
+        }
         guard let img = Self.decoded(data, maxPixel: maxPixel) else { return .fail("解不出图") }
         // 站点缺图时会甩一张「正在生成」的占位图（90×122 那种小方块），
         // 放大铺满卡片就是一片糊。尺寸这么小的当失败处理，宁可留骨架，不显示糊图。

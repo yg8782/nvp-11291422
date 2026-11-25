@@ -346,7 +346,9 @@ final class XxxClub: ObservableObject {
         // （TushyRaw 连着四张，看着像重复，其实是四部不同的片）。
         // 这里先按厂牌分桶，再轮流取：第一屏天然是各家最新一条。
         let pairs = records.compactMap { r -> (studio: String, card: VideoItem)? in
-            guard let c = Self.makeCard(r) else { return nil }
+            // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
+            // 「全部」那一档在视图里再滤掉，跟原来一样。
+            guard let c = Self.makeCard(r, hideLocal: false) else { return nil }
             return (Self.studioBucket(r), c)
         }
         cards = Self.spreadStudios(pairs)
@@ -997,7 +999,13 @@ final class XxxClub: ObservableObject {
             "page": r.page,
             "source": playable ? "115" : "xxxclub",
             "label": label,
-            "dur": 0
+            "dur": 0,
+            // 官网核过的身份直接带上：卡片不用再从片名里猜是哪家的，
+            // 封面也能按 vg 直接取到官网那一张（不用靠片名撞词碰运气）。
+            "series": r.series ?? "",
+            "vg": r.vg ?? "",
+            // 站上那张原图留一份：官网 CDN 抽风时卡片退到它，别整面墙黑着
+            "sitecover": r.sitePoster ?? ""
         ]
         return VideoItem(json: json)
     }

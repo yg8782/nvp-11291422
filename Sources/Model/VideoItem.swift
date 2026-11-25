@@ -30,6 +30,15 @@ struct VideoItem: Identifiable, Hashable {
     /// 0 = 站上没给。
     let sizeBytes: Int
 
+    /// 站上那张原图（`site_poster`）。八个系列的封面走官网那张，
+    /// 官网 CDN 抽风时用它顶上 —— 以前只在有官网图时整张换掉，一挂就是一片黑卡。
+    var siteCover: String = ""
+
+    /// 这条片在官网核过的系列名 / 官网场景 id（片墙索引给的）。
+    /// 片子自己说得出身份，就不用再去片名里猜 —— 猜错了用户点 Vixen 会串进别家的片。
+    var seriesHint: String = ""
+    var vgHint: String = ""
+
     /// 有站内直链，可以走 libmpv 原生解码
     var isNativePlayable: Bool { !playPath.isEmpty }
 
@@ -49,7 +58,8 @@ struct VideoItem: Identifiable, Hashable {
             "id": id, "title": title, "fname": fileName, "code": code, "cover": path, "date": date,
             "tags": tags, "res": res, "play": playPath, "embed": embedURL,
             "source": source, "label": label, "dur": duration, "page": pageURL,
-            "actress": actress, "actressAll": actressAll, "size": sizeBytes
+            "actress": actress, "actressAll": actressAll, "size": sizeBytes,
+            "sitecover": siteCover, "series": seriesHint, "vg": vgHint
         ]
         return VideoItem(json: json) ?? self
     }
@@ -60,7 +70,8 @@ struct VideoItem: Identifiable, Hashable {
         ["id": id, "title": title, "fname": fileName, "code": code, "cover": coverPath,
          "date": date, "tags": tags, "res": res, "play": playPath, "embed": embedURL,
          "source": source, "label": label, "dur": duration, "page": pageURL,
-         "actress": actress, "actressAll": actressAll, "size": sizeBytes]
+         "actress": actress, "actressAll": actressAll, "size": sizeBytes,
+         "sitecover": siteCover, "series": seriesHint, "vg": vgHint]
     }
 
     /// 只有外站页面，只能内嵌播放
@@ -133,6 +144,8 @@ struct VideoItem: Identifiable, Hashable {
         // ① 官网核过（Vixen Group 官方总账里真有这一场）：最硬，直接用它的系列名。
         //    这八个是**系列**不是厂商，一条片算不算这个系列，只有官网说得准。
         if let s = vixenScene?.series, !s.isEmpty { return s }
+        // ①½ 片墙索引里服务器核过的那一栏：作者改片名也改不掉它。
+        if !seriesHint.isEmpty, XxxClub.bigStudios.contains(seriesHint) { return seriesHint }
         if !allowTags {
             // ② 「欧美TVB」这种严格口径：官网总账已经加载完、却没这一场 → 不算系列片。
             //    以前这里退回「片名开头写着 Vixen 就算 Vixen」，上传的人随手一写就能混进来
@@ -178,6 +191,7 @@ struct VideoItem: Identifiable, Hashable {
     var vixenScene: VGScene? {
         let cat = VixenGroupCatalog.shared
         guard cat.ready else { return nil }
+        if !vgHint.isEmpty, let s = cat.scene(id: vgHint) { return s }
         if !title.isEmpty, let s = cat.match(title: title) { return s }
         if !fileName.isEmpty, fileName != title, let s = cat.match(title: fileName) { return s }
         return nil
@@ -267,6 +281,9 @@ struct VideoItem: Identifiable, Hashable {
         self.actress = (json["actress"] as? String) ?? ""
         self.actressAll = (json["actressAll"] as? [String]) ?? (((json["actress"] as? String) ?? "").isEmpty ? [] : [(json["actress"] as? String)!])
         self.sizeBytes = VideoItem.parseSize(json["size"])
+        self.siteCover = (json["sitecover"] as? String) ?? ""
+        self.seriesHint = (json["series"] as? String) ?? ""
+        self.vgHint = (json["vg"] as? String) ?? ""
     }
 
     private static func parseSize(_ raw: Any?) -> Int {

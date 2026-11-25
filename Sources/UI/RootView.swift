@@ -1377,8 +1377,17 @@ struct CardCover: View {
     /// 日本带番号那批：官方大图补到以后换成本机这张。
     /// 只在这一格换，不牵动整屏的封面地址缓存。
     @State private var vendor: URL?
+    /// 官方那张取不到时退到站上原图（只退一次，不再往下绕）。
+    @State private var retried: URL?
 
-    private var shown: URL? { vendor ?? primary }
+    private var shown: URL? { retried ?? vendor ?? primary }
+
+    /// 站上那张原图（官网 CDN 抽风 / 换域名时顶上，别让卡片黑着）。
+    private var retreat: URL? {
+        let s = item.siteCover
+        guard s.lowercased().hasPrefix("http"), let u = URL(string: s) else { return nil }
+        return u == shown ? nil : u
+    }
 
     var body: some View {
         if let url = shown {
@@ -1387,7 +1396,12 @@ struct CardCover: View {
             // 标题在封面下面，封面自己那层渐晕也去掉——一屏四十张卡，省的是四十次合成。
             CoverImage(url: url, corner: 12, fallback: item.displayTitle,
                        vignette: false,
-                       onPrimaryFail: { CoverStore.shared.claim(item) },
+                       onPrimaryFail: {
+                           // 官网那张挂了：先退站上原图，实在没有再走老兜底。
+                           // 以前这里直接 claim，结果官方 CDN 一抖就是满屏黑卡。
+                           if let alt = retreat { retried = alt; return }
+                           CoverStore.shared.claim(item)
+                       },
                        maxPixel: maxPixel,
                        tallFit: wideFrame)
                 .onAppear { pickVendor() }

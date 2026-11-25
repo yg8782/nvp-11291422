@@ -1,6 +1,22 @@
 # 夜匣 · 当前状态（2026-11-25）
 
-## 当前版本
+## 344 这一轮（用户截图：点 Tushy 一片空白，八个系列全都没封面）
+
+### 三个病根
+1. **系列区把「已下载」当不存在** — `XxxClub.rebuildCards()` 以前调 `makeCard(r)`（默认 hideLocal）。
+   115 里下过的片从 cards 里直接消失；用户 115 里 8 厂 4K 下得多，点进 Tushy 就一片空。
+   现在 cards 永远带上已下载（卡片自己标「本地已下载完成」），只有「全部」那一档在视图里滤掉。
+2. **官网封面被当成 "不是图" 丢掉** — `ImageStore.probe` 以前 `if !ct.hasPrefix("image/")` 直接 fail。
+   `cdn.tushy.com` / `cdn.vixen.com` 那批竖版主图声明的是 `application/octet-stream`，里面装的是正经 JPEG。
+   结果：八个系列只要走官图，整面墙黑卡。现在只挡 text/html/json/xml，是不是图交给解码判定。
+3. **卡片判定系列靠片名猜** — 现在索引里的 `series` / `vg` 直接写进卡片（`seriesHint` / `vgHint`），
+   `studioLookup` 先认 `vgHint` 查官网场景、再认 `seriesHint`；`siteCover` 存站上原图，
+   官图取不到时卡片退到站上那张（只退一次），不再一挂就黑。
+
+### 顺带
+- 版本 4.298.0 / 344。
+
+## 版本历史
 - 4.297.0(343) — 八个「大厂」改成 Vixen Group 的八个**系列**；片区只认官网真实场景
 
 ## 343 这一轮（用户：8 系列里还是混着别家的片，Vixen / Deeper 最严重）

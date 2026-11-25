@@ -811,9 +811,14 @@ struct XxxClubView: View {
         // 最后一道闸：顶栏说「N 部本地已下载完成」，墙上就不许还挂着那几条。
         // 卡片本身已经在 makeCard 里滤过一遍，这里再挡一道 ——
         // 重建慢一拍、或者判等写漏一处，用户看到的就是「明明下好了还挂在墙上」（v308 就这样）。
+        // 顶栏说「N 部本地已下载完成」，所以「全部」这一档不重复挂它们。
+        // 但选了某一家（系列）就不躲：他点 Tushy 是想看这个系列都有什么，
+        // 下过的更该在，卡片自己会写「本地已下载完成」。
+        // 以前这里一律滤掉 —— 115 里下过的那批片一多，这一格就整片空白
+        // （用户撞上的「Tushy 没片」就是这么来的）。
         let done = club.localDoneHashes
         var list = club.cards
-        if !done.isEmpty {
+        if !done.isEmpty, club.boardStudio.isEmpty {
             list = list.filter { item in
                 let raw = item.id.hasPrefix("xc:") ? String(item.id.dropFirst(3)) : item.id
                 return !done.contains(raw)
@@ -886,7 +891,7 @@ struct XxxClubView: View {
             return "没搜到「\(club.searchKeyword)」"
         }
         if actorFilter == nil, !club.boardStudio.isEmpty {
-            return "「\(club.boardStudio)」这趟没新片"
+            return "「\(club.boardStudio)」这边没片"
         }
         return actorFilter == nil ? "片墙还空着" : "这位还没有别的片"
     }
@@ -900,7 +905,7 @@ struct XxxClubView: View {
         }
         if actorFilter != nil { return "她在这个站上目前只查到 1 部。" }
         if !club.boardStudio.isEmpty {
-            return "这家这趟没抓到新片（或者抓到的被画质筛选挡了）。\n点「再抓一批」往后翻；也可能是这家这几天确实没上新 —— 换一家看看，或者点上面的「全部」。"
+            return "索引里这个系列一条都没剩下（要么没抓到，要么对不上官网场景）。\n点顶栏「更新片单」刷一次；还空就点「再抓一批」去站上补。这个系列这几天确实没上新也有可能。"
         }
         if !club.localDone.isEmpty {
             return "片墙上这批都已经下载完成、收进「欧美TVB」区了（上面那条点开就能看）。\n想找新片就点「更新片单」再去站上抓一批。"
