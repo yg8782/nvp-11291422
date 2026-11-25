@@ -1677,7 +1677,12 @@ struct CardCover: View {
     /// 这一格能试的地址，按可信度排好。
     private var chain: [URL] {
         var out: [URL] = []
-        if let p = primary, !out.contains(p) { out.append(p) }
+        if let p = primary, !out.contains(p) {
+            out.append(p)
+            // 原图还没搬上去时，同一张的卡片缩略图也认 —— 628 宽，铺大图略软，
+            // 但总比退回一张不相干的站上图、或者干脆空白强。
+            if let t = CoverMirror.thumbSibling(of: p) { out.append(t) }
+        }
         if let o = officialOriginal, !out.contains(o) { out.append(o) }
         // 日本片：镜像没这张就往官网那几条原址退（digital → mono），再不行才轮到站上图。
         // 这一串是**第一次取图失败时才现算**（@State 存着），不是每帧算 ——

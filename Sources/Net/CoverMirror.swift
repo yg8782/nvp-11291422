@@ -93,6 +93,16 @@ enum CoverMirror {
         mirrorURL(for: url, thumb: thumb) ?? url
     }
 
+    /// 同一张官图的「卡片缩略图」地址（`/vg/x.jpg` → `/vg/t/x.jpg`）。
+    /// 原图万一还没搬上去，卡片退到这一档也不会空着。
+    static func thumbSibling(of url: URL) -> URL? {
+        let s = url.absoluteString
+        guard let r = s.range(of: "/vg/"), s.range(of: "/vg/t/") == nil else { return nil }
+        var out = s
+        out.replaceSubrange(r, with: "/vg/t/")
+        return URL(string: out)
+    }
+
     /// 是不是已经指向镜像了（避免重复套一层）
     static func isMirrored(_ url: URL) -> Bool {
         guard let h = url.host?.lowercased() else { return false }
