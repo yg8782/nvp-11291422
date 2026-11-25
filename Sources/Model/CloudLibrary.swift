@@ -1761,20 +1761,41 @@ final class CloudLibrary {
     func deleteInCloud(id: String) async -> String {
         guard !id.isEmpty else { return "没拿到这部片在 115 里的编号" }
         guard Cloud115.shared.isLoggedIn else { return "115 还没登录，去「115 库」登录一次再删" }
-        guard let hit = nodeAndCid(for: id) else { return "本机片单里没找到这一条" }
-        var cid = hit.cid
-        if cid.isEmpty { cid = folderID(of: id) ?? "" }
-        if cid.isEmpty, !hit.node.folder.isEmpty {
-            // 老库连目录 id 都没存：按目录名去网盘里对一次（同名多个取第一个）
-            cid = await Cloud115.shared.sameNameFolders(named: hit.node.folder).first ?? ""
+        guard nodeAndCid(for: id) != nil else { return "本机片单里没找到这一条" }
+        // 同一部片在网盘里可能有好几份（4K / 1080P / 中字版，或分在两个目录）：
+        // 用户点的是「删掉这部片」，那就整部一起删，别留一份 1080P 还挂在那儿
+        var targets = [id]
+        if let pack = nodes.first(where: { $0.id == id || ($0.alts ?? []).contains(where: { $0.id == id }) }) {
+            targets += (pack.alts ?? []).map { $0.id }
         }
-        let r = await Cloud115.shared.deleteItems(fids: [id], parent: cid)
-        if r.ok > 0 {
-            _ = remove(ids: [id])
-            clearGone(id)
-            return "已删掉（在 115 回收站里，能恢复）"
+        var seen = Set<String>()
+        targets = targets.filter { !$0.isEmpty && seen.insert($0).inserted }
+
+        var okCount = 0
+        var firstNote = ""
+        for t in targets {
+            guard let hit = nodeAndCid(for: t) else { continue }
+            var cid = hit.cid
+            if cid.isEmpty { cid = folderID(of: t) ?? "" }
+            if cid.isEmpty, !hit.node.folder.isEmpty {
+                // 老库连目录 id 都没存：按目录名去网盘里对一次（同名多个取第一个）
+                cid = await Cloud115.shared.sameNameFolders(named: hit.node.folder).first ?? ""
+            }
+            let r = await Cloud115.shared.deleteItems(fids: [t], parent: cid)
+            if r.ok > 0 {
+                okCount += 1
+                _ = remove(ids: [t])
+                clearGone(t)
+            } else if firstNote.isEmpty, !r.note.isEmpty {
+                firstNote = r.note
+            }
         }
-        return r.note.isEmpty ? "115 没删掉，稍后再试" : r.note
+        if okCount > 0 {
+            return okCount > 1
+                ? "已删掉 \(okCount) 份（都在 115 回收站里，能恢复）"
+                : "已删掉（在 115 回收站里，能恢复）"
+        }
+        return firstNote.isEmpty ? "115 没删掉，稍后再试" : firstNote
     }
 
     /// 同一部片在网盘里还存着的**其它**版本（换一份播用）。

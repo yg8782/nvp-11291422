@@ -2713,8 +2713,9 @@ struct PlayerScreen: View {
             flash("这部在网盘里没有别的份了")
             return
         }
-        let cur = current115Pick
-        if !cur.isEmpty { CloudLibrary.shared.markGone(cur) }
+        // 这里不把这一份记成「115 里已删」：播不动不一定是文件没了
+        // （离线还没落地、CDN 抽风都这样），记错了卡片会误挂「已删」。
+        // 只是这一趟改播另一份；下次点开要是还从那份进来，再点一次这颗按钮就行。
         pending115Pick = other.id
         cloudURL = nil
         cloudError = nil
