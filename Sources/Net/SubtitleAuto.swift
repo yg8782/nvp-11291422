@@ -860,6 +860,10 @@ enum SubtitleAuto {
                 else if n.hasPrefix(k) { rank = max(rank, base + 2) }
                 else if n.contains(k) { rank = max(rank, base) }
             }
+            // 分隔符不一样也得算同一个片名：视频名带点、字幕名带空格（或反过来）
+            // 是最常见的一对，光比字符串永远对不上，于是导入的字幕一直不挂。
+            let flatRank = nameRank(stem, f.deletingPathExtension().lastPathComponent)
+            if flatRank >= 45 { rank = max(rank, flatRank >= 100 ? 103 : 92) }
             guard rank > 0 else { continue }
             // 中文的优先
             if n.contains("zh") || n.contains("chs") || n.contains("chi") || n.contains("cn")
@@ -924,6 +928,71 @@ enum SubtitleAuto {
                      code: "", confidence: min(95, 60 + pick.hit * 8), durationRatio: nil)
     }
 
+    // MARK: - 片名比对键
+
+    /// 片名比对键：去掉站点前缀、分隔符、画质尾巴，只留字母和数字。
+    ///
+    /// 这一步是「115 同目录字幕明明在、就是不挂」的根：
+    /// 视频名 `Milfy.25.08.22.Sophia.Locke.XXX.2160P.mp4` 过 videoStem 之后点是空格，
+    /// 字幕名 `www.98t.la@Milfy.25.08.22.Sophia.Locke.srt` 还带着点，
+    /// 两边直接比前缀永远不相等。
+    static func flatKey(_ raw: String) -> String {
+        var s = raw
+        if let at = s.lastIndex(of: "@") { s = String(s[s.index(after: at)...]) }
+        s = s.lowercased()
+        // 同一家厂牌在网盘里有两种拼法（milfy / milfty），必须当成同一个词
+        s = s.replacingOccurrences(of: "milfty", with: "milfy")
+        var out = ""
+        for ch in s where ch.isLetter || ch.isNumber { out.append(ch) }
+        for junk in ["2160p", "1080p", "720p", "480p", "4k", "uhd", "hdr", "x264", "x265",
+                     "h264", "h265", "hevc", "aac", "webrip", "webdl", "bluray", "xxx"] {
+            out = out.replacingOccurrences(of: junk, with: "")
+        }
+        return out
+    }
+
+    /// 片名里能当「人名/片名」用的词（纯字母、三个字母以上）
+    private static let nameStop: Set<String> = [
+        "www", "com", "net", "la", "the", "and", "for", "with", "xxx", "com",
+        "www98tla", "2160p", "1080p", "720p", "4k", "hd", "uhd"
+    ]
+
+    private static func nameWords(_ raw: String) -> [String] {
+        var s = raw
+        if let at = s.lastIndex(of: "@") { s = String(s[s.index(after: at)...]) }
+        return s.lowercased()
+            .split(whereSeparator: { !$0.isLetter })
+            .map(String.init)
+            .filter { $0.count >= 3 && !nameStop.contains($0) }
+    }
+
+    /// 名字重合度打分（给欧美片用：没有番号，只能靠人名/片名对词）
+    ///
+    /// 两条死规矩：
+    /// 1. 至少要重合三个词、且覆盖到视频名的七成，不然宁可不挂——挂错片比没字幕更烦；
+    /// 2. 两边都带日期的话日期必须一样，不然同一女优不同场次会互相认错。
+    private static func wordScore(_ rawVideo: String, _ rawSub: String) -> Int {
+        let v = nameWords(rawVideo)
+        let s = Set(nameWords(rawSub))
+        guard v.count >= 3 else { return 0 }
+        if let a = dateKey(rawVideo), let b = dateKey(rawSub), a != b { return 0 }
+        let hit = v.filter { s.contains($0) }.count
+        guard hit >= 3, Double(hit) / Double(v.count) >= 0.7 else { return 0 }
+        return 45
+    }
+
+    /// 字幕名跟视频名对得上多少分（0 = 对不上）
+    private static func nameRank(_ rawVideo: String, _ rawSub: String) -> Int {
+        let v = flatKey(rawVideo)
+        let s = flatKey(rawSub)
+        guard !v.isEmpty, !s.isEmpty else { return 0 }
+        if v == s { return 100 }
+        if s.count >= 8, v.hasPrefix(s) { return 62 }
+        if v.count >= 8, s.hasPrefix(v) { return 62 }
+        if v.count >= 8, s.contains(v) { return 48 }
+        return wordScore(rawVideo, rawSub)
+    }
+
     // MARK: - 115 同目录
 
     /// 115 同目录的配套字幕。
@@ -942,23 +1011,22 @@ enum SubtitleAuto {
         guard !candidates.isEmpty else { return (nil, nil) }
 
         // 打分：跟视频同名 > 带番号 > 中文标记
+        //
+        // 以前是拿「点已经换成空格」的 stem 去比「还带点」的字幕名，
+        // 115 里几乎每条都带点、带站点前缀，于是永远 rank = 0，
+        // 同目录明明放着中文字幕也不挂。现在一律先过 flatKey 抹平分隔符。
         var scored: [(file: CloudFile, rank: Int)] = []
-        let stemLower = stem.lowercased()
         let codeLower = code.lowercased()
         for f in candidates {
-            let base = f.name.deletingExt.lowercased()
-            var rank = 0
-            if !stemLower.isEmpty, base == stemLower { rank += 100 }
-            if !stemLower.isEmpty, base.hasPrefix(stemLower) { rank += 60 }
-            // 反过来也认：视频叫 `xxx.4K`、字幕叫 `xxx` —— 压制组常把画质后缀留在视频上，
-            // 字幕只写片名。以前只判「字幕名长于视频名」，这种就配不上，明明同目录也没挂。
-            if !stemLower.isEmpty, stemLower.hasPrefix(base), base.count >= 8 { rank += 55 }
-            if !codeLower.isEmpty, base.contains(codeLower) { rank += 80 }
-            if base.contains("zh") || base.contains("chs") || base.contains("chi")
-                || base.contains("cn") || base.contains("中文") || base.contains("简") {
+            let base = f.name.deletingExt
+            let baseLower = base.lowercased()
+            var rank = nameRank(stem, base)
+            if !codeLower.isEmpty, baseLower.contains(codeLower) { rank += 80 }
+            if baseLower.contains("zh") || baseLower.contains("chs") || baseLower.contains("chi")
+                || baseLower.contains("cn") || baseLower.contains("中文") || baseLower.contains("简") {
                 rank += 20
             }
-            if base.contains("eng") || base.hasSuffix("en") { rank -= 15 }
+            if baseLower.contains("eng") || baseLower.hasSuffix("en") { rank -= 15 }
             if rank > 0 { scored.append((f, rank)) }
         }
         scored.sort { $0.rank > $1.rank }
@@ -1005,12 +1073,16 @@ enum SubtitleAuto {
         if !code.isEmpty {
             queries = [code]
         } else {
-            // 欧美片没番号：去掉第一个词（厂牌）剩下的「片名 + 女优」最精确
-            let parts = stem.split(separator: " ").map(String.init)
-            if parts.count > 2 {
-                queries.append(parts.dropFirst().prefix(4).joined(separator: " "))
+            // 欧美片没番号：网盘搜索是按词全文匹配。
+            // 以前是从 stem 里砍掉第一个词再取四个词，拼出来是「25 08 22 Sophia」——
+            // 三个数字加半个人名，一条都搜不出来。现在只用纯字母词（人名/片名）。
+            let words = nameWords(matchStem.isEmpty ? stem : matchStem)
+            if words.count >= 2 {
+                queries.append(words.suffix(2).joined(separator: " "))   // 女优名：Sophia Locke
             }
-            if parts.count > 1 { queries.append(parts.prefix(4).joined(separator: " ")) }
+            if words.count >= 3, queries.first != words.prefix(3).joined(separator: " ") {
+                queries.append(words.prefix(3).joined(separator: " "))   // 厂牌 + 人名
+            }
         }
 
         var seen = Set<String>()
@@ -1032,7 +1104,9 @@ enum SubtitleAuto {
                 }
                 if base.contains("eng") || base.hasSuffix("en") { rank -= 20 }
                 // 认得太松的不要：要么带番号，要么片名词对上两个以上
-                let ok = (!code.isEmpty && base.contains(code.lowercased())) || hits >= 2
+                let ok = (!code.isEmpty && base.contains(code.lowercased()))
+                    || hits >= 2
+                    || nameRank(stem, base) >= 45
                 if ok, rank > 0 { picked.append((f, rank)) }
             }
         }
@@ -1056,6 +1130,47 @@ enum SubtitleAuto {
                           code: code, confidence: 100, durationRatio: nil), english)
         }
         return (nil, english)
+    }
+
+    // MARK: - 面板里手选字幕
+
+    /// 同目录里的字幕清单，给面板直接列出来。
+    ///
+    /// 自动认片总有认不出的（字幕名被改过、带一串上传者加的后缀）。
+    /// 以前认不出就只剩一句「没找到」，用户还得自己去翻目录猜名字；
+    /// 现在把这一文件夹里的字幕按「像不像这部片」排好序端上去，点一条就挂。
+    static func folderSubtitles(folderID: String, name: String) async -> [CloudFile] {
+        guard !folderID.isEmpty else { return [] }
+        let video = name.deletingExt
+        guard let list = try? await Cloud115.shared.listSubtitles(cid: folderID) else { return [] }
+        let extOK = ["srt", "ass", "ssa", "vtt"]
+        let usable = list.filter { extOK.contains($0.name.pathExtension_lower) }
+        guard !usable.isEmpty else { return [] }
+        var scored: [(CloudFile, Int)] = []
+        for f in usable { scored.append((f, nameRank(video, f.name.deletingExt))) }
+        scored.sort { a, b in
+            if a.1 != b.1 { return a.1 > b.1 }
+            return a.0.name < b.0.name
+        }
+        return scored.map { $0.0 }
+    }
+
+    /// 挂用户手点的那一份（不再挑语言、不再打分，点了就是要它）
+    static func mount(file: CloudFile, name: String, code: String, pickcode: String) async -> Match? {
+        guard let data = await Cloud115.shared.downloadRaw(pickcode: file.pickcode) else { return nil }
+        let text = SubtitleSearch.decode(data)
+        guard !text.isEmpty, text.contains("-->") || file.name.pathExtension_lower == "ass" else {
+            return nil
+        }
+        let ext = file.name.pathExtension_lower
+        let resolved = resolveCode(code, name)
+        let hint = resolved.isEmpty ? file.name : resolved + "." + ext
+        var note = "115 同目录 · 手动选的这一份"
+        if !looksChinese(text) { note += "（不是中文）" }
+        guard let hit = save(text: text, name: hint, code: resolved,
+                             pickcode: pickcode, note: note) else { return nil }
+        return Match(path: hit.path, text: hit.text, note: hit.note,
+                     code: resolved, confidence: 100, durationRatio: nil)
     }
 
     // MARK: - 存盘

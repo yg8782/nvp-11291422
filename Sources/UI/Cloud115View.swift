@@ -1770,6 +1770,9 @@ struct CloudPlayerScreen: View {
     @State private var showSubPanel = false
     @State private var subQuery = ""
     @State private var subTip: String?
+    // 同一个文件夹里有哪些字幕：自动认不出片名时直接列出来手点，不用猜该叫什么名字
+    @State private var subFiles: [CloudFile] = []
+    @State private var subFilesBusy = false
 
     var body: some View {
         ZStack {
@@ -1981,8 +1984,13 @@ struct CloudPlayerScreen: View {
                     Spacer()
 
                     Button {
-                        if subQuery.isEmpty { subQuery = file.code }
+                        if subQuery.isEmpty {
+                            // 直接填 file.code 对欧美片是空的，填出来等于没填；
+                            // 用专门的提示词：JAV 给番号，欧美片给「人名」这类能搜的词
+                            subQuery = SubtitleAuto.searchHint(name: file.name, code: file.code)
+                        }
                         showSubPanel = true
+                        Task { await loadFolderSubs() }
                     } label: {
                         HStack(spacing: 5) {
                             if subBusy {
@@ -2225,8 +2233,13 @@ struct CloudPlayerScreen: View {
                     }
 
                     cloudIconButton("text.bubble.fill") {
-                        if subQuery.isEmpty { subQuery = file.code }
+                        if subQuery.isEmpty {
+                            // 直接填 file.code 对欧美片是空的，填出来等于没填；
+                            // 用专门的提示词：JAV 给番号，欧美片给「人名」这类能搜的词
+                            subQuery = SubtitleAuto.searchHint(name: file.name, code: file.code)
+                        }
                         showSubPanel = true
+                        Task { await loadFolderSubs() }
                     }
 
                     Spacer(minLength: 8)
@@ -2554,6 +2567,50 @@ struct CloudPlayerScreen: View {
                     .buttonStyle(.plain)
                 }
 
+                // 同一个文件夹里的字幕直接列出来。
+                // 自动认片靠名字，名字被改过（加后缀、换分隔符）就认不出；
+                // 摆在这儿让人看一眼点一条，比反复改名字快得多。
+                if subFilesBusy {
+                    Text("正在看这个文件夹里有哪些字幕…")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.dim)
+                } else if !subFiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("同目录的字幕（\(subFiles.count)）· 点一条直接挂")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.dim)
+                        ScrollView {
+                            VStack(spacing: 6) {
+                                ForEach(subFiles, id: \.pickcode) { f in
+                                    Button {
+                                        Task { await mountFolderSub(f) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "text.bubble")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(Theme.gold)
+                                            Text(f.name)
+                                                .font(.system(size: 11))
+                                                .foregroundColor(Theme.text)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 6)
+                                            Text(LocalVault.sizeText(f.size))
+                                                .font(.system(size: 10))
+                                                .foregroundColor(Theme.dim)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 7)
+                                        .background(RoundedRectangle(cornerRadius: 8)
+                                            .fill(Color.white.opacity(0.06)))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 132)
+                    }
+                }
+
                 HStack(spacing: 9) {
                     Button {
                         Task { await autoSubtitle(force: true) }
@@ -2630,6 +2687,14 @@ struct CloudPlayerScreen: View {
         }
     }
 
+    /// 这部片在 115 里的目录 id：自己没带就从主库反查。
+    /// 从「离线 / 最近」那几排点进来时 file.folderID 是空的，
+    /// 没有目录 id 就永远查不到同目录字幕——明明把字幕放进同一个文件夹也不挂。
+    private var folderIDForSubs: String {
+        if !file.folderID.isEmpty { return file.folderID }
+        return CloudLibrary.shared.folderID(of: file.pickcode) ?? ""
+    }
+
     @MainActor
     private func autoSubtitle(force: Bool = false) async {
         if subBusy { return }
@@ -2657,17 +2722,59 @@ struct CloudPlayerScreen: View {
         }
         subBusy = true
         subTip = "自动匹配中…"
+        // 欧美片没有番号，外网字幕站基本没人做中字。挂在网上等 60 秒没意义，
+        // 把时间省下来，也别让人盯着「搜索中…」干等。
+        let budget: Double = SubtitleAuto.looksWestern(file.name) ? 32 : 60
         let hit = await SubtitleAuto.auto(name: file.name,
-                                          folderID: file.folderID,
+                                          folderID: folderIDForSubs,
                                           pickcode: file.pickcode,
-                                          budget: 60)
+                                          budget: budget,
+                                          stage: { s in
+                                              DispatchQueue.main.async {
+                                                  if self.subBusy { self.subTip = s }
+                                              }
+                                          })
         subBusy = false
         guard let hit else {
             subMissed = true
             subTip = "这部没找到中文字幕"
+            // 自动认不出就把这个文件夹里的字幕摆出来：自己扔进去的那份点一下就挂
+            await loadFolderSubs()
+            if !subFiles.isEmpty {
+                subTip = "没自动配上。同目录有 \(subFiles.count) 份字幕，点一条就挂上"
+            }
             return
         }
         apply(hit)
+    }
+
+    /// 列一下同一文件夹里的字幕
+    @MainActor
+    private func loadFolderSubs() async {
+        guard !subFilesBusy, subFiles.isEmpty else { return }
+        let fid = folderIDForSubs
+        guard !fid.isEmpty else { return }
+        subFilesBusy = true
+        let list = await SubtitleAuto.folderSubtitles(folderID: fid, name: file.name)
+        subFiles = list
+        subFilesBusy = false
+    }
+
+    /// 手点了一条：取下来直接挂，不再挑语言、不再打分
+    @MainActor
+    private func mountFolderSub(_ f: CloudFile) async {
+        if subBusy { return }
+        subBusy = true
+        subTip = "正在取「\(f.name)」…"
+        let hit = await SubtitleAuto.mount(file: f, name: file.name,
+                                           code: file.code, pickcode: file.pickcode)
+        subBusy = false
+        guard let hit else {
+            subTip = "这一份没取下来（115 没给内容），换一条试试"
+            return
+        }
+        apply(hit)
+        showSubPanel = true
     }
 
     @MainActor
@@ -2684,7 +2791,12 @@ struct CloudPlayerScreen: View {
         let hit = await SubtitleAuto.manual(query: query,
                                             code: file.code,
                                             pickcode: file.pickcode,
-                                            budget: 65)
+                                            budget: 65,
+                                            stage: { s in
+                                                DispatchQueue.main.async {
+                                                    if self.subBusy { self.subTip = s }
+                                                }
+                                            })
         subBusy = false
         let waited = Int(Date().timeIntervalSince(t0))
         guard let hit else {
@@ -2692,6 +2804,10 @@ struct CloudPlayerScreen: View {
             subTip = waited >= 60
                 ? "等了 \(waited) 秒没结果（几个字幕站都没这部的中文）"
                 : "没搜到，换个番号试试"
+            await loadFolderSubs()
+            if !subFiles.isEmpty {
+                subTip = "外网没这部的中文。同目录有 \(subFiles.count) 份字幕，点一条就挂"
+            }
             return
         }
         apply(hit)
