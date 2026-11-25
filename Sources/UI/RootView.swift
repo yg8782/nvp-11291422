@@ -1377,16 +1377,32 @@ struct CardCover: View {
     /// 日本带番号那批：官方大图补到以后换成本机这张。
     /// 只在这一格换，不牵动整屏的封面地址缓存。
     @State private var vendor: URL?
-    /// 官方那张取不到时退到站上原图（只退一次，不再往下绕）。
-    @State private var retried: URL?
+    /// 取图失败往后挪一格。顺序：镜像 → 官网原址 → 站上原图。
+    ///
+    /// 以前只留一个 `retried` 槽位，官图一挂就直接 claim，结果官网 CDN 连不上的
+    /// 时候（国内网络很常见）整面墙全是空白胶片。现在一格一格退，退到底才算没图。
+    @State private var step = 0
 
-    private var shown: URL? { retried ?? vendor ?? primary }
+    /// 镜像没取到时才去总账里找官网原址（现算：滚一屏四十张卡，
+    /// 不能每一帧都去总账里按片名匹配一次）。
+    @State private var officialOriginal: URL?
 
-    /// 站上那张原图（官网 CDN 抽风 / 换域名时顶上，别让卡片黑着）。
-    private var retreat: URL? {
-        let s = item.siteCover
-        guard s.lowercased().hasPrefix("http"), let u = URL(string: s) else { return nil }
-        return u == shown ? nil : u
+    /// 这一格能试的地址，按可信度排好。
+    private var chain: [URL] {
+        var out: [URL] = []
+        if let p = primary, !out.contains(p) { out.append(p) }
+        if let o = officialOriginal, !out.contains(o) { out.append(o) }
+        // 官网彻底不通：退到站上那张原图，宁可换张图也别空着
+        let sc = item.siteCover
+        if sc.lowercased().hasPrefix("http"), let u = URL(string: sc), !out.contains(u) { out.append(u) }
+        return out
+    }
+
+    private var shown: URL? {
+        let c = chain
+        guard !c.isEmpty else { return nil }
+        if step == 0 { return vendor ?? c[0] }
+        return c[min(step, c.count - 1)]
     }
 
     var body: some View {
@@ -1397,9 +1413,15 @@ struct CardCover: View {
             CoverImage(url: url, corner: 12, fallback: item.displayTitle,
                        vignette: false,
                        onPrimaryFail: {
-                           // 官网那张挂了：先退站上原图，实在没有再走老兜底。
-                           // 以前这里直接 claim，结果官方 CDN 一抖就是满屏黑卡。
-                           if let alt = retreat { retried = alt; return }
+                           // 这一格挂了：往后挪一格（镜像 -> 官网 -> 站上原图），
+                           // 全试完还没图才去问兜底补图。
+                           if officialOriginal == nil,
+                              let s = item.vixenScene?.cover,
+                              let u = URL(string: s),
+                              u.absoluteString != primary?.absoluteString {
+                               officialOriginal = u
+                           }
+                           if step < chain.count - 1 { step += 1; return }
                            CoverStore.shared.claim(item)
                        },
                        maxPixel: maxPixel,

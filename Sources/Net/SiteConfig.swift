@@ -29,7 +29,7 @@ enum SiteConfig {
 
     /// 内置配置的版本。改这里任何一个默认值就加一档 ——
     /// 设置页「关于」那一行会跟着变，一眼看出手上这份是哪一代。
-    static let builtinVersion = "2026.11.25.2"
+    static let builtinVersion = "2026.11.25.3"
 
     static let catalog: [Item] = [
         Item(key: "xxxclub.hosts", title: "片墙 · XXXClub",
@@ -41,6 +41,9 @@ enum SiteConfig {
         Item(key: "vixen.catalog", title: "Vixen Group · 官方总账",
              note: "八个系列站抓下来的真实场景（系列 / 发片日期 / 官方封面）；片区只认这份里有的片子",
              values: ["https://magnet-vault.web.zaka.live/nv-vixengroup.json"]),
+        Item(key: "cover.mirror", title: "Vixen Group · 官图镜像",
+             note: "八个系列的官网封面在咱们这台站上的副本目录（官网 CDN 连不上时自动改走这里）",
+             values: ["https://magnet-vault.web.zaka.live/vg"]),
         Item(key: "missav.hosts", title: "MissAV 破解源",
              note: "按顺序试，第一个能打开的就是这次的源",
              values: ["https://missav.ws", "https://missav.live", "https://missav.ai"]),

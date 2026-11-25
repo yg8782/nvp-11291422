@@ -891,6 +891,13 @@ final class AppStore: ObservableObject {
     }
 
     private func computeCoverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
+        // 官网那张图先换到咱们自己的镜像站再往下走：
+        // 官网 CDN（cdn.vixen.com 那几家）在用户网络里连不上，直连就是整面墙空白。
+        guard let raw = computeCoverURLRaw(for: item, thumb: thumb) else { return nil }
+        return CoverMirror.mapIfNeeded(raw)
+    }
+
+    private func computeCoverURLRaw(for item: VideoItem, thumb: Bool = false) -> URL? {
         // Vixen Group 八个系列：封面用官网那张（用户要的「正规官图」）。
         // 只认官网核过的场景，没核过的不硬凑 —— 凑一张别片的图比没图更糟。
         if let scene = item.vixenScene, !scene.cover.isEmpty, let u = URL(string: scene.cover) {

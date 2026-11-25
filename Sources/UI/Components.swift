@@ -137,6 +137,9 @@ struct CoverImage: View {
         .task(id: url?.absoluteString ?? "none") {
             guard let url else { failed = true; return }
             failed = false
+            // 换了一张地址（镜像 -> 官网 -> 站上原图）就得重新给一次失败回调，
+            // 否则第二、第三档挂了不会再往后挪，卡在中间那档空着。
+            notifiedFail = false
             // 快滚的时候先别取图：一秒内几十张一起解，老机器直接掉帧掉到滑不动。
             // 停下 0.45 秒后闸门自动放行，卡片接着补（图不会丢，这只是把活挪到不滚的时候干）。
             CoverDemandGate.shared.noteDemand()
