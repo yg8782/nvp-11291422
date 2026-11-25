@@ -463,6 +463,7 @@ final class AppStore: ObservableObject {
         hiddenCardCount = out.hiddenCount
         items = merged
         searchHayCache.removeAll(keepingCapacity: true)
+        resolvePackCoverOwners(merged)
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
         // 于是「刚下完的那部」要等下一次刷新才从片墙撤下来。
         Self.librarySnapshot = merged
@@ -490,6 +491,65 @@ final class AppStore: ObservableObject {
         CoverStore.shared.refreshVendorPosters(coverScope)
         // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
         CoverStore.shared.purgeBlanksIfNeeded()
+    }
+
+    /// 官图能不能贴在这一条上。
+    ///
+    /// 「中文合集」那一格装的是按目录收来的老片，片名里的日期就是官网口径
+    /// （`Blacked 15 05 11 …`）。官网总账里那一场如果正好是同一天，就是同一场，
+    /// 图放心用；对不上就说明那条索引是靠片名相似度凑出来的，
+    /// 这时候宁可不给官图 —— 用户要的是「封面不要错的」，没图比错图强。
+    private static func sceneCoverTrusted(_ item: VideoItem, _ scene: VGScene) -> Bool {
+        guard item.tags.contains(VideoItem.eutvbPackTag) else { return true }
+        let d = dateFromName(item.displayTitle) ?? dateFromName(item.fileName)
+        guard let d, !scene.date.isEmpty else { return false }
+        return d == scene.date
+    }
+
+    /// 中文合集那一格：同一条官网场景只留给一张卡。
+    ///
+    /// 这一格是按目录收的（不参与同一部片的多版本合并），所以同一部片的 4K / 1080P
+    /// 可以是两张卡；两条卡都对上官网同一场时，官图就会被贴两次，一屏看着就是「重复」。
+    /// 这里按证据强弱选一张留下，其余那张不走官网这条路。
+    private func resolvePackCoverOwners(_ list: [VideoItem]) {
+        var blocked = Set<String>()
+        var owner: [String: (id: String, score: Int)] = [:]
+        for it in list where it.tags.contains(VideoItem.eutvbPackTag) {
+            guard let s = it.vixenScene, !s.cover.isEmpty,
+                  Self.sceneCoverTrusted(it, s) else { continue }
+            let score = Self.sceneEvidence(it, s)
+            if let cur = owner[s.id] {
+                if score > cur.score {
+                    blocked.insert(cur.id)
+                    owner[s.id] = (it.id, score)
+                } else {
+                    blocked.insert(it.id)
+                }
+            } else {
+                owner[s.id] = (it.id, score)
+            }
+        }
+        packCoverBlocked = blocked
+    }
+
+    /// 这条片跟官网那一场贴得多紧：撞到的演员名 + 片名撞上的词 + 画质档。
+    /// 只用来在几张卡抢同一张图时挑一张，不参与「算不算同一部」的判断。
+    private static func sceneEvidence(_ item: VideoItem, _ scene: VGScene) -> Int {
+        let nt = VixenGroupCatalog.norm(item.title)
+        var score = 0
+        for m in scene.models where m.count >= 4 {
+            if nt.contains(VixenGroupCatalog.norm(m)) { score += 5 }
+        }
+        if nt.count > 6 {
+            for w in scene.title.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber }) where w.count > 3 {
+                if nt.contains(w) { score += 1 }
+            }
+        }
+        score += CloudLibrary.qualityRank(item.res)
+        // 片名越完整越可信：被截断的那种往往是同一部的另一个拷贝
+        if item.title.count >= 25 { score += 1 }
+        return score
     }
 
     /// 给一条片子补标签（不改别的字段）。周更入库和 115 库扫到的同一部片靠它合流。
@@ -862,6 +922,12 @@ final class AppStore: ObservableObject {
     private var coverURLRev = -1
     private var coverURLBase = ""
 
+    /// 「欧美TVB 中文合集」那一格里，被判定「这张官图归别人」的条目。
+    /// 同一条官网场景被几张卡同时认领时（同一部片存了两份、或者片名被截断撞上），
+    /// 只让最像的那一张用官图，其余的去用自己的站上图或占位卡
+    /// —— 用户那边的原话是「这个区里好多封面都是错误和重复的」。
+    private var packCoverBlocked: Set<String> = []
+
     /// - Parameter thumb: 列表卡片要的是小图（站上每张封面旁边都放了一份 360px 的 `_s`），
     ///   一屏三十张就是 0.7MB 对 2.2MB 的差别；详情页要原图，别糊。
     func coverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
@@ -900,7 +966,9 @@ final class AppStore: ObservableObject {
     private func computeCoverURLRaw(for item: VideoItem, thumb: Bool = false) -> URL? {
         // Vixen Group 八个系列：封面用官网那张（用户要的「正规官图」）。
         // 只认官网核过的场景，没核过的不硬凑 —— 凑一张别片的图比没图更糟。
-        if let scene = item.vixenScene, !scene.cover.isEmpty, let u = URL(string: scene.cover) {
+        if let scene = item.vixenScene, !scene.cover.isEmpty,
+           !packCoverBlocked.contains(item.id),
+           Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.cover) {
             return u
         }
         if item.source == "local" {
@@ -950,8 +1018,15 @@ final class AppStore: ObservableObject {
     /// 以及 Melissa Stratton / Jessi Rae 这两格（她们本来就是从欧美片里挑出来的）。
     /// 片墙上没这部就借不到，照自己的老路兜底，不会硬凑一张别片的图。
     /// 「卡卡欧美中文字幕」按 115 目录收，不掺和。
+    ///
+    /// 2026-11-25：「欧美TVB 中文合集」也不借了。
+    /// 那一格裝的是 2015~2020 年的老片，片墙上全是最近两年的新片，
+    /// 借图那条路是按片名相似度 + 词对撞的，老片名跟新片名撞上几个词就借回来一张
+    /// ——用户看到的就是「好多封面都是错的，还几张卡用同一张图」。
+    /// 宁可留一张品牌占位卡，也不把 B 片的图贴到 A 片上。
     private static func wantsXxxClubCover(_ item: VideoItem) -> Bool {
         if item.tags.contains(VideoItem.kakaTag) { return false }
+        if item.tags.contains(VideoItem.eutvbPackTag) { return false }
         return item.isWesternContent
     }
 

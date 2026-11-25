@@ -191,7 +191,29 @@ final class CloudLibrary {
             refreshCodes()
             mergeWesternOnce()
             fixEutvbPackOnce()
+            dropFragmentNodesOnce()
         }
+    }
+
+    /// 2026-11-25：老库里把「被切成几段的视频」当成片子收进来了（`01.ts`、`02.ts`、
+    /// `01 + 02` 那一排）。扫盘那边已经改成不再收，老库这里一次性清掉，
+    /// 不用重扫网盘。只认「名字里只有卷标数字 / cd1 part2」这种，正常片名一个不动。
+    private func dropFragmentNodesOnce() {
+        let flag = "nv.115.fragments.v1"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        UserDefaults.standard.set(true, forKey: flag)
+        guard !nodes.isEmpty else { return }
+        let before = nodes.count
+        nodes.removeAll { node in
+            // 老库里有的存着带扩展名的原文件名（`01.ts`），有的存清过扩展名的标题（`01`）。
+            // 不带扩展名的那种，补一个 `.ts` 再认一遍，才能连 `0102`、`cd1` 一起认出来。
+            if Cloud115.isFragmentName(node.title) { return true }
+            if Cloud115.isFragmentName(node.title + ".ts") { return true }
+            return false
+        }
+        guard nodes.count != before else { return }
+        NVTrace.note("清掉分段条目 \(before - nodes.count) 条")
+        save()
     }
 
     /// 2026-11-25：中文合集那一格的认法改过。
@@ -1515,7 +1537,7 @@ final class CloudLibrary {
         walkBudget = depth > 1 ? 260 : 520
         // 第一层列不出来要能上报，所以这里用 throws 版本
         let (folders, files) = try await Cloud115.shared.listFolder(cid: cid)
-        for f in files where f.isVideo {
+        for f in files where f.isVideo && !Cloud115.isFragmentName(f.name) {
             out.append((withFolder(f, cid), ""))
         }
         guard depth > 0 else { return out }
@@ -1538,7 +1560,7 @@ final class CloudLibrary {
     private func walkInto(cid: String, depth: Int, label: String) async -> [(CloudFile, String)] {
         var out: [(CloudFile, String)] = []
         guard let listed = try? await Cloud115.shared.listFolder(cid: cid) else { return out }
-        for f in listed.files where f.isVideo {
+        for f in listed.files where f.isVideo && !Cloud115.isFragmentName(f.name) {
             out.append((withFolder(f, cid), label))
         }
         guard depth > 0 else { return out }

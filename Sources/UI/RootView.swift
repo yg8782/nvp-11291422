@@ -1019,6 +1019,8 @@ struct RootView: View {
             // 同一档「中」在两区出来的卡片一个大一个小，横屏切过去像换了个 App。
             // 现在只留一套尺寸，横版剧照在框里铺满（中间裁一条），大小跟别的区一模一样。
             let euZone = store.section == .home && store.category == .eutvb
+            // 中文合集那一格：卡片框统一按 2:3，跟别的区一个尺寸（用户要的「一样大小」）
+            let packZone = store.section == .home && store.category == .eutvbPack
             let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             ScrollView {
@@ -1066,6 +1068,7 @@ struct RootView: View {
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
+                                          fixedAspect: packZone ? 2.0 / 3.0 : nil,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
@@ -1090,6 +1093,7 @@ struct RootView: View {
                                           titleSize: cover.titleFont,
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
+                                          fixedAspect: packZone ? 2.0 / 3.0 : nil,
                                           isNew: store.isNewMissAV(item),
                                           tapped: {
                                               store.markMissAVSeen(item)
@@ -1354,6 +1358,11 @@ struct VideoCard: View {
     var coverWide: Bool = false
     /// 封面左上角那枚厂牌记号（VIXEN / BLACKED…）。只给欧美TVB 区传，别处传 nil 就什么都不画。
     var brand: BrandMark.Badge? = nil
+    /// 卡片封面框固定用这个比例，不再一条一条看图片自己的比例。
+    /// 只给「欧美TVB 中文合集」那一格传：那一格是按目录收的，里面有官网主图（320×362）、
+    /// 有竖版海报（2:3）、有抽帧（16:9），每条各按各的比例出来，一屏就有高有矮、大小不一。
+    /// 用户要的是「跟欧美TVB 区一样大小」，那就全按 2:3 排版，整格一个尺寸。
+    var fixedAspect: CGFloat? = nil
     var rankNo: Int? = nil
     /// 这一轮新上来的片（MissAV 破解区自动更新标出来的）
     var isNew: Bool = false
@@ -1401,8 +1410,8 @@ struct VideoCard: View {
                     CardCover(item: item, primary: coverURL,
                               maxPixel: coverWide ? 760 : (item.officialCoverRatio == nil ? 560 : 760),
                               wideFrame: coverWide)
-                        .aspectRatio(coverWide ? 16.0 / 9.0
-                                     : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0),
+                        .aspectRatio(fixedAspect ?? (coverWide ? 16.0 / 9.0
+                                     : CGFloat(item.officialCoverRatio ?? 2.0 / 3.0)),
                                      contentMode: .fit)
                         .allowsHitTesting(false)
 

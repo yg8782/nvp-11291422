@@ -810,6 +810,45 @@ final class Cloud115: @unchecked Sendable {
         return 0
     }
 
+    /// 被拆成几段上传的视频：`01.ts`、`02.ts`、`01 + 02.ts`、`cd1.ts`、`part2.mkv` 这类。
+    ///
+    /// 一个文件夹里放着一部片被切成的几段，每段当成一条视频入库，片库里就多出一排
+    /// 名字叫「01.ts / 02.ts」的假片——用户那边的原话是「从 01.ts 往后都不是这个
+    /// 文件夹里的东西了」。真正的片名里一定带点有意义的词，纯卷标不算片子。
+    static func isFragmentName(_ name: String) -> Bool {
+        guard let dot = name.lastIndex(of: ".") else {
+            // 没有扩展名（老库里存的是清过扩展名的标题）也照下面这套认
+            return isFragmentStem(name, tsFamily: false)
+        }
+        let ext = String(name[name.index(after: dot)...]).lowercased()
+        let stem = String(name[..<dot])
+        let tsFamily = ["ts", "m2ts", "mts"].contains(ext)
+        return isFragmentStem(stem, tsFamily: tsFamily)
+    }
+
+    /// 卷标本体：只留字母数字之后判断
+    private static func isFragmentStem(_ stem: String, tsFamily: Bool) -> Bool {
+        let squash = stem.lowercased().filter { $0.isLetter || $0.isNumber }
+        guard !squash.isEmpty else { return false }
+        let allDigits = squash.allSatisfy { $0.isNumber }
+        // TS 流被切开的分段：名字里只有数字（`01`、`0102`、`1-2`）
+        if tsFamily, allDigits { return true }
+        // 任何扩展名的纯数字短名（`01.mp4` / `02.mkv`）：1~3 位才认，
+        // 别把「2012」这种片名当成分段
+        if allDigits, squash.count <= 3 { return true }
+        // `cd1` / `part2` / `disc1` / `d1` 这种卷标，只在 TS 流上认
+        if tsFamily {
+            for pre in ["cd", "part", "pt", "disc", "disk", "d"] {
+                guard squash.hasPrefix(pre) else { continue }
+                let rest = squash.dropFirst(pre.count)
+                if !rest.isEmpty, rest.count <= 2, rest.allSatisfy({ $0.isNumber }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func isVideoName(_ name: String) -> Bool {
         let exts = ["mp4", "mkv", "ts", "mov", "avi", "m2ts", "wmv", "flv", "rmvb", "m4v", "mpg", "mpeg"]
         guard let dot = name.lastIndex(of: ".") else { return false }
@@ -985,7 +1024,11 @@ final class Cloud115: @unchecked Sendable {
         guard depth <= 2, Cloud115.isNumericID(cid) else { return nil }
         guard let res = try? await listFolder(cid: cid) else { return nil }
         let folders = res.folders
-        let videos = res.files.filter { $0.isVideo && !$0.pickcode.isEmpty }
+        // 分段文件（`01.ts` 那一排）不参与「挑这部片的主文件」：
+        // 挑了它,一部片就只播开头那几十秒
+        let videos = res.files.filter {
+            $0.isVideo && !$0.pickcode.isEmpty && !Cloud115.isFragmentName($0.name)
+        }
         if !videos.isEmpty {
             let key = Cloud115.matchKey(hint)
             if key.count >= 8 {
