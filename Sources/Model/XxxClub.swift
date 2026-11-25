@@ -753,7 +753,9 @@ final class XxxClub: ObservableObject {
                 have.insert("sd:" + MagnetParse.flatLower(s) + "|" + d)
             }
         }
-        let today = VideoItem.dayString(Date())
+        // 官网的日期是美国时间。用北京日期卡上限，会把「官网预排的下一场」当成
+        // 今天刚发的——用户点出来过：那部 Milfy 是 26 号的，不是今天。
+        let today = VixenGroupCatalog.usTodayString()
         guard let startDate = Calendar.current.date(byAdding: .day, value: -14, to: Date()) else { return [] }
         let start = VideoItem.dayString(startDate)
         var out: [VGScene] = []
@@ -761,6 +763,8 @@ final class XxxClub: ObservableObject {
         for series in VixenGroupCatalog.seriesNames {
             var per = 0
             for s in VixenGroupCatalog.shared.scenes(series: series, from: start, through: today) {
+                if s.up { continue }             // 官网标了还没发：预排，不是今天的片
+                if s.date > today { continue }    // 美国时间还没到这一天
                 if have.contains("id:" + s.id) { continue }
                 if have.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date) { continue }
                 guard seen.insert(s.id).inserted else { continue }
@@ -770,6 +774,19 @@ final class XxxClub: ObservableObject {
             }
         }
         return out.sorted { $0.date > $1.date }
+    }
+
+    /// 官网接下来那一场（美国时间还没到的）。
+    /// 没新片可摆的时候，界面上用这一条告诉用户「客户端在看官网、下一场是哪天」，
+    /// 免得一片空白又被当成「没更新」。
+    var officialNextScene: VGScene? {
+        let today = VixenGroupCatalog.usTodayString()
+        var best: VGScene? = nil
+        for series in VixenGroupCatalog.seriesNames {
+            guard let s = VixenGroupCatalog.shared.nextScene(series: series, after: today) else { continue }
+            if best == nil || s.date < best!.date { best = s }
+        }
+        return best
     }
 
     /// 分桶用的厂牌名：记录上有就用记录的，空着从片名里认，都认不出归到一堆。

@@ -22,8 +22,11 @@ struct VGScene: Decodable {
     let title: String
     let models: [String]
     let cover: String
+    /// 官网自己标的「还没发」——预排的场次会提前几天出现在片单里。
+    /// 用户原话:「Milfy 是 26 号发不是今天」。预排的不许当「今天的新片」摆出来。
+    let up: Bool
 
-    enum CodingKeys: String, CodingKey { case id, series, date, title, models, cover }
+    enum CodingKeys: String, CodingKey { case id, series, date, title, models, cover, up }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -33,6 +36,7 @@ struct VGScene: Decodable {
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         models = (try? c.decode([String].self, forKey: .models)) ?? []
         cover = (try? c.decode(String.self, forKey: .cover)) ?? ""
+        up = (try? c.decode(Bool.self, forKey: .up)) ?? false
     }
 }
 
@@ -43,6 +47,16 @@ final class VixenGroupCatalog {
     /// 这八个是**系列**，不是厂商。整组只有一个厂商：Vixen Group。
     static let seriesNames = ["Blacked", "Blacked Raw", "Tushy", "Tushy Raw",
                               "Vixen", "Deeper", "Milfy", "Wifey"]
+
+    /// 官网的日期按美国时间算。
+    /// 北京这边 25 号早上，洛杉矶还在 24 号傍晚——拿北京日期去卡「今天发没发」，
+    /// 就会把官网预排的下一场当成今天的新片。
+    static func usTodayString() -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? TimeZone(secondsFromGMT: -8 * 3600)!
+        let c = cal.dateComponents([.year, .month, .day], from: Date())
+        return String(format: "%04d-%02d-%02d", c.year ?? 1970, c.month ?? 1, c.day ?? 1)
+    }
 
     static let readyNote = Notification.Name("nv.vixenCatalogReady")
 
@@ -206,6 +220,14 @@ final class VixenGroupCatalog {
         out.sort { $0.date > $1.date }
         // 一家最多几条就够摆一屏，别把这一排变成官网目录
         return Array(out.prefix(limit))
+    }
+
+    /// 某系列里严格晚于 `date` 的最近一场（官网预排的那一场就是它）。
+    func nextScene(series: String, after date: String) -> VGScene? {
+        lock.lock()
+        let list = bySeries[series] ?? []
+        lock.unlock()
+        return list.map(\.scene).filter { $0.date > date }.sorted { $0.date < $1.date }.first
     }
 
     func scene(id: String) -> VGScene? {

@@ -28,6 +28,7 @@ def crawl(site):
             out.append({
                 "id":n["id"],"series":n.get("site") or site,"videoId":n.get("videoId"),
                 "title":n.get("title"),"slug":n.get("slug"),
+                # 官网日期按美国时间；直接截前 10 位就是官网自己那一天
                 "date":(n.get("releaseDate") or "")[:10],
                 "models":[m.get('name') for m in (n.get('modelsSlugged') or [])],
                 "cover":cover,

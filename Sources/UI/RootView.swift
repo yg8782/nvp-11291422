@@ -1143,20 +1143,36 @@ struct RootView: View {
     ///
     /// 站上（XXXClub）搬新片天生迟一两天：官网 11-25 发的，站上要等搬运。
     /// 等不到的这一两天，这一区看着就像停更。所以把官网总账里
-    /// 「比手上最新一条还新」的场次直接摆出来——官方封面、官方日期、官方演员，
+    /// 官网最近两周发过的、站上还没搬的场次摆出来——官方封面、官方日期、官方演员，
+    /// 日期一律按美国时间卡上限，官网预排的下一场不算「今天的新片」（用户点过这处）。
     /// 卡片上写清「站上还没资源」，不冒充当可播的片。
     private var officialNewBar: some View {
         let scenes = club.officialNewScenes
         return Group {
-            if scenes.isEmpty {
+            if club.records.isEmpty {
                 EmptyView()
+            } else if scenes.isEmpty {
+                // 没有新片可摆（官网最近两周发的站上都收了）——不藏起来，
+                // 摆一行状态：官网那边走到哪一天、下一场是哪天。
+                // 藏起来用户就又以为「没更新」了。
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Theme.gold.opacity(0.75))
+                    Text(officialBarStatus)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Theme.dim)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 26)
+                .padding(.bottom, 10)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(Theme.gold)
-                        Text("官网新片 · 站上还没资源 \(scenes.count) 部")
+                        Text("官网新片（美国时间）· 站上还没资源 \(scenes.count) 部")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(Theme.gold)
                         Spacer(minLength: 6)
@@ -1179,6 +1195,16 @@ struct RootView: View {
                 .padding(.bottom, 14)
             }
         }
+    }
+
+    /// 没有新片时那一行：官网日期 + 下一场。
+    private var officialBarStatus: String {
+        let today = VixenGroupCatalog.usTodayString()
+        var txt = "官网已同步到美国时间 \(today) · 没有站上还没收的场次"
+        if let n = club.officialNextScene {
+            txt += " · 下一场 \(n.series) \(n.date)"
+        }
+        return txt
     }
 
     private func officialNewCell(_ s: VGScene) -> some View {
