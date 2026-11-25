@@ -17,6 +17,50 @@ enum SubtitleParsing {
         return out.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
+    /// 按包里那个 srt 的文件名反推密码。
+    ///
+    /// 站上的加密包密码是有规律的：`www.98t.la@` + 系列 + 年月日（六位）。
+    /// 用户给的第二个例子就是 `www.98t.la@Milfy251022`，对应 `milfy.25.10.22.…`。
+    /// 所以拿到包先自己推一遍，不用一个个来问密码。
+    static func archivePasswords(forEntry name: String) -> [String] {
+        var out = archivePasswords
+        let lower = name.lowercased()
+        let series: [(String, String)] = [
+            ("milfty", "Milfy"), ("milfy", "Milfy"), ("vixen", "Vixen"),
+            ("deeper", "Deeper"), ("tushy", "Tushy"), ("blacked", "Blacked"),
+            ("wifey", "Wifey"),
+        ]
+        for (pat, cap) in series {
+            guard let r = lower.range(of: pat) else { continue }
+            if let d = yymmdd(String(lower[r.upperBound...])) {
+                out.append("www.98t.la@\(cap)\(d)")
+                out.append("98t.la@\(cap)\(d)")
+                out.append("www.98t.la@\(cap.lowercased())\(d)")
+            }
+            break
+        }
+        var seen = Set<String>()
+        return out.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// 从文件名里捞年月日，拼成 `251022` 这种六位。认 `25.10.22` / `25-10-22` / `251022`。
+    private static func yymmdd(_ tail: String) -> String? {
+        var digits = ""
+        var groups: [String] = []
+        for ch in tail {
+            if ch.isNumber { digits.append(ch) }
+            else if !digits.isEmpty { groups.append(digits); digits = "" }
+            if groups.count == 3 { break }
+        }
+        if !digits.isEmpty, groups.count < 3 { groups.append(digits) }
+        if groups.count >= 3, groups[0].count == 2, groups[1].count == 2, groups[2].count == 2 {
+            return groups[0] + groups[1] + groups[2]
+        }
+        // 连写形态：251022
+        if let g = groups.first, g.count == 6 { return g }
+        return nil
+    }
+
     // MARK: - 字幕文本
 
     /// 二进制 -> SRT 文本。认 zip 包里的 srt/ass、认直接的 srt/ass，别的（rar 之类）一律不碰。
@@ -255,7 +299,7 @@ enum SubtitleParsing {
             var comps: [Data] = []
             if encrypted {
                 let crcCheck: Int? = (flag & 0x08) == 0 ? crcField : nil
-                for pw in archivePasswords {
+                for pw in archivePasswords(forEntry: name) {
                     if let plain = ZipCrypto.decrypt(comp, password: pw, crc32: crcCheck) { comps.append(plain) }
                 }
             } else {
