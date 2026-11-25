@@ -129,9 +129,18 @@ final class MagnetLibrary: ObservableObject {
     nonisolated static let site = "https://magnet-vault.web.zaka.live"
     nonisolated static let dataURL = URL(string: "https://magnet-vault.web.zaka.live/nv-magnets.json")!
 
+    /// 图片地址带一个版本参数。
+    ///
+    /// 为什么必须带：那台站是单页站，请求一个还不存在的路径会回**首页 HTML**（状态 200），
+    /// 边缘缓存把这份 HTML 一起缓存了。图后来补上去了，客户端拿到的还是那份 HTML
+    /// ——「最新一天那批封面一直不显示」就是这个，跟图在不在站上没关系。
+    /// 换一个版本参数就是换一套缓存键，脏缓存整批绕开。
+    /// 图片内容整批更新过（补图、换尺寸）就抬一次这个号。
+    nonisolated static let imageRev = "20261126b"
+
     nonisolated static func imageURL(id: String, index: Int) -> URL? {
         guard !id.isEmpty else { return nil }
-        return URL(string: "\(site)/img/\(id)_\(index).webp")
+        return URL(string: "\(site)/img/\(id)_\(index).webp?v=\(imageRev)")
     }
 
     @Published private(set) var items: [MagnetItem] = []

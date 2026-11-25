@@ -56,7 +56,7 @@ enum CoverMirror {
     /// 缓存一段时间 —— 图后来传上去了，客户端还在拿那份缓存下来的 HTML，
     /// 表现为「图明明在站上，片子里就是不显示」。换一个版本号就是换一套缓存键，
     /// 旧的那批脏缓存直接绕开。镜像内容整批换过一次就抬一次这个号。
-    static let mirrorRev = "20261126a"
+    static let mirrorRev = "20261126b"
 
     /// 镜像上那张图的名字（和服务器上搬过去的那份一一对应）
     static func fileName(for original: URL) -> String {
