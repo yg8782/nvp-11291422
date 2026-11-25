@@ -861,7 +861,7 @@ private enum CoverNet {
             }
             if let name = got {
                 CoverNet.vendorOK()
-                if wide { shared.markVendorWide(key) }
+                if wide { Self.shared.markVendorWide(key) }
                 return (name, "官网")
             }
             CoverNet.vendorFailed()
