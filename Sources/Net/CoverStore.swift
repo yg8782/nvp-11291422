@@ -408,7 +408,7 @@ final class CoverStore: ObservableObject {
     }
 
     /// 记下「这条存的是官网原图」，顺手落盘（重启后卡片框不会突然变回竖的）
-    private func markVendorWide(_ key: String) {
+    fileprivate func markVendorWide(_ key: String) {
         guard !key.isEmpty, vendorWide.insert(key).inserted else { return }
         if let d = try? JSONEncoder().encode(Array(vendorWide)) {
             UserDefaults.standard.set(d, forKey: vendorWideKey)
@@ -861,7 +861,7 @@ private enum CoverNet {
             }
             if let name = got {
                 CoverNet.vendorOK()
-                if wide { Self.shared.markVendorWide(key) }
+                if wide { CoverStore.shared.markVendorWide(key) }
                 return (name, "官网")
             }
             CoverNet.vendorFailed()
