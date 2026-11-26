@@ -1678,3 +1678,30 @@ Blacked 823 场、Tushy 681 场，全库下标最高到 3909 → 一次越界，
 ## 待验（仍只有用户能给）
 - 装上后进 XXXClub / 首屏能不能点动、滑不卡
 - 「文件」App → 夜匣 → 夜匣-诊断日志.txt 是否还出现 `crash-signal`
+
+## 出包（2026-11-27 03:3x，GitHub Actions run 45882925386，head 4f81ef3）
+- **已出包**：`NightVault_4.334.0_383.ipa`（37,065,613 B ≈ 35.4 MB）
+- 验包：CFBundleShortVersionString=4.334.0 / CFBundleVersion=383 / MinimumOSVersion=16.0 /
+  可执行 arm64 61.7 MB / iPad 四向 / 27 个解码 framework 齐全 / build.log 里 `error:` 0 条
+- 工作区：`output/NightVault_4.334.0_383.ipa`（工作区根与 repo316/output 各一份）
+- 三处修已核在源码：`VixenGroupCatalog.swift:221` 系列内下标、`:345` 越界钳位、
+  `NVTrace.swift:591` `nvCrashLock.try()`
+
+## 383 云端自检（run 45882925496，simcheck 成功）
+**崩溃这条有证据了**：
+- `plain-launch-trace.log`（不带自检参数的普通启动，382 修好的那条路）：
+  `launch 19:31:09.862` → `boot-xxxclub-init-start/-done`（19:31:10.06）→ `boot-first-apply 0 条`（19:31:10.873），
+  之后一路正常。**381 那次是停在 boot-first-apply 之后再没回拍，这次过去了。**
+- `sample-plain.txt`：启动后 25 秒还活着才抓的采样，主线程在 `KitRendererCommon`（SwiftUI 正常渲染），不是死锁。
+- 三个 trace 文件里 `crash-signal / SIGTRAP / sigtramp` 命中数 **0**。
+- 自检本体：14 个区切完，26 秒，`4.334.0(383)`。
+
+**但主线程还有 6 次 >300ms 卡顿（模拟器，14 区连切）**：
+`4034ms@12.1s（Melissa Stratton）`、`2329ms@14.8s（Sophia Locke）`、`1919ms@4.3s（卡卡欧美中文字幕）`、
+`360ms@2.3s（MissAV）`、`313ms@15.2s（Sophia Locke）`、`303ms@1.8s（LTX）`。
+trace 里卡住的位置是 **`列表·取缓存`**（还有一次 `列表·去重·欧美`）——就是 380 加的那条缓存路。
+自检是 14 区连切成 26 秒，比真实点区狠得多；但 4 秒这一档在真机上会明显一顿，**下一版按「取缓存」这段切时间片**。
+
+**模拟器里 0 条的三个区**：磁力库 0（资料 2025 帖）、XXXClub 在线 0（片墙 3563 条 → 卡片 1500 张，
+官网新片排 1 场进卡 0）、卡卡欧美中文字幕 0。这三个都依赖网络/115，模拟器无数据，不算结论，
+真机上看。115 截帧：失败 14 / 已存 0，同因（无 115）。
