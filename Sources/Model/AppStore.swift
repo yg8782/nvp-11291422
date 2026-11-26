@@ -282,6 +282,25 @@ final class AppStore: ObservableObject {
     private(set) static var librarySnapshot: [VideoItem] = []
 
     init() {
+        // 4.335/384：**init 里一行读盘都不许有。**
+        //
+        // 这个对象是 `@StateObject` 在首帧之前建出来的，凡是在这里干的活，
+        // 全部算进 iOS 给「首个场景更新」的那 10 秒预算 —— 超了就是「打开就闪退」。
+        // 以前这里要读收藏文件、解析包里 280KB 的免登录索引、起本地库扫描，
+        // 再挂五条 Combine 订阅；模拟器上这一段是 2.4 秒，真机 A10X 上要翻倍。
+        // 现在 init 只建对象，真正的初始化等第一帧出来再做（`bootstrap`）。
+        BootGate.shared.afterFirstFrame { [weak self] in
+            Task { @MainActor in self?.bootstrap() }
+        }
+    }
+
+    private var didBootstrap = false
+
+    /// 首帧之后才做的初始化：读盘、解析内置索引、挂订阅。
+    func bootstrap() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        NVTrace.mark("boot-store-bootstrap-start")
         loadPrefs()
         missavNewIDs = Set(UserDefaults.standard.stringArray(forKey: Self.missavNewIDKey) ?? [])
         // 免登录索引：Lada / LTX 番号一命中就直接给直链，点开就能播
@@ -337,6 +356,10 @@ final class AppStore: ObservableObject {
                 self.filterCacheDict.removeAll(keepingCapacity: true)
                 self.objectWillChange.send()
             }
+
+        // 这一轮已经错过了数据源开口的前几拍：先把手上有的合并一次
+        scheduleRebuild(0.05)
+        NVTrace.mark("boot-store-bootstrap-done", "\(localItems.count) 部本地")
     }
 
     /// 站上带官方海报的条目，按片名前两个词建索引：
