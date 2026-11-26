@@ -1644,3 +1644,37 @@ HeavyGuard 批活闸（主线程被按住 2 秒就掐掉批活 + 落盘轻量模
 - 装上后进 XXXClub 能不能点动、滑不卡；
 - 顶栏那行小字里「片单里站上收录到 X」和「本机直连…最新片名日期 Y」分别是多少
   → Y ≤ 2026-11-24 就说明站上确实没发 25/26 的新帖；Y 到 25/26 而片子没进来，就是解析要改。
+
+# NightVault · 4.334.0 / 383（2026-11-27 凌晨 · 377 崩溃报告定性：数组越界，与封面/主线程无关）
+
+用户发来 `NightVault-2026-11-27-001926.ips`（4.328.0 / 377，iPad7,2，iOS 16.5.1）。
+进程活了 28 分钟（23:50:47 起，00:19:25 被收），收尾写成
+`0x8BADF00D failed to terminate gracefully after 5.0s`（WatchdogEvent: process-exit，Background）。
+
+## 堆栈给的两个硬事实
+- 主线程：`XxxClub.refreshLocalDone()` → `studioLookup(allowTags:)` → `computeStudio` →
+  `VideoItem.vixenScene` → `VixenGroupCatalog.match(title:)` → `VixenGroupCatalog.compute(_:)`
+- 另一条 `com.apple.root.utility-qos`：`VideoItem.warmFactsInBackground` → 同一条链，同一个 `compute` 偏移
+- 两条都在 `_sigtramp` → `nvCrashWrite` 里（一条卡在 write，一条卡在 fsync）
+
+## 真病根：倒排索引存的是全局下标，却拿去索引系列内数组（372 引入，377~382 全中）
+`install()`：`let at = list.count`（**全库**下标）写进 `bySeriesToken[series][词]`；
+`compute()`：`cand.append(pool[i])`，而 `pool = bySeries[series]`（**系列内**数组）。
+Blacked 823 场、Tushy 681 场，全库下标最高到 3909 → 一次越界，Swift 直接 trap。
+不是概率问题：任何一条 `Tushy …` 片名，词 `tushy` 在旧倒排里指向 1259，数组只有 681 → 必崩。
+这解释了三件事：377「进去就卡死」、379~382 各版改封面/主线程都没治好、381「装上就闪退」。
+
+## 三处修
+1. `VixenGroupCatalog.install`：`let at = bs[s.series]?.count ?? 0`（系列内下标，与 pool 同一坐标）
+2. `VixenGroupCatalog.compute`：倒排取值加 `i >= 0 && i < pool.count` 钳位（以后谁再改建法也不许 trap）
+3. `NVTrace.nvCrashWrite`：`nvCrashLock.lock()` → `try()`（trap 撞上 mark() 持锁时，信号处理函数自己等自己，
+   进程永远退不出去 = 5 秒看门狗；拿不到锁就只丢「最后一步」，照样写崩溃行）；去掉 `fsync`（它能把退出拖过 5 秒线）
+
+## 数据级验证（无 Swift 编译器，用真实 Resources/vixen-group.json 跑等价 Python 模型）
+- 新下标：八个系列全部越界数 = **0**；旧下标：Tushy/词 `tushy` → 1259 > 681（必崩）
+- 用真实片单 4324 条里带八大系列前缀的 1642 条试跑 200 条：**出错 0**，命中 132，
+  命中样例日期/片名与官网对齐（`Blacked 26 11 24 Blake Blossom…` → 2026-11-24 对应场）
+
+## 待验（仍只有用户能给）
+- 装上后进 XXXClub / 首屏能不能点动、滑不卡
+- 「文件」App → 夜匣 → 夜匣-诊断日志.txt 是否还出现 `crash-signal`

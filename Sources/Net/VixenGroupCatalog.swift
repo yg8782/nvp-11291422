@@ -213,7 +213,12 @@ final class VixenGroupCatalog {
                                         .map(String.init)
                                         .filter { $0.count > 3 }),
                           models: s.models.map(Self.norm).filter { $0.count >= 4 })
-            let at = list.count
+            // 4.334/383：这里必须是「系列内下标」，不是全局 list 下标。
+            // 372 那版写成了 `list.count`（全局），而 compute 里拿 tokenIndex 的下标去索引
+            // `bySeries[series]`（系列内数组）——Blacked 823 场、Tushy 681 场，
+            // 全局下标最高到 3087，一进 compute 就是数组越界，Swift 直接 trap。
+            // 377 之后「进去就卡死/闪退」的真病根就是这一行。
+            let at = bs[s.series]?.count ?? 0
             list.append(e)
             bs[s.series, default: []].append(e)
             bsd[s.series + "|" + s.date, default: []].append(e)
@@ -336,7 +341,8 @@ final class VixenGroupCatalog {
         var seen = Set<Int>()
         var cand: [Entry] = []
         for t in tt {
-            for i in tokenIndex[t] ?? [] where seen.insert(i).inserted {
+            // 钳位是兜底：以后谁再改倒排的建法，也不许因为一个坏下标把整个 App trap 掉。
+            for i in tokenIndex[t] ?? [] where i >= 0 && i < pool.count && seen.insert(i).inserted {
                 cand.append(pool[i])
             }
         }

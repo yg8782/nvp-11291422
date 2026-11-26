@@ -580,11 +580,20 @@ private var nvCrashWrites = 0
 private func nvCrashWrite(_ text: String) {
     let path = nvCrashPath
     guard !path.isEmpty else { return }
-    nvCrashLock.lock()
-    let step = nvCrashLastStep
-    let n = nvCrashWrites
-    nvCrashWrites += 1
-    nvCrashLock.unlock()
+    // 4.334/383：这里绝不能阻塞等锁。
+    // mark() 是每走一步都调的，主线程时刻都在短暂持有这把锁；如果 trap 正好发生在
+    // 主线程持锁的那一瞬（数组越界就在 mark 附近几百万分之一），信号处理函数再 lock
+    // 就是「自己等自己」——进程永远退不出去，5 秒后被系统的「没有优雅退出」看门狗收掉。
+    // 377 那份 .ips 写的正是 failed to terminate gracefully after 5.0s。
+    // 现在拿不到就跳过，照样把这一行写下去（丢的是「最后一步」，不丢崩溃本身）。
+    var step = ""
+    var n = 0
+    if nvCrashLock.try() {
+        step = nvCrashLastStep
+        n = nvCrashWrites
+        nvCrashWrites += 1
+        nvCrashLock.unlock()
+    }
     // 4.329/378：一次进程最多写 40 行。
     // 377 的模拟器日志里这个函数被调了 **337 万次**，文件写到 161MB ——
     // 那时每写一行还 fsync 一次，磁盘和 CPU 全被它吃掉，界面自然点不动。
@@ -596,6 +605,9 @@ private func nvCrashWrite(_ text: String) {
     line.withCString { p in
         _ = Darwin.write(fd, p, Darwin.strlen(p))
     }
-    Darwin.fsync(fd)
+    // 4.334/383：不再 fsync。
+    // fsync 会把整个进程卡在磁盘上等落盘，崩溃那一刻正好是个「越界 trap 到处乱飞」的现场，
+    // 好几个线程一起进来，一个 fsync 就能把退出流程拖过系统的 5 秒线。
+    // 写进内核缓冲就够用了 —— 进程被收掉之后这段仍然会落盘，只丢断电那一种情况。
     Darwin.close(fd)
 }
