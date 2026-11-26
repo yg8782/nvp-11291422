@@ -398,7 +398,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .cloud115:    return "115 库"
         case .eu4k:        return "欧美 4K"
         case .kakaSub:     return "卡卡欧美中文字幕"
-        case .ltxLadaPack: return "LTX&LADA 合集"
+        case .ltxLadaPack: return "LTXDA 合集"
         case .eutvb:       return "欧美TVB"
         case .eutvbPack:   return "欧美TVB 中文合集"
         case .xxxclub:     return "XXXClub 在线"

@@ -74,10 +74,19 @@ final class XxxClub: ObservableObject {
     /// 片墙上 8 大厂各几部。固定按 8 家的顺序列，**没货的也列出来写 0** ——
     /// 少的那家就是要补的那家，别让它从界面上悄悄消失（v308 就是这样：
     /// 8 家只出 3 家的片，用户根本看不出另外 5 家是一条没有，还是被筛掉了）。
+    private var studioCountStamp = ""
+    private var studioCountCache: [XxxClubStudioCount] = []
+
     func studioCounts() -> [XxxClubStudioCount] {
+        // 跟演员栏同一个道理：这是每帧都在算的全表遍历，缓存一份。
+        let stamp = "\(cards.count)|\(cards.first?.id ?? "")|\(cards.last?.id ?? "")"
+        if stamp == studioCountStamp { return studioCountCache }
         var m: [String: Int] = [:]
         for c in cards where !c.studio.isEmpty { m[c.studio, default: 0] += 1 }
-        return VideoItem.studios.map { XxxClubStudioCount(studio: $0, count: m[$0] ?? 0) }
+        let out = VideoItem.studios.map { XxxClubStudioCount(studio: $0, count: m[$0] ?? 0) }
+        studioCountCache = out
+        studioCountStamp = stamp
+        return out
     }
 
     /// 已经下好的那批记录的 infohash。
@@ -761,6 +770,21 @@ final class XxxClub: ObservableObject {
     /// 现在改成按日期开窗：官网最近两周发过的场次里，墙上还没有的就摆出来，
     /// 今天发的排最前面 —— 谁家今天发了新片，一眼能看见。
     var officialNewScenes: [VGScene] {
+        // 这个计算要遍历全表四千多条 + 八个系列各扫两周，界面每画一次都算就是白烧
+        // ——「切到 XXXClub 卡一下」里也有它一份。现在按「记录规模 + 今天」缓存。
+        let today = VixenGroupCatalog.usTodayString()
+        let stamp = "\(records.count)|\(records.first?.infohash ?? "")|\(records.last?.infohash ?? "")|\(today)"
+        if stamp == newScenesStamp { return newScenesCache }
+        let out = computeOfficialNewScenes(today: today)
+        newScenesCache = out
+        newScenesStamp = stamp
+        return out
+    }
+
+    private var newScenesCache: [VGScene] = []
+    private var newScenesStamp = ""
+
+    private func computeOfficialNewScenes(today: String) -> [VGScene] {
         guard !records.isEmpty else { return [] }
         // 墙上已经有的：官网场景 id 优先；没有 id 的老记录按「系列 + 发片日期」认
         var have = Set<String>()
@@ -773,7 +797,7 @@ final class XxxClub: ObservableObject {
         }
         // 官网的日期是美国时间。用北京日期卡上限，会把「官网预排的下一场」当成
         // 今天刚发的——用户点出来过：那部 Milfy 是 26 号的，不是今天。
-        let today = VixenGroupCatalog.usTodayString()
+        wallSceneKeys = have
         guard let startDate = Calendar.current.date(byAdding: .day, value: -14, to: Date()) else { return [] }
         let start = VideoItem.dayString(startDate)
         var out: [VGScene] = []
@@ -781,7 +805,10 @@ final class XxxClub: ObservableObject {
         for series in VixenGroupCatalog.seriesNames {
             var per = 0
             for s in VixenGroupCatalog.shared.scenes(series: series, from: start, through: today) {
-                if s.up { continue }             // 官网标了还没发：预排，不是今天的片
+                // 官网标了「还没发」= 预排，不摆出来；但**今天**这一场例外：
+                // 总账是前一天抓的，那时候今天的片还挂着「未发布」标，
+                // 到点了它其实已经上了。用户就是看着「今天官网发了、客户端没有」才火的。
+                if s.up && s.date != today { continue }
                 if s.date > today { continue }    // 美国时间还没到这一天
                 let onWall = have.contains("id:" + s.id)
                     || have.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date)
@@ -798,8 +825,15 @@ final class XxxClub: ObservableObject {
         return out.sorted { $0.date > $1.date }
     }
 
-    /// 这一场官网新片是不是已经在墙上了（收了的卡片标「已在片墙」，没收的标「站上还没资源」）。
+    /// 片墙上已有的「系列 + 发片日期 / 官网场景 id」集合（officialNewScenes 顺手建的）。
+    /// `officialOnWall` 以前是每次都把四千多条记录再扫一遍，一排 12 个卡片就是四万多次判断。
+    private var wallSceneKeys: Set<String> = []
+
     func officialOnWall(_ s: VGScene) -> Bool {
+        if !wallSceneKeys.isEmpty {
+            if wallSceneKeys.contains("id:" + s.id) { return true }
+            return wallSceneKeys.contains("sd:" + MagnetParse.flatLower(s.series) + "|" + s.date)
+        }
         let flat = MagnetParse.flatLower(s.series)
         for r in records {
             if let id = r.vg, id == s.id { return true }
@@ -1172,14 +1206,40 @@ final class XxxClub: ObservableObject {
     }
 
     /// 卡片 → 记录（图集、详情用）。卡片 id 是 "xc:<hash>"，可播的是 115 的 pickcode。
+    ///
+    /// ⚠️ 以前这里是**线性扫全表**：片墙一屏 120 张卡、每张都要一次 record(for:)，
+    /// 四千多条记录就是四十多万次 lowercased() 字符串比 —— 用户说的「划都划不动」
+    /// 主要就是这么来的。现在建两张表（infohash / pickcode → 下标），查表 O(1)；
+    /// 表里存的是**下标**不是副本，记录就地改字段也不会读到旧值。
     func record(for item: VideoItem) -> Record? {
+        rebuildRecordIndexIfNeeded()
         var h = item.id
         if h.hasPrefix("xc:") { h = String(h.dropFirst(3)) }
-        let key = h.lowercased()
-        if let r = records.first(where: { $0.infohash.lowercased() == key }) { return r }
-        // 可播的卡 id 是 115 的 pickcode，不是 infohash —— 以前这里按 hash 找，
-        // 「已下载完成」那些卡永远找不到记录（图集、点开前的核对都拿不到）。
-        return records.first { !$0.fileID.isEmpty && $0.fileID == item.id }
+        if let i = hashIndex[h.lowercased()], i < records.count { return records[i] }
+        // 可播的卡 id 是 115 的 pickcode，不是 infohash
+        if let i = fileIndex[item.id], i < records.count { return records[i] }
+        return nil
+    }
+
+    private var hashIndex: [String: Int] = [:]
+    private var fileIndex: [String: Int] = [:]
+    private var indexStamp = ""
+
+    private func rebuildRecordIndexIfNeeded() {
+        let stamp = "\(records.count)|\(records.first?.infohash ?? "")|\(records.last?.infohash ?? "")"
+        if stamp == indexStamp, !hashIndex.isEmpty { return }
+        var h: [String: Int] = [:]
+        var f: [String: Int] = [:]
+        h.reserveCapacity(records.count)
+        f.reserveCapacity(records.count / 4)
+        for (i, r) in records.enumerated() {
+            let k = r.infohash.lowercased()
+            if !k.isEmpty, h[k] == nil { h[k] = i }
+            if !r.fileID.isEmpty, f[r.fileID] == nil { f[r.fileID] = i }
+        }
+        hashIndex = h
+        fileIndex = f
+        indexStamp = stamp
     }
 
     /// 这一部的全套图（封面 + 详情页截图）。没有截图时至少给封面一张。
@@ -1428,7 +1488,21 @@ final class XxxClub: ObservableObject {
 
     /// 专区里的演员。只留作品数 ≥ 2 的：
     /// 一条片一个名字的那种挂上去没意义，反而把横栏塞满。
+    /// 演员栏。以前是**每次界面重绘都扫一遍全表**（四千多条 + 每条解析演员名），
+    /// 一进这一区、每滑一下就重算一次 —— 这也是「划起来一顿一顿」的一份子。
+    private var actorsStamp = ""
+    private var actorsCache: [Actor] = []
+
     var actors: [Actor] {
+        let stamp = "\(records.count)|\(records.first?.infohash ?? "")|\(Self.only4K)|\(Self.onlyStudios)"
+        if stamp == actorsStamp { return actorsCache }
+        let out = computeActors()
+        actorsCache = out
+        actorsStamp = stamp
+        return out
+    }
+
+    private func computeActors() -> [Actor] {
         var map: [String: (name: String, count: Int, cover: String)] = [:]
         for r in records {
             if Self.only4K && r.quality == "1080P" { continue }

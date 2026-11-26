@@ -83,6 +83,10 @@ enum JavCode {
     private static let tokenHyphenDigitHead = re(#"^([A-Z]{1,4}\d{1,3})-(\d{2,6})([A-Z]{0,6})(?:-[A-Z0-9]*)*$"#)
     /// 连写：SSIS00715 / ADN00147HHB / 0625ADN00147HHB / IPX00461
     private static let tokenCompact = re(#"^(\d{0,4})([A-Z]{2,8})(\d{2,9})([A-Z]{0,6})$"#)
+    /// 用空格 / 下划线 / 点隔开的：`SSIS 001`、`SSIS_001`、`SSIS.001`、`ABC 1234 中文字幕`。
+    /// 115 里有一大批转存名就是这种写法，以前一串下来认不出番号 → 卡片上没番号、
+    /// 封面按番号也对不上、详情页里连搜字幕都搜不到。
+    private static let spacedCode = re(#"(?<![A-Z0-9])([A-Z]{2,6})[ _.\-·]{1,3}(\d{2,5})(?![0-9])"#)
 
     private struct Cand {
         let score: Int
@@ -157,6 +161,17 @@ enum JavCode {
                 let num = trimRun(ns.substring(with: m.range(at: 2)))
                 guard !junkHeads.contains(head), !brandHeads.contains(head) else { continue }
                 cands.append(Cand(score: 60, pos: m.range.location, code: canon(head, num)))
+            }
+        }
+
+        // 2½) 空格 / 下划线 / 点隔开的那种：`SSIS 001`、`SSIS_001`
+        if let re = spacedCode {
+            for m in re.matches(in: s, range: full) {
+                let head = ns.substring(with: m.range(at: 1))
+                let num = trimRun(ns.substring(with: m.range(at: 2)))
+                guard !junkHeads.contains(head), !brandHeads.contains(head) else { continue }
+                guard num.count <= 5 else { continue }
+                cands.append(Cand(score: 86, pos: m.range.location, code: canon(head, num)))
             }
         }
 

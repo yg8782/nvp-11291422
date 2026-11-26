@@ -133,13 +133,23 @@ enum FilePickerPresenter {
                                          on host: UIViewController,
                                          box: FilePickerBox,
                                          tries: Int) {
+        // 栈顶正压着别的东西（弹窗 / 转场中）：让一步再试。
+        // ⚠️ 以前试满 3 次就直接 return —— 不 present、也不回调，
+        // 用户看到的就是「点『导入视频』毫无反应」。现在试满次数照样硬着头皮弹一次。
         if host.presentedViewController != nil, tries < 3 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 presentWithRetry(vc, on: topViewController() ?? host, box: box, tries: tries + 1)
             }
             return
         }
-        host.present(vc, animated: true) {
+        let target = topViewController() ?? host
+        guard target.view.window != nil else {
+            NVTrace.mark("import-picker-nowindow", "找不到可弹的控制器")
+            ToastHub.shared.show("文件选择器弹不出来，退出这一页再点一次「导入」")
+            box.silentDismiss()
+            return
+        }
+        target.present(vc, animated: true) {
             watch(vc, box: box, ticks: 0)
         }
     }

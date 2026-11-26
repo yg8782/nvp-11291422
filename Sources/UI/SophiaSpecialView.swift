@@ -132,50 +132,61 @@ struct SophiaSpecialView: View {
     // MARK: - 筛选
 
     private var filterBar: some View {
-        HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Filter.allCases) { f in
-                        let on = filter == f
-                        Button {
-                            filter = f
-                        } label: {
-                            Text(f.title)
-                                .font(.system(size: 12, weight: on ? .semibold : .regular))
-                                .foregroundColor(on ? .black : Theme.dim)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(on ? Theme.gold : Theme.card)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 9) {
+            // 搜索框单独占一整行、给足高度：用户要的是「搜索区要大」——
+            // 以后她新片进来，直接搜片名/番号就能找到，不用在几百张卡里翻。
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(Theme.dim)
-                TextField("搜片名", text: $keyword)
-                    .font(.system(size: 12))
+                TextField("搜她的片：片名 / 关键词", text: $keyword)
+                    .font(.system(size: 14))
                     .foregroundColor(Theme.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .frame(width: 96)
+                    .submitLabel(.search)
                 if !keyword.isEmpty {
                     Button { keyword = "" } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 14))
                             .foregroundColor(Theme.dim)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Theme.card)
-            .clipShape(Capsule())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Theme.gold.opacity(keyword.isEmpty ? 0.10 : 0.45), lineWidth: 1))
+
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Filter.allCases) { f in
+                            let on = filter == f
+                            Button {
+                                filter = f
+                            } label: {
+                                Text(f.title)
+                                    .font(.system(size: 12.5, weight: on ? .semibold : .regular))
+                                    .foregroundColor(on ? .black : Theme.dim)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(on ? Theme.gold : Theme.card)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if !keyword.isEmpty {
+                    Text("\(shown.count) 部命中")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.gold.opacity(0.9))
+                        .fixedSize()
+                }
+            }
         }
     }
 

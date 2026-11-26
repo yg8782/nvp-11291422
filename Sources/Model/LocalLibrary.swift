@@ -345,7 +345,16 @@ final class LocalLibrary: ObservableObject {
 
         let dest = uniqueDest(for: destName(for: src, ext: ext))
         do {
-            try copyStreaming(src, to: dest, prog: prog)
+            // 系统选择器用「拷贝到 App 自己的 tmp」那档给回来的文件，
+            // 本来就在我们自己的容器里（同一个卷）→ 直接 move 进片库。
+            // 这样几 G 的片子不用再原样拷一遍：用户点完「打开」马上就能看到片子进库，
+            // 而不是先愣几十秒。外部卷（网盘/SMB）照旧走分块流式拷贝。
+            if canMove(src) {
+                try fm.moveItem(at: src, to: dest)
+                prog.advance(need)
+            } else {
+                try copyStreaming(src, to: dest, prog: prog)
+            }
             out.added += 1
             out.bytes &+= byteSize(dest)
             copySideSubtitles(for: src)
@@ -354,6 +363,17 @@ final class LocalLibrary: ObservableObject {
             out.reasons.append("\(src.lastPathComponent) \(reasonText(error))")
             try? fm.removeItem(at: dest)
         }
+    }
+
+    /// 源文件是不是就在本 App 自己的容器里（选择器 asCopy 那一档给的就是这种）。
+    /// 同一个容器必然是同一个卷，路径判断够了 —— 别用 volume 相关的 Key，
+    /// 那几个在 iOS 上不一定有。
+    private func canMove(_ src: URL) -> Bool {
+        let root = documents.deletingLastPathComponent().standardizedFileURL.path   // …/<UUID>/
+        let p = src.standardizedFileURL.path
+        guard p.hasPrefix(root) else { return false }
+        // 已经在片库目录里的（重复导入同一个文件）别 move，走拷贝那套的兜底逻辑
+        return !p.hasPrefix(videosDir.standardizedFileURL.path + "/")
     }
 
     // MARK: 拷贝本体

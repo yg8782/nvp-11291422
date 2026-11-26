@@ -247,7 +247,7 @@ struct RootView: View {
     }
 
     private func presentImporter() {
-        FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true) { urls in
+        FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true, asCopy: true) { urls in
             handlePick(urls)
         } onCancel: {
             importing = false
@@ -419,8 +419,11 @@ struct RootView: View {
         // 网盘里新丢进去的片扫一次就自己进这一格
         // 按你的要求：第一格「最新上架」整格拿掉，换成「磁力库」；
         // 「知名女优」「国产」这两格也一起撤了。
+        // 2026-11-26：再撤两格 ——「欧美大厂」和「欧美 4K」。欧美那批现在只走
+        // 「欧美TVB」（8 系列 4K 新片）和「欧美TVB 中文合集」两格，画质用筛选条管；
+        // 这两格留着只是把同一批片再铺两遍，切换时还多算两次全库。
         let list: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
-                                     .western, .eu4k, .kakaSub, .eutvb, .eutvbPack,
+                                     .kakaSub, .eutvb, .eutvbPack,
                                      .xxxclub, .melissa, .jessi, .sophia, .ltxLadaPack, .local,
                                      .cloud115]
         return list
@@ -1050,6 +1053,9 @@ struct RootView: View {
             // 日系这三个区：官网那张 800×538 是「封面 + 封底」拼的一张横图，
             // 卡片框按**右半正面**的比例（147:200）摆，取图时按像素裁右半 ——
             // 这样整张铺满、不裁不变形，一屏也不再「这张露身子那张露脑袋」。
+            // 合集区（LTXDA 合集）卡片上只写完整番号 —— 那一格片名拖得又长又乱，
+            // 用户要的是「一眼看到番号」。番号认不出来的卡自己退回片名。
+            let codeOnlyZone = store.section == .home && store.category == .ltxLadaPack
             let zoneAspect: CGFloat? = westernWideZone ? VGScene.wideAspect
                                     : (japanWideZone ? CoverStore.officialPosterAspect : nil)
             // 欧美区走宽列宽（横版卡本来就该更宽）；日本区仍用竖版那一档。
@@ -1112,6 +1118,7 @@ struct RootView: View {
                                           zoneJacketCrop: japanWideZone,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
+                                          codeOnlyTitle: codeOnlyZone,
                                           tapped: {
                                               store.markMissAVSeen(item)
                                               openDetail(item)
@@ -1137,6 +1144,7 @@ struct RootView: View {
                                           zoneAspect: zoneAspect,
                                           zoneJacketCrop: japanWideZone,
                                           isNew: store.isNewMissAV(item),
+                                          codeOnlyTitle: codeOnlyZone,
                                           tapped: {
                                               store.markMissAVSeen(item)
                                               openDetail(item)
@@ -1415,6 +1423,9 @@ struct VideoCard: View {
     var rankNo: Int? = nil
     /// 这一轮新上来的片（MissAV 破解区自动更新标出来的）
     var isNew: Bool = false
+    /// 卡片上只显示**完整番号**，别的什么都不写（合集区用）。
+    /// 用户原话：「这个区里显示的片子番号也有很多错误 应该只是完整番号 别的都没有」。
+    var codeOnlyTitle: Bool = false
     let tapped: () -> Void
     let onFav: () -> Void
     /// 115 库扫进来的条目才给：长按「从库里移除」（只动本机片单，网盘文件不动）
@@ -1470,6 +1481,13 @@ struct VideoCard: View {
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
     /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
     private var titleLine: Text {
+        // 合集区（LTXDA 合集）：只写完整番号，不拖片名、中字、画质那一串。
+        // 番号认不出来的时候退回片名，免得整张卡只剩一个空行。
+        if codeOnlyTitle, !item.code.isEmpty {
+            return Text(item.code)
+                .font(.system(size: titleSize, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(0.95))
+        }
         let name = item.titleWithoutCode
         let base = Text(name.isEmpty ? item.displayTitle : name)
             .font(.system(size: titleSize))
@@ -1774,6 +1792,9 @@ struct CardCover: View {
                                if !v.isEmpty { vendorFallbacks = v; return }
                            }
                            if step < chain.count - 1 { step += 1; return }
+                           // 全试完还没图：115 里那批直接拿这条视频自己的画面补一帧
+                           // （后台截、存本地，之后断网也有图）
+                           if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
                            CoverStore.shared.claim(item)
                        },
                        maxPixel: maxPixel,
@@ -1804,7 +1825,10 @@ private struct WaitingCover: View {
     var body: some View {
         CoverImage(url: local, corner: 12, fallback: item.displayTitle,
                    vignette: false,
-                   onPrimaryFail: { CoverStore.shared.claim(item) },
+                   onPrimaryFail: {
+                       if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
+                       CoverStore.shared.claim(item)
+                   },
                    maxPixel: maxPixel,
                    tallFit: wideFrame,
                    // 卡片框已经统一成 2:3，这里不再按单张图的自身比例“整张塞进去”，

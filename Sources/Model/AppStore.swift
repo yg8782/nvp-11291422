@@ -38,6 +38,7 @@ final class AppStore: ObservableObject {
         didSet {
             invalidateFilter()
             pickCoverBuilt = false
+            codeCoverBuilt = false
             catCountCache.removeAll(keepingCapacity: true)
         }
     }
@@ -588,7 +589,12 @@ final class AppStore: ObservableObject {
     private static func sceneCoverTrusted(_ item: VideoItem, _ scene: VGScene) -> Bool {
         guard item.tags.contains(VideoItem.eutvbPackTag) else { return true }
         let d = dateFromName(item.displayTitle) ?? dateFromName(item.fileName)
-        guard let d, !scene.date.isEmpty else { return false }
+        // 片名里压根没日期（老片转存名被改得只剩片名）：让官网总账说了算 ——
+        // 总账认出这一场要求「撞到官网写的演员名 + 多个片名词，而且唯一最像」，
+        // 这个证据已经够硬。以前这里一律 return false，于是那一格永远等不到官图，
+        // 用户看到的就是「99% 不显示封面」。
+        guard let d else { return true }
+        guard !scene.date.isEmpty else { return false }
         return d == scene.date
     }
 
@@ -1055,6 +1061,39 @@ final class AppStore: ObservableObject {
         return Self.withCoverRev(hosted)
     }
 
+    /// 「番号 → 站上封面路径」。片单里同一部片常常有两份：站上那份带图，
+    /// 115 里那份（4K 中文合集、卡卡、LTXDA 合集扫进来的）不带图。
+    /// 以前只能靠 pickcode 对，pickcode 一变就断 —— 现在按番号再兜一层。
+    private var codeCoverIndex: [String: String] = [:]
+    private var codeCoverBuilt = false
+
+    private func rebuildCodeCoverIndex() {
+        var idx: [String: String] = [:]
+        idx.reserveCapacity(items.count)
+        for it in items {
+            let p = it.coverPath
+            guard p.hasPrefix("/"), p.lowercased().hasSuffix(".jpg") else { continue }
+            let c = it.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !c.isEmpty else { continue }
+            let k = JavCode.matchKey(c)
+            guard k.count >= 4 else { continue }
+            if idx[k] == nil { idx[k] = p }
+        }
+        codeCoverIndex = idx
+        codeCoverBuilt = true
+    }
+
+    private func codeCover(for item: VideoItem, thumb: Bool) -> URL? {
+        let c = item.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty else { return nil }
+        if !codeCoverBuilt { rebuildCodeCoverIndex() }
+        let k = JavCode.matchKey(c)
+        guard let path = codeCoverIndex[k] else { return nil }
+        guard var hosted = URL(string: Self.coverHost + path) else { return nil }
+        if thumb { hosted = Self.thumbed(hosted) }
+        return Self.withCoverRev(hosted)
+    }
+
     /// 「欧美TVB 中文合集」那一格里，被判定「这张官图归别人」的条目。
     /// 同一条官网场景被几张卡同时认领时（同一部片存了两份、或者片名被截断撞上），
     /// 只让最像的那一张用官图，其余的去用自己的站上图或占位卡
@@ -1120,6 +1159,12 @@ final class AppStore: ObservableObject {
         if item.coverPath.isEmpty, let hit = pickCover(id: item.id, thumb: thumb) {
             return hit
         }
+        // 同一个番号在片单里另有「有封面的那一份」（最常见的：115 里 4K 中文合集那份
+        // 和站上片单那份是同一部片，只是 pickcode 不同）—— 按番号把图借过来。
+        // 这一条救的是「番号认得对、封面却空白」的那一大片。
+        if item.coverPath.isEmpty, let hit = codeCover(for: item, thumb: thumb) {
+            return hit
+        }
         // 站上也对不上的（那几格里最新的片）：用**视频自己的画面**那一帧。
         // 这是后台截的、存在本机；还没截到就返回 nil，卡片先显示占位卡。
         if item.coverPath.isEmpty, let f = CloudFrameCover.existing(item.id) {
@@ -1141,6 +1186,18 @@ final class AppStore: ObservableObject {
            raw.lowercased().hasPrefix("http"),
            let u = URL(string: raw) {
             return u
+        }
+        // 硬口径借不到（那两格装的多是 2015~2020 的老片，片墙上是这两年的新片，
+        // 厂牌 + 日期全对上几乎不可能）就退一步：只按片名借。
+        // `cover(...)` 那套要「至少撞上三个词、相似度过线」才给，宁缺勿错。
+        if (item.tags.contains(VideoItem.eutvbPackTag) || item.tags.contains(VideoItem.kakaTag)
+            || item.tags.contains(VideoItem.packTag)),
+           let raw = XxxClub.shared.cover(title: item.title,
+                                          studio: item.studio,
+                                          date: item.date),
+           raw.lowercased().hasPrefix("http"),
+           let u = URL(string: raw) {
+            return CoverMirror.mapIfNeeded(u, thumb: thumb)
         }
         // 日本带番号的那批：官方大图到手就用本机这张（600×900、没水印），
         // 站上那份 360×540 的缩略图 / 二手站拼图只在还没补到的时候顶一下。

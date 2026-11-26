@@ -827,7 +827,7 @@ struct LocalVaultView: View {
     }
 
     private func presentImporter() {
-        FilePickerPresenter.present(types: videoTypes, allowsMultiple: true) { urls in
+        FilePickerPresenter.present(types: videoTypes, allowsMultiple: true, asCopy: true) { urls in
             guard !urls.isEmpty else { importing = false; return }
             importing = true
             importPct = 0

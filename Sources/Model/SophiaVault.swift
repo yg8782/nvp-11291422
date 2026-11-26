@@ -20,7 +20,9 @@ enum SophiaVault {
     /// 115 里的写法五花八门：`Sophia.Locke`、`sophialocke`、`Sophia Locke 4K`、
     /// 还有中文名「索菲娅 / 索菲亚」。三种都认。
     static func isSophia(_ it: VideoItem) -> Bool {
-        let raw = it.title + " " + it.fileName
+        // 片名 + 真文件名 + 目录/专区标签（115 里不少片是放在「Sophia Locke」目录下的，
+        // 文件名本身不带她名字，只看片名会把那些漏掉）
+        let raw = it.title + " " + it.fileName + " " + it.label + " " + it.tags.joined(separator: " ")
         let low = raw.lowercased()
         if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
         let n = low.filter { $0.isLetter || $0.isNumber }
@@ -52,18 +54,40 @@ enum SophiaVault {
         }
     }
 
-    /// 去重用的键：同一部片存了 4K / 1080 / 中字 几份，键要一样。
-    /// 先认主库那套 `identityKey`（它按番号/片名归一化），认不出来再自己归一化一遍。
+    /// 去重用的键：同一部片存了 4K / 1080 / 中字 / 不同压制组 几份，键要一样。
+    ///
+    /// 有番号就用番号（最硬，`SSIS-001` 和 `ssis001` 归一成一个）。
+    /// 她这批片多数没番号，那就把片名洗干净再比：站点水印、画质标、编码标、
+    /// 中字/无码标、压制组尾巴全抹掉。以前用的是主库那套 identityKey，
+    /// 它连「1080p」「中字」这些词都没清干净 —— 同一部片 4K 一份、1080 中字一份
+    /// 就是两个键，专区里并排摆两张卡，用户看的「去重没做好」就是这个。
     static func dedupKey(_ it: VideoItem) -> String {
-        let k = it.identityKey
-        if !k.isEmpty { return k }
-        var t = it.title.lowercased()
-        let junk = ["2160p", "1080p", "720p", "480p", "4k", "uhd", "xxx", ".mp4", ".mkv", ".mov",
-                    "h264", "h265", "hevc", "x264", "x265", "aac", "10bit", "hdr", "中字", "中文字幕",
-                    "[x]", "-p2p", "p2p", "uncensored", "无码"]
-        for j in junk { t = t.replacingOccurrences(of: j, with: " ") }
-        let n = t.filter { $0.isLetter || $0.isNumber }
-        return n.isEmpty ? it.id : String(n.prefix(96))
+        let c = it.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty {
+            let k = JavCode.matchKey(c)
+            if k.count >= 4 { return "code:" + k }
+        }
+        var t = (it.fileName.isEmpty ? it.title : it.fileName).lowercased()
+        // 只留字母数字和中文，其他符号一律当分隔
+        var buf = ""
+        for ch in t {
+            if ch.isLetter || ch.isNumber { buf.append(ch) } else { buf.append(" ") }
+        }
+        t = buf
+        let junk = ["2160p", "1080p", "720p", "480p", "360p", "4k", "uhd", "fhd", "hd",
+                    "h264", "h265", "hevc", "x264", "x265", "avc", "aac", "ac3", "10bit", "8bit",
+                    "hdr", "中字", "中文字幕", "简中", "繁中", "字幕", "无码", "破解", "流出",
+                    "uncensored", "leak", "leaked", "p2p", "xxx", "mp4", "mkv", "mov", "avi",
+                    "www", "98t", "la", "com", "net", "hhd800", "bvpp", "iris", "wm", "restored"]
+        var words: [String] = []
+        for w in t.split(separator: " ").map(String.init) {
+            if junk.contains(w) { continue }
+            if w.count == 1 && !w.allSatisfy({ $0.isNumber }) { continue }
+            words.append(w)
+        }
+        let n = words.joined()
+        if n.count >= 4 { return String(n.prefix(120)) }
+        return it.identityKey.isEmpty ? it.id : it.identityKey
     }
 
     /// 从整份片单里挑出她的片：只留 115 直链的，去重、过滤低画质、4K 排前。

@@ -44,11 +44,9 @@ struct XxxClubView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            // 官网今天发的、站上还没搬来的片：以前只有「欧美TVB」区顶上有一排，
-            // 片墙这边完全看不到，用户体感就是「客户端根本没更新」。
-            if actorFilter == nil, !club.searching, !club.officialNewScenes.isEmpty {
-                officialNewStrip
-            }
+            // 官网今天发的、站上还没搬来的片。
+            // 以前这只是一条横向小缩略图条，用户说「新片根本没出现在卡片里」——
+            // 现在并进片墙顶部，跟别的卡一样是大卡片（见 grid 里的 officialWall）。
             if actorFilter == nil, !club.searching, !club.actors.isEmpty { actorBar }
             content
         }
@@ -136,73 +134,64 @@ struct XxxClubView: View {
     ///
     /// 站上搬新片天生迟一两天。官网总账里已经有今天这场，就得先摆出来，
     /// 让人看见「今天确实有新片，只是站上还没资源」，而不是一片「停更」的样子。
-    private var officialNewStrip: some View {
-        let scenes = Array(club.officialNewScenes.prefix(12))
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Theme.gold)
-                Text("官网新片 \(scenes.count) 部 · 站上还没资源 \(scenes.filter { !club.officialOnWall($0) }.count) 部")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Theme.gold)
-                Spacer(minLength: 6)
-                Text(club.officialTodayCount > 0 ? "今天官网发了 \(club.officialTodayCount) 场" : "官网今日已发")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(Theme.dim)
-                    .lineLimit(1)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 11) {
-                    ForEach(scenes, id: \.id) { s in
-                        Button { officialPick = s } label: { officialNewCell(s) }
-                            .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-        .padding(.horizontal, 26)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private func officialNewCell(_ s: VGScene) -> some View {
-        let cw: CGFloat = 104
-        let ch = cw * 362 / 320
-        return VStack(alignment: .leading, spacing: 4) {
-            ZStack(alignment: .bottomLeading) {
-                CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
-                           corner: 8,
-                           fallback: s.title,
-                           vignette: true,
-                           maxPixel: 360,
-                           tallFit: true)
-                    .frame(width: cw, height: ch)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Text(club.officialOnWall(s) ? "已在片墙" : "还没资源")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundColor(Theme.gold)
-                    .padding(.horizontal, 4).padding(.vertical, 1.5)
-                    .background(Capsule().fill(Color.black.opacity(0.62)))
-                    .padding(4)
-            }
-            Text(s.series)
-                .font(.system(size: 9.5, weight: .semibold))
+    /// 官网新片那一排的标题（「今天官网发了 N 场 · 站上还没资源 M 部」）。
+    /// 以前这里只有小缩略图，用户说「新片没出现在卡片里」——现在下面就是正经大卡。
+    private func officialWallHeader(_ scenes: [VGScene]) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Theme.gold)
-                .lineLimit(1)
-            Text(s.title)
-                .font(.system(size: 9.5))
-                .foregroundColor(Theme.text.opacity(0.88))
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            Text(s.date)
-                .font(.system(size: 9))
+            Text("官网新片 \(scenes.count) 部 · 站上还没资源 \(scenes.filter { !club.officialOnWall($0) }.count) 部")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(Theme.gold)
+            Spacer(minLength: 6)
+            Text(club.officialTodayCount > 0 ? "今天官网发了 \(club.officialTodayCount) 场" : "官网今日已发")
+                .font(.system(size: 10.5))
                 .foregroundColor(Theme.dim)
                 .lineLimit(1)
         }
-        .frame(width: cw, alignment: .leading)
     }
+
+    /// 官网新片的卡片：跟片墙同一套横版大图规格（16:9），点开是这一场的详情。
+    /// 这几部站上还没种子，点开只说明情况，不会假装能下。
+    private func officialCard(_ s: VGScene) -> some View {
+        Button { officialPick = s } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                ZStack(alignment: .topLeading) {
+                    CoverImage(url: URL(string: s.displayCover).map { CoverMirror.mapIfNeeded($0) },
+                               corner: 12,
+                               fallback: s.title,
+                               vignette: true,
+                               maxPixel: 900,
+                               tallFit: true)
+                        .aspectRatio(VGScene.wideAspect, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    Text(club.officialOnWall(s) ? "已在片墙" : "站上还没资源")
+                        .font(.system(size: 10, weight: .heavy))
+                        .foregroundColor(club.officialOnWall(s) ? .black : Theme.text)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(club.officialOnWall(s)
+                                    ? AnyView(Capsule().fill(Theme.gold))
+                                    : AnyView(Capsule().fill(Color.black.opacity(0.72))))
+                        .padding(7)
+                }
+                Text("\(s.series)  ·  \(s.date)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.gold.opacity(0.92))
+                    .lineLimit(1)
+                Text(s.title)
+                    .font(.system(size: 13))
+                    .foregroundColor(Theme.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
 
     private func officialNewDetail(_ s: VGScene) -> some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1103,17 +1092,33 @@ struct XxxClubView: View {
         GeometryReader { geo in
             let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
             let gap = cover.gap
-            // 这一面墙全是欧美片：卡片按官网横版剧照的规格(1256×704 -> 16:9)摆，
-            // 一排按「中号」那一档算列数。以前这里跟日本区共用 2:3 竖框，
-            // 横图塞进竖框只能占一半，看着就是「图小一圈、大小还参差」。
-            let columnWidth = cover.wideColumnWidth
+            // 这一面墙全是欧美片：卡片按官网横版剧照的规格(1256×704 -> 16:9)摆。
+            // 2026-11-26：列宽再放大一档（用户：「封面要求大封面还是没改」）——
+            // 中号 300 → 344，12.9 寸横屏一排从 4 张变 3 张，封面明显大一圈。
+            let columnWidth = cover.wideColumnWidth * 1.15
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             let cardPx = ((geo.size.width - 52 - CGFloat(max(0, cols - 1)) * gap)
                           / CGFloat(max(1, cols))) * UIScreen.main.scale
-            // 小图档只有 360px 宽、官图小档 628px；卡比它大就直接取原图，别糊。
-            let wantBigCover = cardPx > 480
+            // 卡比小图档大就直接要原图（详情页那张 1920×1080），别糊。
+            let wantBigCover = cardPx > 620
+            // 官网已发、站上还没搬来的那几场：摆进片墙顶部当卡片（不是小缩略图）。
+            let official: [VGScene] = (actorFilter == nil && !club.searching)
+                ? Array(club.officialNewScenes.prefix(8)) : []
             ScrollView {
                 VStack(spacing: 12) {
+                    if !official.isEmpty {
+                        officialWallHeader(official)
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap),
+                                                 count: cols),
+                                  alignment: .leading,
+                                  spacing: 22) {
+                            ForEach(official, id: \.id) { s in
+                                officialCard(s)
+                            }
+                        }
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 4)
+                    }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
                               alignment: .leading,
                               spacing: 24) {
