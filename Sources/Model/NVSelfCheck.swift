@@ -146,7 +146,12 @@ final class NVSelfCheck: ObservableObject {
                 // 候选 / 去重后一起报：单看去重后的数字，分不出「库里就没有」
                 // 和「去重把片子并错了」这两种情况（用户报的就是后者）。
                 let cand = store.items.filter { SophiaVault.isSophia($0) && $0.source == "115" }
-                pageNote = "候选 \(cand.count) → 去重后 \(list.count) 部"
+                // 分三层数一遍：哪一层是 0 就说明断在哪 —
+                // 「库里压根没有她的片」和「有片但认不出她」是两种完全不同的病。
+                let byTitle = store.items.filter { SophiaVault.isSophia($0) }.count
+                let byTag = store.items.filter { $0.tags.contains("Sophia Locke") }.count
+                let from115 = store.items.filter { $0.source == "115" }.count
+                pageNote = "候选 \(cand.count) → 去重后 \(list.count) 部（认得出她 \(byTitle) · 目录标 \(byTag) · 115 来源 \(from115) / 总 \(store.items.count)）"
                 if cand.count != list.count {
                     var groups: [String: Int] = [:]
                     for it in cand { groups[SophiaVault.dedupKey(it), default: 0] += 1 }
