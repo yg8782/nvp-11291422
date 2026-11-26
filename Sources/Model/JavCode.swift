@@ -23,6 +23,10 @@ import Foundation
 ///   认出来的候选按可信度打分，最高的那个胜出。
 enum JavCode {
 
+    /// 识别规则的版本号。
+    /// 改过正则就抬一格，老库里的番号会按新规则重算一遍（见 CloudLibrary.refreshCodes）。
+    static let rulesVersion = "v5"
+
     // MARK: - 词表
 
     /// 封装、编码、画质、水印标记：这些当番号头一律不认

@@ -450,6 +450,23 @@ struct LocalVaultView: View {
                 .buttonStyle(.plain)
             }
 
+            // 从「文件」App 把片子拖进「夜匣」文件夹之后，点这一下重新扫一遍。
+            // 选择器在无签名装法下有时不把文件交回来，这条路是不依赖它的。
+            Button {
+                LocalLibrary.shared.refresh()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { store.refreshLocal() }
+                ToastHub.shared.show("正在重扫「夜匣」文件夹…")
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .semibold))
+                    Text("扫描").font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundColor(Theme.dim)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
             Button {
                 if importing { return }
                 presentImporter()

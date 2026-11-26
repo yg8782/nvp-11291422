@@ -260,7 +260,11 @@ final class CloudLibrary {
     private func refreshCodes() {
         // 这条以前是每次启动都跑一遍：八千多条 × 每条七八条正则，全压在主线程上，
         // 一开 App 先卡一下，机型越满越明显。规则版本记个号，跑过一次就不再跑。
-        let flag = "nv.115.codeRules.v4"
+        // 2026-11-26：规则又改了（FC2 的 PPV 号码被截成 5 位、SONE/SSIS 补零没归一）。
+        // 这个旗号以前是写死的一次性开关，规则升级却没跟着抬 —— 老库里那些错番号
+        // 就永远留着，卡上写得出来、封面按它去对又对不上。
+        // 现在旗号跟着 JavCode.rulesVersion 走：规则一动，老库自动重算一遍。
+        let flag = "nv.115.codeRules.\(JavCode.rulesVersion)"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
         var changed = false
         for i in nodes.indices {
