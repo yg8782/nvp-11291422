@@ -287,10 +287,21 @@ enum NVTrace {
                 if !FileManager.default.fileExists(atPath: url.path) {
                     FileManager.default.createFile(atPath: url.path, contents: nil)
                 }
+                // 4.329/378：老版本崩溃循环把这份日志写到过 **161MB**。
+                // 这种文件绝不能整份读进来数行数（读 161MB 本身就能把启动按住几秒、
+                // 顺带吃掉一百多兆内存）—— 超过 1.5MB 直接清掉重开。
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let size = (attrs?[.size] as? Int) ?? 0
+                if size > 1_500_000 {
+                    try? FileManager.default.removeItem(at: url)
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                    lineCount = 0
+                } else {
+                    lineCount = (try? String(contentsOf: url, encoding: .utf8))?
+                        .split(separator: "\n", omittingEmptySubsequences: true).count ?? 0
+                }
                 handle = try? FileHandle(forWritingTo: url)
                 handle?.seekToEndOfFile()
-                lineCount = (try? String(contentsOf: url, encoding: .utf8))?
-                    .split(separator: "\n", omittingEmptySubsequences: true).count ?? 0
             }
             guard let h = handle, let data = (line + "\n").data(using: .utf8) else { return }
             h.write(data)
@@ -305,6 +316,17 @@ enum NVTrace {
     private static func compact(_ url: URL) {
         handle?.closeFile()
         handle = nil
+        // 同上：异常大的文件不读，直接重开
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? Int) ?? 0
+        if size > 3_000_000 {
+            try? FileManager.default.removeItem(at: url)
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            handle = try? FileHandle(forWritingTo: url)
+            handle?.seekToEndOfFile()
+            lineCount = 0
+            return
+        }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         if lines.count > 160 { lines = Array(lines.suffix(160)) }
@@ -458,6 +480,12 @@ enum NVTrace {
         for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP] {
             signal(sig) { s in
                 nvCrashWrite("crash-signal \(s)")
+                // 4.329/378：记完必须让进程真的退出。
+                // 以前处理完就直接 return —— 信号处理函数返回后会**回到出错那条指令**，
+                // 于是同一个信号再触发一次，无限循环（377 那 337 万行就是这么来的）。
+                // 现在把默认动作交回去、再发一次，进程按系统规矩结束。
+                signal(s, SIG_DFL)
+                raise(s)
             }
         }
     }
@@ -544,6 +572,8 @@ enum NVTrace {
 private var nvCrashPath = ""
 private let nvCrashLock = NSLock()
 private var nvCrashLastStep = ""
+/// 本轮进程写过几行崩溃记录（见 nvCrashWrite 里的上限）
+private var nvCrashWrites = 0
 
 /// 信号里只做最原始的一件事：拼一行、写进文件、关掉。
 /// 不用 Foundation，不碰队列 —— 崩溃那一刻这些都可能已经不可用了。
@@ -552,7 +582,14 @@ private func nvCrashWrite(_ text: String) {
     guard !path.isEmpty else { return }
     nvCrashLock.lock()
     let step = nvCrashLastStep
+    let n = nvCrashWrites
+    nvCrashWrites += 1
     nvCrashLock.unlock()
+    // 4.329/378：一次进程最多写 40 行。
+    // 377 的模拟器日志里这个函数被调了 **337 万次**，文件写到 161MB ——
+    // 那时每写一行还 fsync 一次，磁盘和 CPU 全被它吃掉，界面自然点不动。
+    // 宁可丢证据，也不能让记录本身变成卡死的原因。
+    guard n < 40 else { return }
     let line = "\(text) · 最后一步 \(step.isEmpty ? "未知" : step)\n"
     let fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
     guard fd >= 0 else { return }

@@ -512,7 +512,10 @@ struct MLRemoteImage: View {
     @MainActor
     private func load() async {
         guard let url else { failed = true; return }
-        if let hit = ImageStore.shared.cached(url, maxPixel: maxPixel) {
+        // 4.329/378：这里以前是 `cached` —— 主线程同步读盘 + 解码，一张 8~30ms。
+        // 首屏六百张卡挨个走一遍，就是十几秒点不动。「进去就卡死」就是它。
+        // 现在主线程只查内存，盘上那份由 image() 在后台读。
+        if let hit = ImageStore.shared.cachedMemory(url, maxPixel: maxPixel) {
             image = hit
             return
         }

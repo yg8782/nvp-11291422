@@ -167,8 +167,11 @@ final class MagnetLibrary: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        NVTrace.step("磁力库·读本机缓存")
         loadCache()
+        NVTrace.step("磁力库·拉新版")
         await reload(silent: true)
+        NVTrace.step("")
     }
 
     func reload(silent: Bool = false) async {

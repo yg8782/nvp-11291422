@@ -1511,3 +1511,41 @@ thread 0（main）triggered；栈顶 47 帧全是 swift::Demangle::TypeDecoder::
    —— 有这个就说明闸起作用了，卡的是**没被闸住的**那一段（照 step 名开刀）。
 2. 日志里完全没有 `heavy-abort`：说明卡死发生在看门狗起来之前（首帧之前），
    那就得查 `NightVaultApp.init` / 首屏建树，不是批活。
+
+## 2026-11-27 00:5x · 4.330.0 / 379 —— 拿到云端模拟器崩溃现场后的真修正
+
+### 证据（377 那次 simcheck 的产物，161MB 的 nv-trace.log）
+```
+16:15:03.390  boot-refresh-start
+16:15:03.446  boot-first-apply · 0 条
+16:15:06.807  main-hang 1s · 卡在 boot-first-apply · mem 71M
+   … 一路写到 main-hang 19s · mem 78M
+```
+接着 `crash-signal 5` **337 万行**（文件 161MB），而 NVPROBE 线程 beat 72 一直在跑、
+PID 没变 —— 进程没重启，主线程从头到尾没回来。
+
+### 两个真 bug（都在这一版修掉）
+1. **主线程同步读盘 + 解码封面（「进去就卡死」的真病根）**
+   `ImageStore.cached()` 里有 `Data(contentsOf:)` + ImageIO 解码，一张 8~30ms。
+   它被 `MagnetLibraryView.MLRemoteImage.load()`（@MainActor）每张卡各调一次，
+   `ImageStore.image()` 在 await 之前的头一句也是它 —— 都在主线程上。
+   首屏磁力库几百张卡挨个走一遍 = 十几二十秒点不动。
+   **为什么偏偏这几天开始卡**：11-26 磁力库封面链刚跑通（imageRev 20261126b），
+   之前图根本没有、`cached()` 秒返回 nil；图一到位，全变成同步解码。
+   这也解释了为什么 376/377 改片库批活完全没用 —— 卡的不是那一段。
+   → 新增 `cachedMemory()`（只查内存，渲染路径专用）；磁盘读 + 解码全部挪进 `image()` 的
+     后台 Task；磁力库卡片改用 `cachedMemory`。
+2. **崩溃处理自己变成卡死源**
+   `nvCrashWrite` 写完 return，信号处理函数返回后会回到出错那条指令 → 同一个信号再触发，
+   无限循环。实测 337 万行 / 161MB，每行还 fsync —— 磁盘和 CPU 全被吃光。
+   → 记完 `signal(sig, SIG_DFL); raise(sig)` 让进程按规矩退出；单进程最多写 40 行。
+   另外日志文件 >1.5MB（老版本崩溃循环留下的）时直接清掉重开，
+   不再整份读进内存数行数（读 161MB 本身就能把启动按住几秒）。
+
+### 保留的 378 改动
+HeavyGuard 批活闸（主线程被按住 2 秒就掐掉批活 + 落盘轻量模式 + 顶栏一键恢复）、
+借封面预热 200 部 / 16 秒后、115 快扫推迟 20 秒、mergeAll 降 .utility 等。
+
+### 本轮新增留痕（下次真机日志能直接指到段）
+片单·拉取 / 片单·并入免登录源 / 片单·本地库刷新 / 片单·重建 /
+落地·赋值片单 / 落地·广播 / 磁力库·读本机缓存 / 磁力库·拉新版 / 整库批活各步

@@ -604,6 +604,7 @@ final class AppStore: ObservableObject {
     /// 主线程落地：赋值、记账、发信号、排补图。全是轻活，不扫盘、不算相似度。
     private func applyMerged(_ out: RebuildOutcome, ms: Int) {
         NVTrace.markOnce("boot-first-apply", "boot-first-apply", "\(out.items.count) 条")
+        NVTrace.step("落地·赋值片单")
         let merged = out.items
         if ms >= 800 { NVTrace.note("rebuild-slow \(ms)ms · \(merged.count) 条") }
         let sameContent = (merged.count == items.count
@@ -616,6 +617,7 @@ final class AppStore: ObservableObject {
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
         // 于是「刚下完的那部」要等下一次刷新才从片墙撤下来。
         Self.librarySnapshot = merged
+        NVTrace.step("落地·广播")
         // 主库变了就说一声：XXXClub 片墙靠这条信号重算「哪些片已经在本地下好了」，
         // 已经下好的从片墙撤下来、改成「本地已下载完成」（v306）。
         NotificationCenter.default.post(name: .nvLibraryChanged, object: nil)
@@ -1143,13 +1145,20 @@ final class AppStore: ObservableObject {
         defer { loading = false }
 
         do {
+            // 4.329/378：这几笔细粒度留痕是为了让「进去就卡死」一次就定位到段，
+            // 别再靠 8 秒/16 秒这种猜测去推迟。
+            NVTrace.step("片单·拉取")
             let list = try await VaultAPI.fetchLibrary(base: Defaults.site)
+            NVTrace.step("片单·并入免登录源")
             self.remoteItems = list
             // 站上本来就带免登录源的那批（missav 破解 / lada / ltx / 4K 档），
             // 按番号并进免登录索引：115 库里能对上的就不用登 115 了
             FreeSource.shared.ingest(list)
+            NVTrace.step("片单·本地库刷新")
             LocalLibrary.shared.refresh()
+            NVTrace.step("片单·重建")
             rebuild()
+            NVTrace.step("")
             self.lastUpdated = DateFormatter.localizedString(from: Date(),
                                                              dateStyle: .none,
                                                              timeStyle: .short)

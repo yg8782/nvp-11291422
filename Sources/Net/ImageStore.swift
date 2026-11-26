@@ -245,6 +245,20 @@ final class ImageStore {
     /// 只读不写：删文件走面板那条路（它自己按文件删，删完再叫这里丢内存）。
     var diskCacheDirectory: URL { dir }
 
+    /// **只查内存**，绝不读盘、绝不解码。
+    ///
+    /// 4.329/378 这一条是「进去就卡死」的真正病根：
+    /// `cached` 以前在主线程上被每张卡各叫一次，里面有 `Data(contentsOf:)` + 整张解码，
+    /// 一张 8~30ms。首屏磁力库一屏 600 张卡，加起来十几到二十几秒主线程全堵在这儿
+    /// —— 界面画得出来（第一帧已经有了），手指按下去一点反应都没有，跟死机一样。
+    /// 内存里没有就返回 nil，卡片先画占位，真图走 `image(url:)` 在后台取。
+    func cachedMemory(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) -> UIImage? {
+        memory.object(forKey: Self.memoryKey(url, maxPixel: maxPixel,
+                                             jacketCrop: jacketCrop) as NSString)
+    }
+
+    /// 内存 + 磁盘。**只在后台调**（读盘 + 解码都在这里）。
+    /// 界面/渲染路径一律用 `cachedMemory`。
     func cached(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) -> UIImage? {
         let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString
         if let img = memory.object(forKey: key) { return img }
@@ -335,7 +349,11 @@ final class ImageStore {
     }
 
     func image(url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> UIImage? {
-        if let hit = cached(url, maxPixel: maxPixel, jacketCrop: jacketCrop) { return hit }
+        // 4.329/378：这里以前调的是 `cached`（含读盘 + 解码）。
+        // 卡片是从主线程 await 进来的，函数体前半段就在主线程上跑 ——
+        // 等于每张卡都先在主线程解一次盘上的缓存图。现在前半段只查内存，
+        // 读盘/解码/下载全部进下面那个 Task（协同线程池，不在主线程）。
+        if let hit = cachedMemory(url, maxPixel: maxPixel, jacketCrop: jacketCrop) { return hit }
 
         // 装在本机的那批封面（file://）直接读，别再往缓存目录里复制一份
         if url.isFileURL {
@@ -361,6 +379,10 @@ final class ImageStore {
                 self.lock.lock()
                 self.inflight.removeValue(forKey: key)
                 self.lock.unlock()
+            }
+            // 磁盘缓存也放后台读：先看盘上那份，没有再走网络
+            if let onDisk = self.cached(url: url, maxPixel: maxPixel, jacketCrop: jacketCrop) {
+                return onDisk
             }
             await self.gate.acquire()
             let got = await self.fetch(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
