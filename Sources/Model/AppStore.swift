@@ -268,6 +268,8 @@ final class AppStore: ObservableObject {
     private var xcSub: AnyCancellable?
     /// Vixen Group 官方总账加载完 / 更新完（片区只认它，得重算一遍）
     private var vgSub: AnyCancellable?
+    /// 每条的 facts 预热完了（冷启动降级去重要换成完整版）
+    private var warmSub: AnyCancellable?
     /// 主库最近一次重算完的片单快照。
     ///
     /// 主库这个对象是 NightVaultApp 里 `@StateObject` 建出来的那一份，**没有单例**；
@@ -317,6 +319,19 @@ final class AppStore: ObservableObject {
                 self.coverURLCache.removeAll(keepingCapacity: true)
                 self.coverURLNil.removeAll(keepingCapacity: true)
                 self.scheduleRebuild(0.2)
+                self.objectWillChange.send()
+            }
+
+        // 每条的 facts（身份 / 4K / 中字）预热完了：
+        // 冷启动时为了不堵主线程，去重先用了便宜钥匙（只看番号），
+        // 欧美无番号的同片可能暂时多几张。现在 identity 全在缓存里，
+        // 重算一次完整去重只有几十毫秒，把那一屏换成干净的。
+        warmSub = NotificationCenter.default.publisher(for: .nvWarmDone)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.filterDirty = true
+                self.filterCacheDict.removeAll(keepingCapacity: true)
                 self.objectWillChange.send()
             }
     }
@@ -611,6 +626,14 @@ final class AppStore: ObservableObject {
 
         // 剩下那串整库批活（逐张借封面 / 合集卡对总账 / 六道封面队列）
         // 一律推到静默期之后，或者至少下一帧：先把「能点能滑」交给用户。
+        //
+        // 但「借封面预热」不能等（4.328/377）：它是唯一能给首屏那些 115 卡补图的东西，
+        // 等 8 秒静默期结束才开始，前面那几秒就等于整屏占位图。
+        // 这里片单一落地就叫醒，它自己等首屏画完（1.2 秒）再算，算的是**只查表**用的表。
+        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
+            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+        XxxClub.shared.warmBorrow(borrowSnap)
+
         if Self.inLaunchQuiet {
             queueHeavyAfterLaunch(merged, sameContent: sameContent)
         } else {
@@ -620,43 +643,64 @@ final class AppStore: ObservableObject {
 
     /// 整库批活。静默期过了以后跑，或者（非启动时）推一帧再跑。
     private func runHeavy(_ merged: [VideoItem], sameContent: Bool) {
-        // 欧美那几格（115 卡）的封面要去片墙借：先在后台把这一圈算进记忆化，
-        // 用户滚到哪张都是查表，而不是滚一下卡一下。
-        // warmBorrow 内部按 6ms 一片让出主线程，不会把手指堵住。
-        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
-            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
-        XxxClub.shared.warmBorrow(borrowSnap)
-
-        // 下面这些全是整库遍历（几千条对官网总账、六道封面队列一起开）：
-        // 再推到下一帧，让刚画出来的首屏先把手势接住。
+        // 下面这些全是整库遍历（几千条对官网总账、六道封面队列一起开）。
+        //
+        // 4.328/377：以前这几步在一个 DispatchQueue.main.async 里一口气串完，
+        // 静默期一结束就把主线程又按住好几秒（用户感觉是「刚能动一下又死了」）。
+        // 现在一步一步分开跑，每步之间让出 80ms，手指随时接得住。
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.resolvePackCoverOwners(merged)
+            self.runHeavySteps(merged, sameContent: sameContent, at: 0)
+        }
+    }
 
+    /// 整库批活的第 `i` 步。每步跑完歇 80ms 再下一步，不一口气按住主线程。
+    private func runHeavySteps(_ merged: [VideoItem], sameContent: Bool, at i: Int) {
+        switch i {
+        case 0:
+            NVTrace.step("整库批活·合集官图归属")
+            resolvePackCoverOwners(merged)
+        case 1:
             // 日本区官图换代（横版 → 官方竖版大图）必须**每次都过一下**：
             // 它自带世代号，第 4 代只跑一次，之后是空转。
             // 放在 `sameContent` 判断之后是不行的 —— 装上新版打开时片单跟上次
             // 一模一样，一进门就 return，换代永远不会触发，用户看到的还是老横图。
+            NVTrace.step("整库批活·日本区官图换代")
             CoverStore.shared.refreshVendorPosters(merged)
+        case 2:
             // 上次没换完的（中途退出、或者片单是分几次到的）：接着换
+            NVTrace.step("整库批活·官图续换")
             CoverStore.shared.resumePortrait(merged)
-
+        case 3:
             // 片单实际没变就别再来一遍：清封面地址缓存、八千条重新排队补图、
             // 走一遍周更/占位图体检——这几步以前每次刷新都会跑，
             // 启动那几秒里 refreshCloud 会被连着调三四次，等于白烧三四遍 CPU。
-            guard !sameContent else { return }
-
-            // 没封面的那些（115 库整批生来是空的、本地没抽到帧）自动排进后台补图队列，
-            // 一串一串慢慢来，不挡你看片；顺带走一遍每日 / 每周的更新节奏
-            self.coverURLCache.removeAll(keepingCapacity: true)
-            self.coverURLNil.removeAll(keepingCapacity: true)
+            guard !sameContent else { NVTrace.step(""); return }
+            NVTrace.step("整库批活·补图排队")
+            coverURLCache.removeAll(keepingCapacity: true)
+            coverURLNil.removeAll(keepingCapacity: true)
             CoverStore.shared.claimAll(merged)
+        case 4:
+            guard !sameContent else { NVTrace.step(""); return }
+            NVTrace.step("整库批活·周更体检")
             CoverStore.shared.sweepIfNeeded(merged)
+        case 5:
             // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
             // 卡片上就永远是黑的/糊的
+            guard !sameContent else { NVTrace.step(""); return }
+            NVTrace.step("整库批活·官网海报换代")
             CoverStore.shared.refreshOfficialPosters(merged)
+        case 6:
             // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
+            guard !sameContent else { NVTrace.step(""); return }
+            NVTrace.step("整库批活·占位图清理")
             CoverStore.shared.purgeBlanksIfNeeded()
+        default:
+            NVTrace.step("")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.runHeavySteps(merged, sameContent: sameContent, at: i + 1)
         }
     }
 
@@ -1105,6 +1149,8 @@ final class AppStore: ObservableObject {
     private var coverURLNil: Set<String> = []
     private var coverURLRev = -1
     private var coverURLBase = ""
+    /// 上次算封面地址时片墙预热到了第几轮（见 XxxClub.borrowRev）。
+    private var coverURLBorrowRev = -1
 
     /// 站上片单里「pickcode → 封面路径」的索引。
     ///
@@ -1190,6 +1236,15 @@ final class AppStore: ObservableObject {
             coverURLRev = rev
             coverURLBase = base
         }
+        // 片墙预热又补上一批封面了：把「确定没封面」那批重新问一遍。
+        // 不这么做的话，首屏先把 nil 缓存下来，等预热算出图来卡片也不会变
+        // —— 用户看到的就是「一堆卡永远占位图」。
+        // 只清「没命中」表，命中表保留；重算时借封面已经是查表，一次几微秒。
+        let brev = XxxClub.shared.borrowRev
+        if brev != coverURLBorrowRev {
+            coverURLBorrowRev = brev
+            coverURLNil.removeAll(keepingCapacity: true)
+        }
         let key = thumb ? "s|" + item.id : item.id
         if let hit = coverURLCache[key] { return hit }
         if coverURLNil.contains(key) { return nil }
@@ -1269,12 +1324,15 @@ final class AppStore: ObservableObject {
         }
         // 硬口径借不到（那两格装的多是 2015~2020 的老片，片墙上是这两年的新片，
         // 厂牌 + 日期全对上几乎不可能）就退一步：只按片名借。
-        // `cover(...)` 那套要「至少撞上三个词、相似度过线」才给，宁缺勿错。
+        // `coverIfCached` 那套要「至少撞上三个词、相似度过线」才给，宁缺勿错。
+        //
+        // 注意这里必须是 `coverIfCached`（只查表）：`cover` 是模糊搜索，单片约 26ms，
+        // 一屏一百多张就是几秒主线程 —— 4.328/377 之前「进去就卡死」就是它。
         if (item.tags.contains(VideoItem.eutvbPackTag) || item.tags.contains(VideoItem.kakaTag)
             || item.tags.contains(VideoItem.packTag)),
-           let raw = XxxClub.shared.cover(title: item.title,
-                                          studio: item.studio,
-                                          date: item.date),
+           let raw = XxxClub.shared.coverIfCached(title: item.title,
+                                                  studio: item.studio,
+                                                  date: item.date),
            raw.lowercased().hasPrefix("http"),
            let u = URL(string: raw) {
             return CoverMirror.mapIfNeeded(u, thumb: thumb)
@@ -1325,10 +1383,14 @@ final class AppStore: ObservableObject {
     }
 
     /// 去 XXXClub 片墙上借同一部片的封面（只认外链原图，别的形态当作没借到）
+    ///
+    /// 4.328/377：改走 `coverIfCached`——卡片渲染时只能查表。
+    /// 以前这里是模糊搜索，一屏 132 张 115 卡就卡 3.5 秒（自检实测）。
+    /// 真正的搜索交给预热（`warmBorrow`），算完发进度号，卡片自己换图。
     private static func xxxClubCover(_ item: VideoItem) -> URL? {
-        guard let raw = XxxClub.shared.cover(title: item.title,
-                                             studio: item.studio,
-                                             date: item.date),
+        guard let raw = XxxClub.shared.coverIfCached(title: item.title,
+                                                    studio: item.studio,
+                                                    date: item.date),
               raw.lowercased().hasPrefix("http"),
               let u = URL(string: raw) else { return nil }
         return u
@@ -1340,8 +1402,14 @@ final class AppStore: ObservableObject {
     var coverBorrowSummary: String {
         var hit = 0
         var miss = 0
+        // 这一条是用户主动点开才跑的统计，不在渲染路径上，所以照旧走真实搜索
+        // （`coverIfCached` 只反映预热跑到哪儿，会统计成「借到 0 张」，误导）。
         for it in items where Self.wantsXxxClubCover(it) {
-            if Self.xxxClubCover(it) != nil { hit += 1 } else { miss += 1 }
+            if XxxClub.shared.cover(title: it.title, studio: it.studio, date: it.date) != nil {
+                hit += 1
+            } else {
+                miss += 1
+            }
         }
         guard hit + miss > 0 else { return "库里没有欧美片" }
         return "借到 \(hit) 张 · 没借到 \(miss) 张"
@@ -1428,6 +1496,7 @@ final class AppStore: ObservableObject {
     }
 
     func filtered() -> [VideoItem] {
+        NVTrace.step("列表·取缓存")
         let sig = filterSignature()
         if !filterDirty {
             if let hit = filterCacheDict[sig] {
@@ -1690,9 +1759,11 @@ final class AppStore: ObservableObject {
     private func dedupe(_ list: [VideoItem]) -> [VideoItem] {
         // 分段计时留在这儿：去重是整个切区里最贵的一步，但它里外两套规则
         // （按番号认同一部 / 欧美片按片名认同一部），慢的时候得知道是哪一套。
+        NVTrace.step("列表·去重·身份")
         let t0 = CFAbsoluteTimeGetCurrent()
         let byIdentity = dedupeByIdentity(list)
         NVPerf.add("去重·身份", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        NVTrace.step("列表·去重·欧美")
         let t1 = CFAbsoluteTimeGetCurrent()
         let out = dedupeWestern(byIdentity)
         NVPerf.add("去重·欧美", (CFAbsoluteTimeGetCurrent() - t1) * 1000)
@@ -1701,12 +1772,23 @@ final class AppStore: ObservableObject {
 
     private func dedupeByIdentity(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        // 4.328/377：冷启动降级。
+        //
+        // `identityKey` 要「认番号 + 规范化片名」，一条不便宜；三千条一次性算
+        // 就是自检里那条「去重·身份 2448ms」。而这段是**压在主线程上**的
+        // —— 「进去就点不动」有一半是它。
+        //
+        // 预热（VideoItem.warmFactsInBackground）会把 identity 全算好塞进缓存，
+        // 但它得跑一两秒。这中间先用便宜钥匙（番号；没番号就按 id 各自保留）
+        // 去重：同番号的多版本当场就并掉了，只有「欧美无番号同片」会暂时多几张，
+        // 预热一完成立刻重算一次完整版（那时全是查缓存，几十毫秒）。
+        let cold = !VideoItem.factsWarmed && list.count > 1200
         var out: [VideoItem] = []
         out.reserveCapacity(list.count)
         var pos: [String: Int] = [:]
         pos.reserveCapacity(list.count)
         for it in list {
-            let k = it.identityKey
+            let k = cold ? Self.cheapDedupeKey(it) : it.identityKey
             if k.isEmpty {
                 out.append(it)
                 continue
@@ -1719,6 +1801,13 @@ final class AppStore: ObservableObject {
             }
         }
         return out
+    }
+
+    /// 冷启动用的便宜去重钥匙：只用现成字段，不做任何解析。
+    private static func cheapDedupeKey(_ it: VideoItem) -> String {
+        let c = it.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty { return "c|" + JavCode.matchKey(c) }
+        return "i|" + it.id
     }
 
     /// 欧美片没有番号，同一部片 4K、1080P 各占一张卡（片名写法还不一样，
@@ -2462,4 +2551,8 @@ extension Notification.Name {
     /// 主库（片单 + 115 库 + 周更 + 本地）重算完了。
     /// XXXClub 片墙靠它知道「哪部片已经在本地下好了」，从而把对应卡片撤下来。
     static let nvLibraryChanged = Notification.Name("nv.library.changed")
+
+    /// 每条的 facts（身份 / 4K / 中字）预热完了。
+    /// 冷启动时去重先用便宜钥匙顶上，收到这条就换成完整版。
+    static let nvWarmDone = Notification.Name("nv.warm.done")
 }

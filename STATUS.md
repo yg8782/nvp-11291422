@@ -1352,3 +1352,105 @@ thread 0（main）triggered；栈顶 47 帧全是 swift::Demangle::TypeDecoder::
 - 索菲娅「候选 0」到底断在「认不出人」还是「片不在主片单里」
 - 本地导入「点打开没反应」：兜底提示和留痕（`import-picked` / `import-picker-silent`）都在，
   要用户复现一次、把诊断日志发回来才能定位 —— 我这边没有真机
+
+---
+
+## 2026-11-26 23:11 卡死报告（真机 .ips）分析 —— 用户发来的 NightVault-2026-11-26-231147.ips
+
+用户当时装的是 374（4.325.0，22:50 出包）；376 是 23:31 才出的，**这份报告不覆盖 376**。
+
+### 报告本身的事实（bug_type 509）
+- 类型：`scene-update watchdog transgression`，系统看门狗给的 10.00 秒额度用光 → 直接杀掉。
+  **不是崩溃（无 crash signal / 无异常栈），所以也没有可符号化的崩溃栈。**
+- `ProcessVisibility: Background` / `ProcessState: Running` / `WatchdogEvent: scene-update`
+  → 被砍的时机是「App 被切到后台」那一下：按 home 想退出来时，后台切换回调 10 秒没跑起来。
+  说明界面在你按之前就已经卡住了 —— 和「打开就点不动」一致。
+- CPU：`Elapsed total CPU time 12.200s (user)`，`Elapsed application CPU time 0.878s`；
+  `userTimeTask = 16.22s`，其中 **主线程 userTime = 10.36s**、**com.apple.root.utility-qos 线程 = 4.96s**。
+  → 主线程是「在烧 CPU」而不是「在等锁」，**这就是主线程被同步活按住**，不是死锁、不是等网络。
+- 内存：resident 63.5MB，`memoryPressure: false`，`pagesWanted/pagesReclaimed = 0`
+  → **不是内存不够被 jetsam 收掉的**，彻底排除内存这条线。
+- 进程只有 5 个线程，`suspendCount = 1`（被挂起中）。主线程与那个 utility 线程的栈**落在同一段
+  App 代码里**（同一串 frame，只有中段分岔）→ 同一套重活被主线程和一个后台队列同时跑，
+  说明批活没有真正离开主线程（有同步回主线程 / 共用串行队列）。
+- 设备 iPad7,2（iPad Pro 10.5 · A10X）· iOS 16.5.1（20F75）。
+
+### 不能拿这份报告做的事
+- **指不出函数名**：iOS 卡死报告是 stackshot，天生不带符号，包本身也是 strip 的（`nm` 无符号表，
+  也没有 dSYM）。所以只能说"形状"，不能说"卡在哪个函数"。
+- 要看函数级 / 步骤级证据，只能靠 376 起的 `夜匣-诊断日志.txt`
+  （文件 App → 我的 iPad → 夜匣），里面有 `main-hang Ns · 卡在 xxx` 和 boot-* 各步。
+
+### 结论
+报告证实 376 修的这条线是对的（主线程被整库批活按住、且后台队列也在跑同一套），
+但没有出现新线索指向别的原因；下一步只看 376 在真机上的表现 + 那份 txt。
+
+## 2026-11-26 深夜 · 收藏清单第二版对账（用户发来 nv-favorites.json，带卡片快照）
+
+这版 json 比上次那份 txt 多了卡片字段（label/title/cover/tags/size），对账精度高一个档次。
+
+核对结果（38 条，对照 home-data.json 3827 条）：
+- 27 条健康：24 条库内片名一致 + 2 条 msv-DLDSS-500/504 可按番号接回 115 同名文件 + 1 条 xc: 本地已下载卡片走外链封面（cdn.tushy.com 实测 200）。
+  27 条的封面全部在自家图床 /eu/ 下真实存在（逐文件核过），不是图床问题。
+- 11 条封面为空，且这 11 条与「片库对不上」的 11 条完全重合：
+  A. 5 条「欧美TVB·中文合集」（d0ink5th / ayjq078z / d0intqpp / ctzlekjf / ayjnu69b）：
+     卡片带 size → 当时扫到过文件；但 home-data.json 里「中文合集」目录 0 条，
+     所以**不能判定 115 上已删**，更可能是该目录没进这份库。其中 d0ink5th 与已收藏的 a2jvv0r3 同片（重复）。
+  B. 4 条 Deeper（a2wl814n / a2wl866n / bb9onqt0 / a2wl81hd）：Deeper 库内 181 条、a2wl 批 26 条，独缺这 4 条 → 疑删除/改名。
+     ⚠️ 库里同日期 rickysroom 条目是同天上映的另一部片，**禁止按日期回接**。
+  C. 2 条：bfw85ivi（WANZ-988 LTX；LTX 目录在扫、WANZ-265 在库）+ al13oate（Vixen 2019.05.04 Addie Andrews，0 命中）。
+- 元数据 bug：evfzbgu5a0mgozs1b（title 只剩「Dldss」）与 evfzqa5lrnuxbzs1b（dldss-554 4K）label 都错成 "Melissa Stratton"，实为 LTX 破解 DLDSS 系列。
+- 疑似重复：evfz 两条（22.9GB vs 19.8GB 4k Restored），留 4K 那条。
+
+377 计划（用户确认后做）：收藏按番号自愈接回 + 空封面标灰可隐藏 + 收藏页体检报告。
+交付：output/收藏对账.txt（第二版）。
+
+## 4.328.0 / 377（2026-11-26 深夜）—— 376 真机仍「进去就卡死」，按主线程被按住再开三刀
+
+用户装 376（4.327.0）后反馈：**进去就卡死**，与 374 表现一致。
+376 的「启动静默期 8 秒」没有救到，复盘后确认它甚至把最贵的一步推到了更糟的位置。
+
+### 复盘：376 的静默期为什么反而更重
+376 把 `XxxClub.warmBorrow`（115 卡去片墙借封面的预热）推到静默期之后（8 秒）。
+但**首屏卡片 1 秒内就要图**，等 8 秒 = 那一屏一百多张卡全部在渲染时**现算模糊搜索**
+（自检实测：Melissa 那格 132 张卡、卡 3.5 秒，单片约 26ms）。
+也就是说：预热被推迟 → 缓存空 → 渲染路径上现算 → 主线程被按住 ≈4 秒。
+**「进去就点不动」等于一点没修，还比原来更集中。**
+
+### 这一版三刀
+
+1. **渲染路径上禁止任何搜索**（`XxxClub.coverIfCached`）
+   - 新增「只查表」版本：命中就是一次字典查找（微秒级），没命中返回 nil，卡片先画兜底/占位
+   - `AppStore.computeCoverURLRaw` 两处借封面全改成 `coverIfCached`
+   - 设置页那条 `coverBorrowSummary` 仍然走真实搜索（用户主动点才有，不在渲染路径上）
+   - 真正的搜索交给预热：`warmBorrow` 改成「只等首屏画完（1.2 秒）」就开始，每片 6ms 一片，
+     每 200ms 发一次 `borrowRev`，卡片自己从占位图换成真图
+   - `AppStore.coverURL` 监听 `borrowRev`：变了就清「确定没封面」那张表（命中表保留，重算只是查表）
+   - 预热加指纹：启动时 `applyMerged` 连调几次不会把上一轮取消重来
+
+2. **冷启动去重降级**（`AppStore.dedupeByIdentity`）
+   - `identityKey` 要认番号 + 规范化片名，三千条一次性算 = 自检里「去重·身份 2448ms」，**压在主线程上**
+   - 现在：`VideoItem.factsWarmed == false` 且列表 > 1200 条时，先用便宜钥匙（只看番号，没番号按 id）
+     —— 同番号多版本当场并掉，只有「欧美无番号同片」会暂时多几张
+   - 预热完成发 `.nvWarmDone`，AppStore 收到后 `filterDirty = true` 重算完整版（那时全是查缓存，几十毫秒）
+
+3. **整库批活拆步**（`AppStore.runHeavySteps`）
+   - 以前 `resolvePackCoverOwners` / `refreshVendorPosters` / `resumePortrait` / `claimAll` /
+     `sweepIfNeeded` / `refreshOfficialPosters` / `purgeBlanksIfNeeded` 在一个 `main.async` 里串完
+     —— 静默期一结束又把主线程按住好几秒（「刚能动一下又死了」）
+   - 现在一步一步分开，每步之间 80ms，手指随时接得住
+
+4. **预热守卫改分级**（`VideoItem.warmFactsInBackground`）
+   - 原来 `guard VixenGroupCatalog.shared.ready else { return }`：总账没就绪就直接放弃，
+     于是 `warmFinished` 永远 false，主屏每张卡都走单区兜底、去重每次现算 —— 一直卡着还看不出原因
+   - 现在 facts（去重用的身份）照算，只是专区位图等总账就绪再算；新增 `factsWarmed` 跟 `warmFinished` 分开
+
+5. **诊断粒度加细**（`NVTrace.step`）
+   - 新增只写内存、不落盘的步骤标记（一次加锁）
+   - 卡住时看门狗写出来的就是它：`main-hang Ns · 卡在 列表·去重·身份` / `整库批活·官网海报换代`
+   - 已插点：列表取缓存 / 去重·身份 / 去重·欧美 / 整库批活各步
+   - 目的：下一次的 `夜匣-诊断日志.txt` 能直接指到哪一段，不用再猜
+
+### 还没验的
+- 本机无 Xcode / 真机，377 只过了本地静态检查（116 文件 0 语法问题）+ 云端编译
+- 377 装上到底能不能点动，只有用户真机能给答案

@@ -169,6 +169,11 @@ struct VideoItem: Identifiable, Hashable {
     private static var maskCache: [String: UInt64] = [:]
     /// 预热跑完了没有。自检要等它，不然量到的是冷缓存。
     private(set) static var warmFinished = false
+    /// 每条的 facts（身份 / 4K / 中字）算完没有。
+    ///
+    /// 跟 `warmFinished` 分开（4.328/377）：facts 不依赖官网总账，总账没就绪也能先算；
+    /// 去重只要能读 facts 就能走完整版，不用跟着总账一起等。
+    private(set) static var factsWarmed = false
 
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
     func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
@@ -272,17 +277,23 @@ struct VideoItem: Identifiable, Hashable {
         guard !list.isEmpty else { return }
         let token = nextWarmToken()
         Self.warmFinished = false
+        Self.factsWarmed = false
         DispatchQueue.global(qos: .utility).async {
-            guard VixenGroupCatalog.shared.ready else { return }
+            // 总账没就绪就不再整段放弃（4.328/377）：以前这里直接 return，
+            // 于是 warmFinished 永远是 false，主屏每张卡都走单区兜底、去重每次都现算身份
+            // —— 整台机器一直卡着，还看不出原因。
+            // 现在：facts（去重用的身份）照算，专区位图等总账就绪了再算。
+            let catalogReady = VixenGroupCatalog.shared.ready
             let chunk = 240
             var i = 0
             while i < list.count {
                 if !Self.warmIsCurrent(token) { return }
                 let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
-                part.reserveCapacity(end - i)
+                if catalogReady { part.reserveCapacity(end - i) }
                 for it in list[i..<end] {
                     _ = it.facts
+                    guard catalogReady else { continue }
                     _ = it.studio
                     _ = it.strictStudio
                     var m: UInt64 = 0
@@ -290,6 +301,11 @@ struct VideoItem: Identifiable, Hashable {
                         if c.matches(it, favorites: []) { m |= c.bit }
                     }
                     part[it.id] = m
+                }
+                if !catalogReady {
+                    i = end
+                    if i < list.count { Thread.sleep(forTimeInterval: 0.006) }
+                    continue
                 }
                 let stillCurrent: Bool = {
                     Self.maskLock.lock(); defer { Self.maskLock.unlock() }
@@ -302,7 +318,14 @@ struct VideoItem: Identifiable, Hashable {
                 i = end
                 if i < list.count { Thread.sleep(forTimeInterval: 0.006) }
             }
-            if Self.warmIsCurrent(token) { Self.warmFinished = true }
+            guard Self.warmIsCurrent(token) else { return }
+            Self.factsWarmed = true
+            if catalogReady { Self.warmFinished = true }
+            // 去重那个降级版本（AppStore.dedupeByIdentity 冷启动用便宜钥匙）
+            // 靠这条信号换成完整版；此刻 identity 全在缓存里，重算只有几十毫秒。
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .nvWarmDone, object: nil)
+            }
         }
     }
 

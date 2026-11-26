@@ -1173,7 +1173,34 @@ final class XxxClub: ObservableObject {
         return found
     }
 
+    /// 预热进度号：每补上一批封面就 +1。
+    /// 外面（AppStore）拿它当信号，把「这张卡确定没封面」的缓存作废一次，
+    /// 卡片才会自己从占位图换成刚补上来的图。
+    private(set) var borrowRev = 0
+
+    /// 只查表、**绝不现算**的借封面。
+    ///
+    /// 卡片渲染走这条：命中就是一次字典查找（微秒级），没命中直接返回 nil，
+    /// 卡片先画别的兜底 / 占位，等预热补上再换。
+    ///
+    /// 為什麼要拆开（4.328/377）：376 把预热推迟到启动静默期之后，结果首屏那
+    /// 一百多张 115 卡全在渲染时现搜片墙 —— 实测单片约 26ms，一屏就是近 4 秒
+    /// 主线程，「进去就点不动」一点没救到，反而更重。
+    /// **渲染路径上不许出现任何搜索。**
+    func coverIfCached(title: String, studio: String, date: String) -> String? {
+        if coverIndex.isEmpty && coverNameIndex.isEmpty && coverPool.isEmpty { return nil }
+        let mk = memoKey(title, studio, date)
+        coverMemoLock.lock()
+        let memo = coverMemo[mk]
+        coverMemoLock.unlock()
+        if let memo { return memo.isEmpty ? nil : memo }
+        return nil
+    }
+
     private var borrowWarmTask: Task<Void, Never>?
+    /// 上次交给预热的那份快照的指纹。启动时 applyMerged 会被连调好几次，
+    /// 内容一样就别把上一轮取消重来（等于白算，图一直补不上）。
+    private var lastBorrowSig = ""
 
     /// 后台（主线程上小口小口地）把「115 卡片去片墙借封面」这一圈先跑掉。
     ///
@@ -1187,23 +1214,43 @@ final class XxxClub: ObservableObject {
     ///  12 张够堵上几百毫秒——用户手指按下去没反应就是这么来的。）
     /// 另外启动静默期内直接推后：刚打开那几秒先让界面活着。
     func warmBorrow(_ snapshot: [(title: String, studio: String, date: String)]) {
-        borrowWarmTask?.cancel()
         guard !snapshot.isEmpty else { return }
+        let sig = "\(snapshot.count)|\(snapshot.first?.title ?? "")|\(snapshot.last?.title ?? "")"
+        if sig == lastBorrowSig, borrowWarmTask != nil { return }
+        lastBorrowSig = sig
+        borrowWarmTask?.cancel()
         borrowWarmTask = Task { @MainActor in
-            if AppStore.inLaunchQuiet {
-                let wait = max(0.3, AppStore.launchQuietSeconds - AppStore.launchAge)
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            }
+            // 4.328/377：以前这里等满 8 秒「启动静默期」才动手。
+            // 可首屏卡片一秒内就要图，等 8 秒等于让那一屏全部现算（≈4 秒主线程）
+            // —— 这就是「装上新版反而更卡」的来历。现在只等首屏画完（1.2 秒）就开始，
+            // 每算完一批就发一次进度号，卡片自己换图，手指全程不被堵。
+            let wait = max(0.25, 1.2 - AppStore.launchAge)
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             var sliceStart = CFAbsoluteTimeGetCurrent()
+            var lastPing = sliceStart
+            var computed = 0
             for one in snapshot {
                 if Task.isCancelled { return }
+                let mk = memoKey(one.title, one.studio, one.date)
+                coverMemoLock.lock()
+                let known = coverMemo[mk] != nil
+                coverMemoLock.unlock()
+                if known { continue }
                 _ = cover(title: one.title, studio: one.studio, date: one.date)
-                if CFAbsoluteTimeGetCurrent() - sliceStart > 0.006 {
+                computed += 1
+                let now = CFAbsoluteTimeGetCurrent()
+                // 200ms 一次：太密会让整屏反复重算封面地址，太疏用户就盯着占位图
+                if now - lastPing > 0.2 {
+                    lastPing = now
+                    borrowRev &+= 1
+                }
+                if now - sliceStart > 0.006 {
                     await Task.yield()
                     try? await Task.sleep(nanoseconds: 8_000_000)
                     sliceStart = CFAbsoluteTimeGetCurrent()
                 }
             }
+            if computed > 0 { borrowRev &+= 1 }
         }
     }
 
@@ -1211,6 +1258,7 @@ final class XxxClub: ObservableObject {
     private func dropCoverMemo() {
         // 正在跑的预热算的是旧片墙：一并取消，别把旧结果又写回新表。
         borrowWarmTask?.cancel()
+        lastBorrowSig = ""
         coverMemoLock.lock()
         coverMemo.removeAll(keepingCapacity: true)
         coverMemoLock.unlock()

@@ -292,6 +292,17 @@ enum NVTrace {
         nvCrashLock.lock(); nvCrashLastStep = s; nvCrashLock.unlock()
     }
 
+    /// 只更新「现在正在干什么」，**不落盘**。
+    ///
+    /// 主线程真被按住的时候，看门狗写出来的那一行 `main-hang Ns · 卡在 xxx`
+    /// 取的就是这里的值。以前只有 `mark`（要 fsync，不能每步都调），
+    /// 于是卡住时只能看到「卡在启动」——4.328/377 之后关键路径上都插了这个，
+    /// 下次的日志能直接指到「列表·去重」「整库批活·官网海报」这种粒度。
+    /// 代价只有一次加锁，主线程随便调。
+    static func step(_ s: String) {
+        setLastStep(s)
+    }
+
     /// 启动时调一次。主线程每 0.25 秒回一次拍；
     /// 独立线程盯着这个拍子，超过 1.5 秒没回就写一笔（它不在主线程上，主线程死着也写得动）。
     static func startWatch() {
