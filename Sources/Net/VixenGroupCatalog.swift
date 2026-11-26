@@ -96,6 +96,17 @@ final class VixenGroupCatalog {
     private var loading = false
 
     private init() {
+        // 1.3MB / 3910 场的 JSON 解析 + 建索引要 400ms 左右。
+        // 以前全压在 init 里，而 `shared` 是主线程第一次认厂牌时碰到的 ——
+        // 模拟器实测：启动 0.5 秒那一下主线程被按了 400ms，就是它。
+        // 现在解析挪到后台，界面先出来；装好了发 readyNote，
+        // 主屏 / 片墙本来就在听这条通知，会自己重算一遍。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.bootstrap()
+        }
+    }
+
+    private func bootstrap() {
         // ① 包里自带那份（`Resources/vixen-group.json`）—— 永远都在。
         //    用户的要求：官网的数据、封面、发片日期全部写进客户端，
         //    这样以后忘了跑脚本、或者服务器那份地址换了，客户端照样认得这八个系列。
@@ -109,6 +120,8 @@ final class VixenGroupCatalog {
         if let (scenes, upd) = Self.loadCache(), upd > updated {
             install(scenes, updated: upd, source: "联网更新")
         }
+        guard ready else { return }
+        NotificationCenter.default.post(name: Self.readyNote, object: nil)
     }
 
     // MARK: - 落盘

@@ -306,33 +306,50 @@ final class XxxClub: ObservableObject {
     /// 于是它进不了系列片区 —— 这正是用户要的：宁可少一部，别串系列。
     func applyVixenGroupCatalog() {
         guard VixenGroupCatalog.shared.ready else { return }
-        var changed = false
-        for i in records.indices {
-            let r = records[i]
-            if let s = r.series, !s.isEmpty, let id = r.vg, !id.isEmpty {
-                guard let scene = VixenGroupCatalog.shared.scene(id: id) else { continue }
-                if !scene.date.isEmpty, records[i].date != scene.date {
-                    records[i].date = scene.date; changed = true
+        // 这一段要在四千多条记录上逐条对官网（对不上的还要按片名比一轮）。
+        // 以前它在主线程跑：总账一就绪、或者一进 XXXClub，界面就被按住几秒 ——
+        // 「在线区卡得久、划都划不动」有它一大半。现在整段挪后台，
+        // 算完再回主线程一次性落地（落地会顺带重建片墙和封面索引）。
+        let snapshot = records
+        let head = snapshot.first?.infohash ?? ""
+        let tail = snapshot.last?.infohash ?? ""
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var out = snapshot
+            var changed = false
+            for i in out.indices {
+                let r = out[i]
+                if let s = r.series, !s.isEmpty, let id = r.vg, !id.isEmpty {
+                    guard let scene = VixenGroupCatalog.shared.scene(id: id) else { continue }
+                    if !scene.date.isEmpty, out[i].date != scene.date {
+                        out[i].date = scene.date; changed = true
+                    }
+                    if !scene.displayCover.isEmpty, out[i].cover != scene.displayCover {
+                        if out[i].sitePoster == nil { out[i].sitePoster = out[i].cover }
+                        out[i].cover = scene.displayCover; changed = true
+                    }
+                    continue
                 }
-                if !scene.displayCover.isEmpty, records[i].cover != scene.displayCover {
-                    if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
-                    records[i].cover = scene.displayCover; changed = true
-                }
-                continue
+                guard let scene = VixenGroupCatalog.shared.match(title: r.title) else { continue }
+                out[i].series = scene.series
+                out[i].vg = scene.id
+                out[i].vgTitle = scene.title
+                if out[i].sitePoster == nil { out[i].sitePoster = out[i].cover }
+                if !scene.displayCover.isEmpty { out[i].cover = scene.displayCover }
+                if !scene.date.isEmpty { out[i].date = scene.date }
+                changed = true
             }
-            guard let scene = VixenGroupCatalog.shared.match(title: r.title) else { continue }
-            records[i].series = scene.series
-            records[i].vg = scene.id
-            records[i].vgTitle = scene.title
-            if records[i].sitePoster == nil { records[i].sitePoster = records[i].cover }
-            if !scene.displayCover.isEmpty { records[i].cover = scene.displayCover }
-            if !scene.date.isEmpty { records[i].date = scene.date }
-            changed = true
-        }
-        if changed {
-            // 封面可能整批换成了官网那张：借图索引要重建，不然别的区还借到旧图
-            coverIndexStamp = ""
-            save()
+            guard changed else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // 后台算的时候片单被换过（刷新了索引 / 用户动了状态）：这次结果作废
+                guard self.records.count == snapshot.count,
+                      self.records.first?.infohash == head,
+                      self.records.last?.infohash == tail else { return }
+                self.records = out
+                // 封面可能整批换成了官网那张：借图索引要重建，不然别的区还借到旧图
+                self.coverIndexStamp = ""
+                self.save()
+            }
         }
     }
 
@@ -800,7 +817,10 @@ final class XxxClub: ObservableObject {
     private var newScenesStamp = ""
 
     private func computeOfficialNewScenes(today: String) -> [VGScene] {
-        guard !records.isEmpty else { return [] }
+        // 这里以前有一句 `guard !records.isEmpty else { return [] }`：
+        // 片墙索引没拿到 / 还在加载时，这一排「官网今天发的」直接是空的。
+        // 用户说的「8 大系列今天出的新片没出现在卡片中」有一半是它 ——
+        // 官网总账是包里自带的，根本不需要等片墙索引。现在记录为空也照常算。
         // 墙上已经有的：官网场景 id 优先；没有 id 的老记录按「系列 + 发片日期」认
         var have = Set<String>()
         for r in records {

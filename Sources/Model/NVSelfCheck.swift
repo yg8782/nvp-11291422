@@ -113,7 +113,17 @@ final class NVSelfCheck: ObservableObject {
             case .xxxclub:
                 pageNote = "片墙 \(XxxClub.shared.records.count) 条"
             case .sophia:
-                pageNote = "去重后 \(list.count) 部"
+                // 候选 / 去重后一起报：单看去重后的数字，分不出「库里就没有」
+                // 和「去重把片子并错了」这两种情况（用户报的就是后者）。
+                let cand = store.items.filter { SophiaVault.isSophia($0) && $0.source == "115" }
+                pageNote = "候选 \(cand.count) → 去重后 \(list.count) 部"
+                if cand.count != list.count {
+                    var groups: [String: Int] = [:]
+                    for it in cand { groups[SophiaVault.dedupKey(it), default: 0] += 1 }
+                    let top = groups.sorted { $0.value > $1.value }.prefix(4)
+                        .map { "\($0.value)×\($0.key.prefix(28))" }.joined(separator: " / ")
+                    sampleLines.append("Sophia 去重键（条数×键）：\(top)")
+                }
             case .ltxLadaPack:
                 pageNote = "合集 \(list.count) 条"
             case .eutvbPack:
