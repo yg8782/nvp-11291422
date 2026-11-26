@@ -153,12 +153,53 @@ struct VideoItem: Identifiable, Hashable {
     /// 会一路带着那个错厂牌进专区（实测 `ExploitedTeens 26 11 21` 就这么被当成 Deeper）。
     var studio: String { studioLookup(allowTags: true) }
 
+    // MARK: - 厂牌判定缓存
+    //
+    // studioLookup 要跑正则、还要问官网总账。主屏每切一个区就把整库过一遍，
+    // 两千多条 × 每次切区，这就是「点一下切换先僵半秒」的主因之一。
+    // 结果按「条目 id + 内容指纹」记住，内容真变了才重算。
+    private static let studioLock = NSLock()
+    private static var studioCache: [String: (stamp: Int, value: String)] = [:]
+
+    /// 内容指纹：影响判定结果的那几个字段变了，缓存就作废。
+    /// 官网总账「加载完了没有」也要算进去 —— 冷启动第一眼总账还没到手，
+    /// 这时严格口径会先给空串，不加这个的话空串会被一直缓存着。
+    private var studioStamp: Int {
+        var h = Hasher()
+        h.combine(title)
+        h.combine(fileName)
+        h.combine(code)
+        h.combine(label)
+        h.combine(seriesHint)
+        h.combine(vgHint)
+        h.combine(tags.count)
+        h.combine(VixenGroupCatalog.shared.ready)
+        return h.finalize()
+    }
+
     /// 只认片名 / 真文件名 / 番号，不看标签。
     /// 「只看 8 大厂」的专区用这个：那个区的门槛必须是片子自己说得清身份，
     /// 否则一条标签写错的杂牌片就能混进来。
     var strictStudio: String { studioLookup(allowTags: false) }
 
     private func studioLookup(allowTags: Bool) -> String {
+        let key = id + (allowTags ? "|a" : "|s")
+        let stamp = studioStamp
+        Self.studioLock.lock()
+        if let hit = Self.studioCache[key], hit.stamp == stamp {
+            Self.studioLock.unlock()
+            return hit.value
+        }
+        Self.studioLock.unlock()
+        let v = computeStudio(allowTags)
+        Self.studioLock.lock()
+        if Self.studioCache.count > 40_000 { Self.studioCache.removeAll(keepingCapacity: true) }
+        Self.studioCache[key] = (stamp, v)
+        Self.studioLock.unlock()
+        return v
+    }
+
+    private func computeStudio(_ allowTags: Bool) -> String {
         // ① 官网核过（Vixen Group 官方总账里真有这一场）：最硬，直接用它的系列名。
         //    这八个是**系列**不是厂商，一条片算不算这个系列，只有官网说得准。
         if let s = vixenScene?.series, !s.isEmpty { return s }

@@ -77,6 +77,7 @@ final class NVSelfCheck: ObservableObject {
             #if targetEnvironment(simulator)
             store.nvInjectSampleLibrary()
             #endif
+            NVPerf.reset()
             let t0 = CFAbsoluteTimeGetCurrent()
             store.category = cat
             let list = store.visibleList
@@ -113,8 +114,9 @@ final class NVSelfCheck: ObservableObject {
                           "coverURL": withURL,
                           "coverNil": nilURL,
                           "noCode": noCode,
+                          "perf": NVPerf.line,
                           "sample": samples])
-            lines.append("\(cat.title)：\(list.count) 条 · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)")
+            lines.append("\(cat.title)：\(list.count) 条 · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
             if !samples.isEmpty {
                 sampleLines.append("\(cat.title)（前 \(min(5, samples.count)) 张卡显示的番号）")
                 for one in samples.prefix(5) { sampleLines.append("    " + one) }
@@ -318,3 +320,36 @@ extension AppStore {
     }
 }
 #endif
+
+
+/// 分段计时：只给自检看，平时一行都不打印。
+/// 富余的地方在于它能把「切一个区 1.5 秒」拆成「筛 200ms / 排序 300ms / 去重 900ms」，
+/// 不用再猜是哪一步贵。
+enum NVPerf {
+    private static let lock = NSLock()
+    private static var acc: [String: Double] = [:]
+    private static var cnt: [String: Int] = [:]
+
+    static func add(_ k: String, _ ms: Double) {
+        lock.lock()
+        acc[k, default: 0] += ms
+        cnt[k, default: 0] += 1
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        acc.removeAll()
+        cnt.removeAll()
+        lock.unlock()
+    }
+
+    static var line: String {
+        lock.lock()
+        defer { lock.unlock() }
+        let top = acc.sorted { $0.value > $1.value }.prefix(6)
+        if top.isEmpty { return "" }
+        return top.map { "\($0.key) \(Int($0.value.rounded()))ms×\(cnt[$0.key] ?? 0)" }
+                  .joined(separator: " · ")
+    }
+}

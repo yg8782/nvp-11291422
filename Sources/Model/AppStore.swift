@@ -1367,6 +1367,15 @@ final class AppStore: ObservableObject {
     }
 
     private func computeFiltered() -> [VideoItem] {
+        // 分段计时（只给自检看）：切一个区到底贵在哪一步，别再靠猜
+        var tLast = CFAbsoluteTimeGetCurrent()
+        func mark(_ k: String) {
+            let now = CFAbsoluteTimeGetCurrent()
+            NVPerf.add(k, (now - tLast) * 1000)
+            tLast = now
+        }
+        defer { mark("其它") }
+
         // 本地片单 + MissAV 站内现搜出来的那批。
         // 现搜的条目不写进 items（那会污染缓存、统计和去重），只在这一条计算里合并：
         // 搜索时能出来、点开能播（它带着片源页路径，走的还是 missav 取流链）。
@@ -1400,6 +1409,7 @@ final class AppStore: ObservableObject {
             // 这里只保证「有多少部」这个数对得上。
             list = localItems.sorted { $0.date > $1.date }
         }
+        mark("分区筛选")
 
         // 移除名单：主屏各专区、新片榜、历史、收藏，连「站内现搜出来的那批」一起过一遍。
         // 以前只在 rebuild() 里过，而 missavHits 是算这一层时才并进 pool 的 ——
@@ -1465,6 +1475,8 @@ final class AppStore: ObservableObject {
                 list = list.filter { $0.actressAll.contains(actress) || $0.actress == actress }
             }
         }
+
+        mark("画质厂牌筛")
 
         // 卡卡欧美中文字幕：按发行/上架日期 新 → 旧，最新的顶在最左边
         if section == .home && category == .kakaSub {
@@ -1538,11 +1550,13 @@ final class AppStore: ObservableObject {
         // 「卡卡欧美中文字幕」例外：这一格就是 115 里那个文件夹的镜像，
         // 网盘里有几条就铺几张卡。以前这里照样按「厂牌 + 日期 + 词表」合并，
         // 44 条进来只剩 41 条 —— 扫盘、入库都对，卡在最后这一步。
+        mark("排序")
         if section == .home && category == .kakaSub {
             UserDefaults.standard.set(list.count, forKey: CloudLibrary.kakaShownKey)
         } else {
             list = dedupe(list)
         }
+        mark("去重")
 
         // MissAV 无码破解区：去重之后统一按发行日期 新 → 旧
         if section == .home && category == .missav {
