@@ -167,10 +167,17 @@ jobs:
           # 云端只报「应用没跑自检」，看不出是慢还是死。
           DATA2=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
           mkdir -p "$DATA2/Documents" 2>/dev/null || true
-          for i in $(seq 1 40); do
-            if [ -f "$DATA2/Documents/nv-selfcheck.json" ]; then
-              echo "报告已出现（第 ${i} 次检查，约 $((i*10)) 秒）"
+          for i in $(seq 1 45); do
+            # 注意：自检一开跑就会先落一份「进行中」的（"partial": true），
+            # 那不是跑完。要看它变成完整报告（不含 partial）才收，
+            # 否则会拿一份空报告去断言，误判成「所有专区都是 0 条」。
+            if [ -f "$DATA2/Documents/nv-selfcheck.json" ] \
+               && ! grep -q '"partial" *: *true' "$DATA2/Documents/nv-selfcheck.json"; then
+              echo "完整报告已出现（第 ${i} 次检查，约 $((i*10)) 秒）"
               break
+            fi
+            if [ -f "$DATA2/Documents/nv-selfcheck.json" ]; then
+              echo "第 $((i*10)) 秒：报告还在进行中（$(grep -o '"seconds" *: *[0-9]*' "$DATA2/Documents/nv-selfcheck.json" | tail -1)）"
             fi
             if [ $((i % 6)) -eq 0 ]; then
               xcrun simctl io "$UDID" screenshot "shot-wait-$i.png" || true
