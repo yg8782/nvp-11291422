@@ -142,6 +142,37 @@ enum NVTrace {
         return d.appendingPathComponent("nv-trace.log")
     }
 
+    /// 「文件」App 里能看到的那一份（Documents 根目录）。
+    ///
+    /// 为什么需要：真机上主线程被按死的时候，用户什么也拿不到——日志躺在沙盒
+    /// Caches 里，只有云端设备才取得到。用户在 iPad 上只能干看着「点不动」。
+    /// 现在卡住的那一刻，看门狗线程（不在主线程）会把这份日志复制到 Documents，
+    /// Info.plist 里也开了文件共享，用户到「文件 → 我的 iPad → 夜匣」就能拿到，
+    /// 直接发过来。不用再靠猜。
+    static var publicURL: URL? {
+        guard let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else { return nil }
+        return d.appendingPathComponent("夜匣-诊断日志.txt")
+    }
+
+    private static let mirrorLock = NSLock()
+    private static var lastMirror: Date = .distantPast
+
+    /// 把主日志镜像到 Documents。节流 5 秒，卡死时每隔几秒就有一份最新的。
+    static func mirrorToDocuments() {
+        mirrorLock.lock()
+        let now = Date()
+        guard now.timeIntervalSince(lastMirror) >= 5 else { mirrorLock.unlock(); return }
+        lastMirror = now
+        mirrorLock.unlock()
+
+        guard let src = fileURL, let dst = publicURL else { return }
+        guard let text = try? String(contentsOf: src, encoding: .utf8) else { return }
+        let head = "夜匣启动/卡顿诊断日志（自动镜像 · \(stamp.string(from: Date()))）\n"
+                 + "下面这些行就是主线程卡住时留下的，直接整份发回来即可。\n\n"
+        try? (head + text).write(to: dst, atomically: true, encoding: .utf8)
+    }
+
     // MARK: - 记一笔
 
     /// 记一笔。step 用短词，extra 放片名这种一眼能认出来的东西。
@@ -297,6 +328,9 @@ enum NVTrace {
                 }
                 if age >= 1.5 && age <= 20 {
                     let secs = Int(age)
+                    // 卡住了：赶紧把日志镜像到「文件」App 能看见的地方。
+                    // 这一步在这个独立线程上做，主线程死着也照做。
+                    mirrorToDocuments()
                     // 每多卡一秒记一笔，别把整个文件刷满
                     if secs > hangReported {
                         hangReported = secs
@@ -368,11 +402,18 @@ enum NVTrace {
         // 插一条分界线：下次报错时一眼看出哪些是这一轮留下的
         mark("launch", PlayGuard.slim ? "起播走省内存档" : "")
         startWatch()
+        // 正常启动 20 秒后也镜像一份到 Documents：
+        // 不卡的时候用户同样能到「文件 → 我的 iPad → 夜匣」把它取出来。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20) {
+            mirrorToDocuments()
+        }
     }
 
     /// 退到后台 / 正常收工时调。这一笔落下去，下次启动就不会误报异常。
     static func cleanExit() {
         UserDefaults.standard.set(false, forKey: K.alive)
+        // 走开之前留一份最新的在 Documents 里
+        DispatchQueue.global(qos: .utility).async { mirrorToDocuments() }
     }
 
     /// 文件里最近一条「崩溃现场」记录（crash-signal / crash-exception）。没有就是空。

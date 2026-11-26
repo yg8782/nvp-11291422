@@ -177,12 +177,19 @@ struct VideoItem: Identifiable, Hashable {
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
         if let mask { return mask & c.bit != 0 }
-        // 没预热到这一条（片单在预热之后又并进来一批：MissAV 现搜、115 刚扫完、片墙下完…）：
-        // 在这儿补算**一次全量位图**，顺手存回去。
+
+        // 预热还没跑完（刚启动、片单刚落地那一瞬）：**只算当前这一个区**就返回。
         //
-        // 以前这里只算当前这一个区、而且**不写回**——于是每条片每切一次区都要重跑
-        // 一遍 `matches()`（里面还要认厂牌、查官网总账），五千多条就是几百毫秒，
-        // 而且切几次付几次。自检里「欧美TVB 分区筛选 746ms」就是这么来的。
+        // 以前这里不分场合，一口气把 14 个区全算一遍再写回。首屏一屏三千张卡，
+        // 那就是四万次 matches（里面还要认厂牌、查官网总账），老 iPad 上
+        // 直接按死几秒 —— 「打开就点不动、滑不动」有它一大份。
+        // 预热是分块边跑边写回的，等多跑几块，这里就自然全是查表了。
+        if !Self.warmFinished {
+            return c.matches(self, favorites: favorites)
+        }
+
+        // 预热已经跑完，说明这是后来才并进来的那一条（MissAV 现搜、115 刚扫完、
+        // 片墙刚下完）：这时候算一次全量位图存回去，往后切区就只剩位与。
         var m: UInt64 = 0
         for cat in VaultCategory.allCases where cat != .favorite {
             if cat.matches(self, favorites: favorites) { m |= cat.bit }
@@ -192,6 +199,24 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskCache[id] = m
         Self.maskLock.unlock()
         return m & c.bit != 0
+    }
+
+    /// 这一条属于哪些专区（位图）。缓存里有就直接给；没有就算一次全量并写回。
+    /// 分类面板要的是**所有**专区的数量，一次算全量比「每个区各遍历一遍库」便宜得多。
+    func zoneMask(_ favorites: Set<String>) -> UInt64 {
+        Self.maskLock.lock()
+        let m = Self.maskCache[id]
+        Self.maskLock.unlock()
+        if let m { return m }
+        var v: UInt64 = 0
+        for c in VaultCategory.allCases where c != .favorite {
+            if c.matches(self, favorites: favorites) { v |= c.bit }
+        }
+        Self.maskLock.lock()
+        if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
+        Self.maskCache[id] = v
+        Self.maskLock.unlock()
+        return v
     }
 
     /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。
@@ -220,6 +245,65 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskCache = masks
         Self.maskLock.unlock()
         Self.warmFinished = true
+    }
+
+    /// 预热代数：后一轮一起来，前一轮就作废（片单连着变的时候别让旧的盖新的）。
+    private static var warmToken: UInt64 = 0
+
+    private static func nextWarmToken() -> UInt64 {
+        maskLock.lock(); defer { maskLock.unlock() }
+        warmToken &+= 1
+        return warmToken
+    }
+
+    private static func warmIsCurrent(_ t: UInt64) -> Bool {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return warmToken == t
+    }
+
+    /// 预热的分块后台版：**边算边写回**，而且每块之间歇 6ms。
+    ///
+    /// 为什么不用上面那一口气整份的版本（4.327/376）：
+    /// · 三千多条 × 14 个区，在 A10X 上要好几秒满负荷，后台跑也会把双核吃满，
+    ///   主线程抢不到 CPU，手感就是「划一下卡一下」；
+    /// · 整份算完才写回，意味着这几秒里主屏每张卡都在走单区兜底 —— 前后叠加更糟。
+    /// 分块以后：每块 240 条，算完立刻写进缓存，主屏能查表的比例一路往上涨。
+    static func warmFactsInBackground(_ list: [VideoItem]) {
+        guard !list.isEmpty else { return }
+        let token = nextWarmToken()
+        Self.warmFinished = false
+        DispatchQueue.global(qos: .utility).async {
+            guard VixenGroupCatalog.shared.ready else { return }
+            let chunk = 240
+            var i = 0
+            while i < list.count {
+                if !Self.warmIsCurrent(token) { return }
+                let end = min(i + chunk, list.count)
+                var part: [String: UInt64] = [:]
+                part.reserveCapacity(end - i)
+                for it in list[i..<end] {
+                    _ = it.facts
+                    _ = it.studio
+                    _ = it.strictStudio
+                    var m: UInt64 = 0
+                    for c in VaultCategory.allCases where c != .favorite {
+                        if c.matches(it, favorites: []) { m |= c.bit }
+                    }
+                    part[it.id] = m
+                }
+                let stillCurrent: Bool = {
+                    Self.maskLock.lock(); defer { Self.maskLock.unlock() }
+                    guard Self.warmToken == token else { return false }
+                    if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
+                    for (k, v) in part { Self.maskCache[k] = v }
+                    return true
+                }()
+                if !stillCurrent { return }
+                i = end
+                if i < list.count { Thread.sleep(forTimeInterval: 0.006) }
+            }
+            if Self.warmIsCurrent(token) { Self.warmFinished = true }
+        }
     }
 
     /// 真 4K：res、标签、片名、站内路径任一说得出 4K 就算。

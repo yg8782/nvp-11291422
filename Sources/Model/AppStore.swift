@@ -377,6 +377,51 @@ final class AppStore: ObservableObject {
     /// 上一次重建用的是什么输入。输入没变就直接跳过，别白算一遍。
     private var lastBuildSig = ""
 
+    // MARK: - 启动静默期
+    //
+    // 4.327（376）：老 iPad 上「打开就点不动」。
+    //
+    // 片单落地那一刻，主线程原来要一口气干完一串整库批活：给几百张欧美卡
+    // 逐张去片墙借封面、把合集卡一张张对官网总账、再连开六道封面队列。
+    // 分开看每一步都不算久，摞在启动那几秒里就是「界面出来了、点哪都没反应」。
+    //
+    // 现在这几样统一挪到「启动静默期」之后：头几秒只让界面活着、能点能滑，
+    // 批量活等静默期结束（或用户已经在用）再分片跑。
+    static let launchStamp = Date()
+    /// 静默期长度。够首屏出来 + 用户划两下，又不至于让人觉得「怎么一直不补图」。
+    static let launchQuietSeconds: TimeInterval = 8
+    static var launchAge: TimeInterval { Date().timeIntervalSince(launchStamp) }
+    static var inLaunchQuiet: Bool { launchAge < launchQuietSeconds }
+
+    /// 上一次交给预热的那份片单的指纹（片单没变就不重跑）。
+    private var lastWarmSig = ""
+
+    /// 静默期里攒下来的最新一份片单（只留最新一份，前面的作废）。
+    private var pendingHeavy: (list: [VideoItem], sameContent: Bool)?
+    private var heavyScheduled = false
+
+    /// 静默期结束（或用户已经在滑）之后，把攒着的那串批活跑一遍。
+    private func runPendingHeavyIfAny() {
+        guard let p = pendingHeavy else {
+            heavyScheduled = false
+            return
+        }
+        pendingHeavy = nil
+        heavyScheduled = false
+        runHeavy(p.list, sameContent: p.sameContent)
+    }
+
+    /// 排队到静默期结束再跑。多次调用只留最后一份快照。
+    private func queueHeavyAfterLaunch(_ list: [VideoItem], sameContent: Bool) {
+        pendingHeavy = (list, sameContent)
+        guard !heavyScheduled else { return }
+        heavyScheduled = true
+        let wait = max(0.2, Self.launchQuietSeconds - Self.launchAge)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.runPendingHeavyIfAny()
+        }
+    }
+
     /// 重建世代号：后台算完回主线程时，只有最新那一次准许落地——
     /// 不然连着排几次重建，先发出去的慢的算完回来，会把新的盖成旧的。
     private var rebuildGen = 0
@@ -543,18 +588,8 @@ final class AppStore: ObservableObject {
                            && merged.last?.id == items.last?.id)
         hiddenCardCount = out.hiddenCount
         items = merged
-        // 先把片单交给界面（用户马上能看到卡），再在后台把「切区要现算的重活」
-        // 预热掉（判 4K / 判中字 / 去重键 / 认厂牌）。放这儿而不是 mergeAll 里：
-        // 预热要一秒多，压在前头会让首屏晚一秒才出来。
-        let warmSnapshot = merged
-        DispatchQueue.global(qos: .utility).async { VideoItem.warmFacts(warmSnapshot) }
         searchHayCache.removeAll(keepingCapacity: true)
-        // 欧美那几格（115 卡）的封面要去片墙借：先在后台把这一圈算进记忆化，
-        // 用户滚到哪张都是查表，而不是滚一下卡一下。
-        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
-            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
-        XxxClub.shared.warmBorrow(borrowSnap)
-        resolvePackCoverOwners(merged)
+
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
         // 于是「刚下完的那部」要等下一次刷新才从片墙撤下来。
         Self.librarySnapshot = merged
@@ -562,32 +597,66 @@ final class AppStore: ObservableObject {
         // 已经下好的从片墙撤下来、改成「本地已下载完成」（v306）。
         NotificationCenter.default.post(name: .nvLibraryChanged, object: nil)
 
-        // 日本区官图换代（本版：横版 → 官方竖版大图）必须**每次都过一下**：
-        // 它自带世代号，第 4 代只跑一次，之后是空转。
-        // 放在下面那个 `sameContent { return }` 之后是不行的 ——
-        // 装上新版打开时片单跟上次一模一样，一进门就 return，
-        // 换代永远不会触发，用户看到的还是老横图。
-        CoverStore.shared.refreshVendorPosters(merged)
-        // 上次没换完的（中途退出、或者片单是分几次到的）：接着换
-        CoverStore.shared.resumePortrait(merged)
+        // 切区要现算的重活（判 4K / 判中字 / 去重键 / 认厂牌）：**立刻**在后台分批跑。
+        // 这件不能延后——没预热完，主屏每张卡都要现算专区归属，首屏反而更卡。
+        //
+        // 启动那几秒 applyMerged 会被连着调好几次：片单没变就别把预热从头再来一遍
+        // （新一轮会把上一轮作废，等于白算前几块）。
+        let warmSig = "\(merged.count)|\(merged.first?.id ?? "")|\(merged.last?.id ?? "")"
+        if warmSig != lastWarmSig {
+            lastWarmSig = warmSig
+            VideoItem.warmFactsInBackground(merged)
+        }
 
-        // 片单实际没变就别再来一遍：清封面地址缓存、八千条重新排队补图、
-        // 走一遍周更/占位图体检——这几步以前每次刷新都会跑，
-        // 启动那几秒里 refreshCloud 会被连着调三四次，等于白烧三四遍 CPU。
-        if sameContent { return }
+        // 剩下那串整库批活（逐张借封面 / 合集卡对总账 / 六道封面队列）
+        // 一律推到静默期之后，或者至少下一帧：先把「能点能滑」交给用户。
+        if Self.inLaunchQuiet {
+            queueHeavyAfterLaunch(merged, sameContent: sameContent)
+        } else {
+            runHeavy(merged, sameContent: sameContent)
+        }
+    }
 
-        // 没封面的那些（115 库整批生来是空的、本地没抽到帧）自动排进后台补图队列，
-        // 一串一串慢慢来，不挡你看片；顺带走一遍每日 / 每周的更新节奏
-        coverURLCache.removeAll(keepingCapacity: true)
-        coverURLNil.removeAll(keepingCapacity: true)
-        let coverScope = merged
-        CoverStore.shared.claimAll(coverScope)
-        CoverStore.shared.sweepIfNeeded(coverScope)
-        // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
-        // 卡片上就永远是黑的/糊的
-        CoverStore.shared.refreshOfficialPosters(coverScope)
-        // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
-        CoverStore.shared.purgeBlanksIfNeeded()
+    /// 整库批活。静默期过了以后跑，或者（非启动时）推一帧再跑。
+    private func runHeavy(_ merged: [VideoItem], sameContent: Bool) {
+        // 欧美那几格（115 卡）的封面要去片墙借：先在后台把这一圈算进记忆化，
+        // 用户滚到哪张都是查表，而不是滚一下卡一下。
+        // warmBorrow 内部按 6ms 一片让出主线程，不会把手指堵住。
+        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
+            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+        XxxClub.shared.warmBorrow(borrowSnap)
+
+        // 下面这些全是整库遍历（几千条对官网总账、六道封面队列一起开）：
+        // 再推到下一帧，让刚画出来的首屏先把手势接住。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.resolvePackCoverOwners(merged)
+
+            // 日本区官图换代（横版 → 官方竖版大图）必须**每次都过一下**：
+            // 它自带世代号，第 4 代只跑一次，之后是空转。
+            // 放在 `sameContent` 判断之后是不行的 —— 装上新版打开时片单跟上次
+            // 一模一样，一进门就 return，换代永远不会触发，用户看到的还是老横图。
+            CoverStore.shared.refreshVendorPosters(merged)
+            // 上次没换完的（中途退出、或者片单是分几次到的）：接着换
+            CoverStore.shared.resumePortrait(merged)
+
+            // 片单实际没变就别再来一遍：清封面地址缓存、八千条重新排队补图、
+            // 走一遍周更/占位图体检——这几步以前每次刷新都会跑，
+            // 启动那几秒里 refreshCloud 会被连着调三四次，等于白烧三四遍 CPU。
+            guard !sameContent else { return }
+
+            // 没封面的那些（115 库整批生来是空的、本地没抽到帧）自动排进后台补图队列，
+            // 一串一串慢慢来，不挡你看片；顺带走一遍每日 / 每周的更新节奏
+            self.coverURLCache.removeAll(keepingCapacity: true)
+            self.coverURLNil.removeAll(keepingCapacity: true)
+            CoverStore.shared.claimAll(merged)
+            CoverStore.shared.sweepIfNeeded(merged)
+            // 站点上的欧美封面已经换成片商官网海报了：客户端里那批抽帧老图不换，
+            // 卡片上就永远是黑的/糊的
+            CoverStore.shared.refreshOfficialPosters(merged)
+            // 老版本把站上那张纯色占位图当真封面存过，一次性清掉重补
+            CoverStore.shared.purgeBlanksIfNeeded()
+        }
     }
 
     /// 官图能不能贴在这一条上。
@@ -1958,10 +2027,32 @@ final class AppStore: ObservableObject {
 
     func count(for category: VaultCategory) -> Int {
         if let hit = catCountCache[category.rawValue] { return hit }
-        var n = 0
-        for it in items where it.inZone(category, favorites: favorites) { n += 1 }
-        catCountCache[category.rawValue] = n
-        return n
+        // 一次遍历把所有专区都数出来。
+        //
+        // 以前是「这个区没缓存就单独遍历一遍库」：分类面板一屏 25 个专区，
+        // 打开面板那一下就是 25 遍全库（体验上就是「点切换先僵住」）。
+        // 现在第一次问就全数完，其余 24 个区直接命中缓存。
+        fillCatCounts()
+        return catCountCache[category.rawValue] ?? 0
+    }
+
+    private func fillCatCounts() {
+        guard !items.isEmpty else {
+            catCountCache = [:]
+            return
+        }
+        var counts: [String: Int] = [:]
+        for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
+        for it in items {
+            let m = it.zoneMask(favorites)
+            if favorites.contains(it.id) {
+                counts[VaultCategory.favorite.rawValue, default: 0] += 1
+            }
+            for c in VaultCategory.allCases where c != .favorite {
+                if m & c.bit != 0 { counts[c.rawValue, default: 0] += 1 }
+            }
+        }
+        catCountCache = counts
     }
 
     /// 最近看过的，按时间倒序

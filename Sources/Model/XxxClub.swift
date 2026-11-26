@@ -381,10 +381,14 @@ final class XxxClub: ObservableObject {
             $0.status != 0 || $0.wanted || !$0.fileID.isEmpty || $0.submittedAt > 0
                 || $0.deletedInCloud == true
         }
-        if let d = try? JSONEncoder().encode(keep) {
-            UserDefaults.standard.set(d, forKey: Key.records)
-        }
+        // 四千条记录的 JSON 编码在主线程上是实打实的几百毫秒，
+        // 而 save() 在启动那几秒里会被连着调好几次（灌索引 / 对总账 / 扫本地状态），
+        // 一次次摞起来就是「界面出来了、点哪都没反应」。
+        // 现在只把最新一份交给后台串行写：不会旧数据盖新数据，也不占主线程。
+        Self.persister.push(keep)
     }
+
+    private static let persister = XxxClubPersister(key: Key.records)
 
     // MARK: - 片墙
 
@@ -1173,22 +1177,35 @@ final class XxxClub: ObservableObject {
     /// 现在片单一落地就先在后台把这一圈算进记忆化里，用户滚到哪张都是查表。
     ///
     /// 每 12 张让一次 runloop：一旦用户在滚，手势优先，不会因为预热反而卡住。
+    /// 每片最多占主线程 6ms，超了就主动让出并歇 8ms。
+    /// （4.327/376：原来是「每 12 张让一次」，碰上模糊搜索慢的片子，
+    ///  12 张够堵上几百毫秒——用户手指按下去没反应就是这么来的。）
+    /// 另外启动静默期内直接推后：刚打开那几秒先让界面活着。
     func warmBorrow(_ snapshot: [(title: String, studio: String, date: String)]) {
         borrowWarmTask?.cancel()
         guard !snapshot.isEmpty else { return }
         borrowWarmTask = Task { @MainActor in
-            var n = 0
+            if AppStore.inLaunchQuiet {
+                let wait = max(0.3, AppStore.launchQuietSeconds - AppStore.launchAge)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+            var sliceStart = CFAbsoluteTimeGetCurrent()
             for one in snapshot {
                 if Task.isCancelled { return }
                 _ = cover(title: one.title, studio: one.studio, date: one.date)
-                n += 1
-                if n % 12 == 0 { await Task.yield() }
+                if CFAbsoluteTimeGetCurrent() - sliceStart > 0.006 {
+                    await Task.yield()
+                    try? await Task.sleep(nanoseconds: 8_000_000)
+                    sliceStart = CFAbsoluteTimeGetCurrent()
+                }
             }
         }
     }
 
     /// 片墙数据换了：记忆化整批作废（不然新片的图永远借不出来）。
     private func dropCoverMemo() {
+        // 正在跑的预热算的是旧片墙：一并取消，别把旧结果又写回新表。
+        borrowWarmTask?.cancel()
         coverMemoLock.lock()
         coverMemo.removeAll(keepingCapacity: true)
         coverMemoLock.unlock()
@@ -2958,4 +2975,47 @@ struct XxxClubStudioCount: Identifiable {
     let studio: String
     let count: Int
     var id: String { studio }
+}
+
+
+/// 片墙记录的落盘串行器：只保留最新一份快照，后台编码 + 写 UserDefaults。
+///
+/// 放在 XxxClub 外面是故意的：它不是 UI 状态，也不该跟主 actor 有任何关系；
+/// 所有共享字段都由这把锁保护。
+final class XxxClubPersister: @unchecked Sendable {
+    private let key: String
+    private let lock = NSLock()
+    private var pending: [XxxClub.Record]?
+    private var busy = false
+    private let queue = DispatchQueue(label: "nv.xxxclub.persist", qos: .utility)
+
+    init(key: String) { self.key = key }
+
+    func push(_ list: [XxxClub.Record]) {
+        lock.lock()
+        pending = list
+        let start = !busy
+        if start { busy = true }
+        lock.unlock()
+        if start { drain() }
+    }
+
+    private func drain() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                self.lock.lock()
+                guard let list = self.pending else {
+                    self.busy = false
+                    self.lock.unlock()
+                    return
+                }
+                self.pending = nil
+                self.lock.unlock()
+                if let d = try? JSONEncoder().encode(list) {
+                    UserDefaults.standard.set(d, forKey: self.key)
+                }
+            }
+        }
+    }
 }
