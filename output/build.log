@@ -1,0 +1,602 @@
+/Users/runner/work/nightvault/nightvault/Sources/Model/AppStore.swift:1854:14: warning: immutable value 'i' was never used; consider replacing with '_' or removing it
+        for (i, re) in dateRegexes.enumerated() {
+             ^
+             _
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:426:24: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        loginCheckLock.lock()
+                       ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:429:28: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            loginCheckLock.unlock()
+                           ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:432:24: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        loginCheckLock.unlock()
+                       ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:434:24: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        loginCheckLock.lock()
+                       ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:437:24: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        loginCheckLock.unlock()
+                       ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2168:19: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.lock()
+                  ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2170:23: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            cacheLock.unlock()
+                      ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2173:19: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.unlock()
+                  ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2200:27: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                cacheLock.lock()
+                          ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2202:27: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                cacheLock.unlock()
+                          ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2211:27: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                cacheLock.lock()
+                          ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2213:27: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                cacheLock.unlock()
+                          ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2267:19: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.lock()
+                  ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2269:23: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            cacheLock.unlock()
+                      ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2272:19: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.unlock()
+                  ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2653:30: warning: conditional cast from 'any Error' to 'NSError' always succeeds
+        if let http = (error as? NSError), http.domain == "HTTPStatusError" {
+                             ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2996:19: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.lock()
+                  ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:2998:23: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            cacheLock.unlock()
+                      ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:3001:19: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.unlock()
+                  ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:3034:23: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            cacheLock.lock()
+                      ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:3036:23: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            cacheLock.unlock()
+                      ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:3047:19: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.lock()
+                  ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115.swift:3049:19: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        cacheLock.unlock()
+                  ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115AutoLogin.swift:316:27: warning: reference to captured var 'self' in concurrently-executing code; this is an error in the Swift 6 language mode
+                guard let self, self.recoveryGeneration == gen else { return }
+                          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:240:18: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            gate.lock()
+                 ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:243:18: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            gate.unlock()
+                 ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:267:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        gate.lock(); lastExchange = Date(); gate.unlock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:267:50: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        gate.lock(); lastExchange = Date(); gate.unlock()
+                                                 ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:278:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        gate.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115QRLogin.swift:281:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        gate.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:103:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:105:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:136:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:139:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:181:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:183:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:187:73: warning: capture of 'box' with non-sendable type 'OnceBox<String?>' in a '@Sendable' closure
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { box.fire(nil) }
+                                                                        ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:275:21: note: generic class 'OnceBox' does not conform to the 'Sendable' protocol
+private final class OnceBox<T> {
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:190:37: warning: capture of 'box' with non-sendable type 'OnceBox<String?>' in a '@Sendable' closure
+                    guard ok else { box.fire(nil); return }
+                                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:275:21: note: generic class 'OnceBox' does not conform to the 'Sendable' protocol
+private final class OnceBox<T> {
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:203:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:205:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:209:73: warning: capture of 'box' with non-sendable type 'OnceBox<String?>' in a '@Sendable' closure
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { box.fire(nil) }
+                                                                        ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:275:21: note: generic class 'OnceBox' does not conform to the 'Sendable' protocol
+private final class OnceBox<T> {
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:213:43: warning: capture of 'box' with non-sendable type 'OnceBox<String?>' in a '@Sendable' closure
+                    case .success(let v): box.fire(v as? String)
+                                          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/Cloud115WebFetch.swift:275:21: note: generic class 'OnceBox' does not conform to the 'Sendable' protocol
+private final class OnceBox<T> {
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:679:37: warning: main actor-isolated static property 'defaultFolderName' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+        let download = StudioWeekly.defaultFolderName
+                                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/StudioWeekly.swift:250:16: note: static property declared here
+    static let defaultFolderName = "2026欧美TVB4K合集"
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:936:56: warning: main actor-isolated static property 'kakaCat' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+        let pack = out.filter { $0.cat == CloudLibrary.kakaCat || $0.cat == CloudLibrary.eutvbPackCat }
+                                                       ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:693:16: note: static property declared here
+    static let kakaCat = "115·卡卡中文字幕"
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:936:90: warning: main actor-isolated static property 'eutvbPackCat' can not be referenced from a nonisolated autoclosure; this is an error in the Swift 6 language mode
+        let pack = out.filter { $0.cat == CloudLibrary.kakaCat || $0.cat == CloudLibrary.eutvbPackCat }
+                                                                                         ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:686:16: note: static property declared here
+    static let eutvbPackCat = "115·欧美TVB中文合集"
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:937:56: warning: main actor-isolated static property 'kakaCat' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+        let rest = out.filter { $0.cat != CloudLibrary.kakaCat && $0.cat != CloudLibrary.eutvbPackCat }
+                                                       ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:693:16: note: static property declared here
+    static let kakaCat = "115·卡卡中文字幕"
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:937:90: warning: main actor-isolated static property 'eutvbPackCat' can not be referenced from a nonisolated autoclosure; this is an error in the Swift 6 language mode
+        let rest = out.filter { $0.cat != CloudLibrary.kakaCat && $0.cat != CloudLibrary.eutvbPackCat }
+                                                                                         ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/CloudLibrary.swift:686:16: note: static property declared here
+    static let eutvbPackCat = "115·欧美TVB中文合集"
+/Users/runner/work/nightvault/nightvault/Sources/Net/CoverDemandGate.swift:81:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/CoverDemandGate.swift:83:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/UI/DocumentPicker.swift:188:75: warning: 'windows' was deprecated in iOS 15.0: Use UIWindowScene.windows on a relevant window scene instead
+        guard var vc = window?.rootViewController ?? UIApplication.shared.windows.first?.rootViewController else {
+                                                                          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EmbedResolver.swift:140:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EmbedResolver.swift:142:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Player/EmbeddedSubProbe.swift:86:35: warning: 'languageCode' was deprecated in iOS 16.0: Use load(.languageCode) instead
+            let lang: String? = t.languageCode
+                                  ^
+/Users/runner/work/nightvault/nightvault/Sources/Player/EmbeddedSubProbe.swift:87:34: warning: 'extendedLanguageTag' was deprecated in iOS 16.0: Use load(.extendedLanguageTag) instead
+            let ext: String? = t.extendedLanguageTag
+                                 ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EnglishSubtitleSource.swift:34:22: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            memoLock.lock()
+                     ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EnglishSubtitleSource.swift:36:22: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            memoLock.unlock()
+                     ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EnglishSubtitleSource.swift:41:22: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            memoLock.lock()
+                     ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/EnglishSubtitleSource.swift:43:22: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            memoLock.unlock()
+                     ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeSource.swift:233:13: warning: variable 'log' was never mutated; consider changing to 'let' constant
+        var log = probeLog
+        ~~~ ^
+        let
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:174:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:176:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:213:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:217:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:224:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/FreeWebSource.swift:226:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/ImageStore.swift:353:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/ImageStore.swift:355:18: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+            lock.unlock()
+                 ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/ImageStore.swift:361:27: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                self.lock.lock()
+                          ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/ImageStore.swift:363:27: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+                self.lock.unlock()
+                          ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/ImageStore.swift:375:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:33:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:38:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:62:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:65:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:87:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:88:40: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        if let hit = memo[code] { lock.unlock(); return [hit] }
+                                       ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:89:41: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        if misses.contains(code) { lock.unlock(); return [] }
+                                        ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:90:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:174:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock(); memo[key] = first; lock.unlock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/JavSubtitleSource.swift:174:46: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock(); memo[key] = first; lock.unlock()
+                                             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Player/MPVPlayerController.swift:788:13: warning: variable 'cArgs' was never mutated; consider changing to 'let' constant
+        var cArgs: [UnsafePointer<CChar>?] = list.map { item in
+        ~~~ ^
+        let
+/Users/runner/work/nightvault/nightvault/Sources/Player/MPVPlayerController.swift:2119:13: warning: variable 'x' was never mutated; consider changing to 'let' constant
+        var x = Int((Double(left) / Double(W) * Double(fw)).rounded())
+        ~~~ ^
+        let
+/Users/runner/work/nightvault/nightvault/Sources/Player/MPVPlayerController.swift:2120:13: warning: variable 'y' was never mutated; consider changing to 'let' constant
+        var y = Int((Double(top) / Double(H) * Double(fh)).rounded())
+        ~~~ ^
+        let
+/Users/runner/work/nightvault/nightvault/Sources/Net/MissAVAccountPool.swift:164:13: warning: variable 'a' was never mutated; consider changing to 'let' constant
+        var a = MissAVAccount(email: mail, note: note, source: source)
+        ~~~ ^
+        let
+/Users/runner/work/nightvault/nightvault/Sources/Net/RealtimeSource.swift:51:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/RealtimeSource.swift:54:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/RealtimeSource.swift:70:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/RealtimeSource.swift:72:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/UI/RootView.swift:1490:16: warning: value 'zoneAspect' was defined but never used; consider replacing with boolean test
+        if let zoneAspect {
+           ~~~~^
+                          != nil
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:116:58: warning: call to main actor-isolated instance method 'getAllCookies' in a synchronous nonisolated context; this is an error in the Swift 6 language mode
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cont.resume(returning: $0) }
+                                                         ^
+WebKit.WKHTTPCookieStore.getAllCookies:2:22: note: calls to instance method 'getAllCookies' from outside of its actor context are implicitly asynchronous
+@MainActor open func getAllCookies(_ completionHandler: @escaping @MainActor @Sendable ([HTTPCookie]) -> Void)}
+                     ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:116:42: warning: main actor-isolated property 'httpCookieStore' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cont.resume(returning: $0) }
+                                         ^
+/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:85:52: note: property declared here
+@property (nonatomic, readonly) WKHTTPCookieStore *httpCookieStore API_AVAILABLE(macos(10.13), ios(11.0));
+                                                   ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:116:32: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context; this is an error in the Swift 6 language mode
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cont.resume(returning: $0) }
+                               ^
+WebKit.WKWebsiteDataStore.default:2:28: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+@MainActor open class func `default`() -> WKWebsiteDataStore}
+                           ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:148:23: warning: call to main actor-isolated instance method 'delete(_:completionHandler:)' in a synchronous nonisolated context; this is an error in the Swift 6 language mode
+                store.delete(c) { cont.resume() }
+                      ^
+WebKit.WKHTTPCookieStore.delete:2:22: note: calls to instance method 'delete(_:completionHandler:)' from outside of its actor context are implicitly asynchronous
+@MainActor open func delete(_ cookie: HTTPCookie, completionHandler: (@MainActor @Sendable () -> Void)? = nil)}
+                     ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:145:21: warning: expression is 'async' but is not marked with 'await'; this is an error in the Swift 6 language mode
+        let store = WKWebsiteDataStore.default().httpCookieStore
+                    ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+                    await 
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:145:21: note: property access is 'async'
+        let store = WKWebsiteDataStore.default().httpCookieStore
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/SiteChallenge.swift:145:21: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+        let store = WKWebsiteDataStore.default().httpCookieStore
+                    ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/StorageCleaner.swift:193:27: warning: capture of 'self' with non-sendable type 'StorageCleaner?' in a '@Sendable' closure
+                guard let self else {
+                          ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/StorageCleaner.swift:41:13: note: class 'StorageCleaner' does not conform to the 'Sendable' protocol
+final class StorageCleaner: ObservableObject {
+            ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/StreamProbe.swift:338:20: warning: reference to captured var 'done' in concurrently-executing code; this is an error in the Swift 6 language mode
+                if done { lock.unlock(); return }
+                   ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/StreamProbe.swift:339:17: warning: mutation of captured var 'done' in concurrently-executing code; this is an error in the Swift 6 language mode
+                done = true
+                ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/StreamProbe.swift:387:18: warning: concurrently-executed local function 'finish' must be marked as '@Sendable'; this is an error in the Swift 6 language mode
+            func finish(_ ok: Bool) {
+                 ^
+            @Sendable 
+/Users/runner/work/nightvault/nightvault/Sources/Model/VideoItem.swift:338:41: warning: main actor-isolated static property 'bigStudios' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+        if !seriesHint.isEmpty, XxxClub.bigStudios.contains(seriesHint) { return seriesHint }
+                                        ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/XxxClub.swift:178:16: note: static property declared here
+    static let bigStudios: Set<String> = Set(MagnetParse.studioAliases.map { $0.name })
+               ^
+/Users/runner/work/nightvault/nightvault/Sources/Model/VideoItem.swift:333:18: note: add '@MainActor' to make instance method 'computeStudio' part of global actor 'MainActor'
+    private func computeStudio(_ allowTags: Bool) -> String {
+                 ^
+    @MainActor 
+/Users/runner/work/nightvault/nightvault/Sources/Net/VixenGroupCatalog.swift:175:14: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.lock()
+             ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/VixenGroupCatalog.swift:176:27: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        if loading { lock.unlock(); return }
+                          ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/VixenGroupCatalog.swift:178:14: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        lock.unlock()
+             ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/VixenGroupCatalog.swift:179:22: warning: instance method 'lock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        defer { lock.lock(); loading = false; lock.unlock() }
+                     ^
+Foundation.NSLock.lock:2:11: note: 'lock()' declared here
+open func lock()}
+          ^
+/Users/runner/work/nightvault/nightvault/Sources/Net/VixenGroupCatalog.swift:179:52: warning: instance method 'unlock' is unavailable from asynchronous contexts; Use async-safe scoped locking instead; this is an error in the Swift 6 language mode
+        defer { lock.lock(); loading = false; lock.unlock() }
+                                                   ^
+Foundation.NSLock.unlock:2:11: note: 'unlock()' declared here
+open func unlock()}
+          ^
+warning: User supplied UIDeviceFamily key in the Info.plist will be overwritten. Please use the build setting TARGETED_DEVICE_FAMILY and remove UIDeviceFamily from your Info.plist. (in target 'NightVault' from project 'NightVault')
+note: Using codesigning identity override: 
+note: Disabling previews because SWIFT_VERSION is set and SWIFT_OPTIMIZATION_LEVEL=-Owholemodule, expected -Onone (in target '_MPVKit-GPL' from project 'MPVKit')
+note: Disabling previews because SWIFT_VERSION is set and SWIFT_OPTIMIZATION_LEVEL=-Owholemodule, expected -Onone (in target '_FFmpeg-GPL' from project 'MPVKit')
+note: Disabling previews because SWIFT_VERSION is set and SWIFT_OPTIMIZATION_LEVEL=-O, expected -Onone (in target 'NightVault' from project 'NightVault')
+warning: Run script build phase '补中文字体（字幕渲染用）' will be run during every build because it does not specify any outputs. To address this issue, either add output dependencies to the script phase, or configure it to run in every build by unchecking "Based on dependency analysis" in the script phase. (in target 'NightVault' from project 'NightVault')

@@ -437,14 +437,58 @@ struct VideoItem: Identifiable, Hashable {
     /// 认不出来的照旧空着，宁可空着也不乱认。
     static func guessCode(title: String, fileName: String) -> String {
         for raw in [title, fileName] where !raw.isEmpty {
-            guard raw.contains(where: { $0.isNumber }) else { continue }
-            let looksCodey = raw.contains("-") || raw.contains("_") || raw.contains(".")
-                || raw.uppercased().contains("FC2")
-            guard looksCodey else { continue }
-            let c = JavCode.extract(from: raw)
-            if !c.isEmpty { return c }
+            if let c = fastCode(in: raw) { return c }
         }
         return ""
+    }
+
+    /// 快速认番号：只做一遍字符扫描，**不跑正则**。
+    ///
+    /// 为什么不用 `JavCode.extract`：那个函数一条要跑七八条正则，115 那批（一千多条）
+    /// 在后台跑一次没问题，可片墙那三千多张卡是每张都要建一条 VideoItem 的。
+    /// 2026-11-26 一上来就用 extract，结果模拟器里自检 110 秒都没跑完、报告都没写出来
+    /// —— 三千多张卡 × 七八条正则，把主线程按死了。
+    ///
+    /// 这里认的是「一眼就是番号」的写法：`SSIS-503`、`MIAB-678`、`T28-123`，
+    /// 出现在片名任何位置都认（`www 98t La@juq-773` 这种水印尾巴照样认得出来）。
+    /// 认不出就空着——宁可空着，也不为了多认几个把主线程搭进去。
+    private static func fastCode(in raw: String) -> String? {
+        // 切成 token：字母 / 数字 / 连字符留着，其它（空格 . _ @ 【】等）都当分隔
+        var tokens: [String] = []
+        var cur = ""
+        for ch in raw {
+            if ch.isLetter || ch.isNumber || ch == "-" {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                tokens.append(cur)
+                cur = ""
+            }
+        }
+        if !cur.isEmpty { tokens.append(cur) }
+        guard !tokens.isEmpty else { return nil }
+
+        for t in tokens {
+            let parts = t.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let head = parts[0]
+            guard !head.isEmpty, head.count <= 8 else { continue }
+            // 头有两种写法：
+            //   · 字母开头：`SSIS` / `HND` / `T28`（字母里夹数字是厂牌自己的写法）
+            //   · 数字开头：`1JUL-843` 这种是落盘序号挂在番号前面，把前导数字剥掉再认
+            var name = head
+            if name.first?.isNumber == true {
+                name = String(name.drop { $0.isNumber })
+            }
+            guard name.count >= 2, name.count <= 6,
+                  name.first?.isLetter == true,
+                  name.contains(where: { $0.isLetter }) else { continue }
+            let num = parts[1]
+            guard num.count >= 2, num.count <= 5, num.allSatisfy({ $0.isNumber }) else { continue }
+            let up = name.uppercased()
+            if JavCode.reservedHead(up) { continue }
+            return up + "-" + num
+        }
+        return nil
     }
 
     var displayTitle: String {

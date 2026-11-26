@@ -141,6 +141,15 @@ enum JavCode {
 
     // MARK: - 对外
 
+    /// 这个词能不能当番号头。
+    ///
+    /// 给「快速认番号」用（`VideoItem.guessCode`）：那条路不跑正则、只做字符扫描，
+    /// 但判断「这是不是片名里的普通英文词 / 厂牌 / 封装标记」得跟主规则用同一套表，
+    /// 不然两条路给出的结果会打架。
+    static func reservedHead(_ h: String) -> Bool {
+        junkHeads.contains(h) || brandHeads.contains(h) || englishHeads.contains(h)
+    }
+
     /// 去扩展名 + 抹水印（保留大小写，给「片名」显示用）
     static func stripNoise(_ raw: String) -> String {
         var s = raw
