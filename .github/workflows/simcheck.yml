@@ -137,18 +137,43 @@ jobs:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: 先按真机方式静默启动一次（不带自检参数）
+      - name: 装上 + 按真机方式静默启动一次（不带自检参数）
         # 为什么要有这一步：带 -nvSelfCheck 时自检会往库里灌 1461 条样本、
         # 再并上 4324 条片墙，总条数变成 5200 —— 那不是用户手上的库。
-        # 用户报的「进去就卡死」发生在**普通启动**上，所以先照真机那样起一次，
+        # 用户报的「打开就闪退」发生在**普通启动**上，所以先照真机那样起一次，
         # 只等、不干预，把留痕原样收下来，跟自检那次分开看。
+        #
+        # ⚠️ 2026-11-27 修：这一步以前**没装应用就 launch**，每次都报
+        # 「Simulator device failed to launch」，于是「普通启动」从来没真正测到过，
+        # 前几轮全是拿自检那一轮的数据在推断真机，难怪一直对不上。
+        # 现在先 install 再 launch，并且卡住时直接把主线程堆栈 sample 下来。
         run: |
           set -e
           UDID="${{ steps.sim.outputs.udid }}"
-          DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          APP=$(ls -d build/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          echo "app: $APP"
           mkdir -p simcheck
-          xcrun simctl launch "$UDID" com.nightvault.player || echo "启动失败"
-          sleep 50
+          xcrun simctl install "$UDID" "$APP"
+          DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          OUT=$(xcrun simctl launch "$UDID" com.nightvault.player 2>&1 || echo "启动失败")
+          echo "$OUT"
+          PID=$(echo "$OUT" | sed -n 's/.*: *\([0-9][0-9]*\).*/\1/p' | head -1)
+          echo "pid=$PID"
+          sleep 25
+          if [ -n "$PID" ] && ps -p "$PID" > /dev/null 2>&1; then
+            echo "---- 25 秒后进程还活着，抓主线程堆栈 ----"
+            # sample 是 macOS 自带：抓 3 秒内的调用栈，卡死时能直接指出卡在哪一行
+            sample "$PID" 3 -file simcheck/sample-plain.txt > /dev/null 2>&1 || true
+            if [ -f simcheck/sample-plain.txt ]; then
+              echo "===== 主线程（Thread_0 / com.apple.main-thread）====="
+              sed -n '/Call graph/,/Total number/p' simcheck/sample-plain.txt | head -80 || true
+              echo "===== 占 CPU 最多的几个线程 ====="
+              sed -n '/Binary Images/,$p' simcheck/sample-plain.txt | head -5 || true
+            fi
+          else
+            echo "---- 25 秒内进程已经没了（= 真·闪退），收崩溃报告 ----"
+          fi
+          sleep 25
           perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-plain-launch.png || echo "截图超时"
           if [ -n "$DATA" ] && [ -f "$DATA/Library/Caches/nv-trace.log" ]; then
             cp "$DATA/Library/Caches/nv-trace.log" simcheck/plain-launch-trace.log || true
@@ -157,9 +182,15 @@ jobs:
           else
             echo "普通启动没留下留痕文件"
           fi
+          # Documents 里那份镜像（给用户看的、也是卡死时最全的一份）
+          if [ -n "$DATA" ] && [ -f "$DATA/Documents/夜匣-诊断日志.txt" ]; then
+            cp "$DATA/Documents/夜匣-诊断日志.txt" simcheck/plain-launch-docs.txt || true
+            echo "---- Documents 镜像（末尾 60 行）----"
+            tail -60 simcheck/plain-launch-docs.txt || true
+          fi
           # 让第二轮从干净状态起（设置里的「轻量模式」旗子会干扰对比）
           xcrun simctl terminate "$UDID" com.nightvault.player 2>/dev/null || true
-          cp ~/Library/Logs/DiagnosticReports/*NightVault*.ips simcheck/ 2>/dev/null ||             cp "$HOME/Library/Logs/DiagnosticReports"/*NightVault*.ips simcheck/ 2>/dev/null || true
+          cp "$HOME/Library/Logs/DiagnosticReports"/*NightVault*.ips simcheck/ 2>/dev/null || true
           ls -la simcheck/ || true
 
       - name: 装上并启动（带上自检参数）
@@ -214,6 +245,16 @@ jobs:
           # simctl 截图有可能一直挂着（渲染服务卡住时不自己退），必须套超时
           perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-01-启动.png || echo "截图 1 超时/失败"
           perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-03-自检后.png || echo "截图 2 超时/失败"
+          # 自检跑完 / 或者卡住：都抓一把主线程堆栈。卡住时这就是唯一能说清
+          # 「是死锁、是死循环、还是在等 I/O」的证据。
+          SPID=$(pgrep -f "NightVault.app/NightVault" | head -1 || true)
+          if [ -n "$SPID" ]; then
+            echo "---- 自检这轮 sample（pid $SPID）----"
+            sample "$SPID" 3 -file simcheck/sample-selfcheck.txt > /dev/null 2>&1 || true
+            if [ -f simcheck/sample-selfcheck.txt ]; then
+              sed -n '/Call graph/,/Total number/p' simcheck/sample-selfcheck.txt | head -80 || true
+            fi
+          fi
           # 黑匣子台账：主线程卡死时只有这份能说明卡在哪一步
           if [ -f "$DATA2/Documents/nv-selfcheck-progress.json" ]; then
             echo "===== 黑匣子 ====="

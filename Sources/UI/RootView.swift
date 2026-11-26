@@ -160,11 +160,16 @@ struct RootView: View {
             }
 
             // 站上片单是本屏的主要内容，排第一
+            NVTrace.markOnce("boot-site-load-start", "boot-site-load-start")
             await store.loadIfNeeded()
+            NVTrace.markOnce("boot-site-load-done", "boot-site-load-done")
 
             // 115 片单：本机缓存没过期就直接用，过期才真去拉
+            NVTrace.markOnce("boot-115-start", "boot-115-start")
             await CloudLibrary.shared.bootstrap()
+            NVTrace.markOnce("boot-115-done", "boot-115-done")
             store.refreshCloud()
+            NVTrace.markOnce("boot-second-rebuild", "boot-second-rebuild")
 
             // 4.329/378：轻量模式（上一轮批活把界面按死过）就到此为止 ——
             // 片单已经在屏上了，剩下的网络批活一条都不跑。顶栏有「恢复」。
