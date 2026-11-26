@@ -1399,7 +1399,8 @@ final class AppStore: ObservableObject {
 
         switch section {
         case .home:
-            list = pool.filter { category.matches($0, favorites: favorites) }
+            // 归属预先算成位图（后台预热），这里只做一次位与
+            list = pool.filter { $0.inZone(category, favorites: favorites) }
         case .favorite:
             list = favoriteItems()
         case .history:
@@ -1927,7 +1928,7 @@ final class AppStore: ObservableObject {
     func count(for category: VaultCategory) -> Int {
         if let hit = catCountCache[category.rawValue] { return hit }
         var n = 0
-        for it in items where category.matches(it, favorites: favorites) { n += 1 }
+        for it in items where it.inZone(category, favorites: favorites) { n += 1 }
         catCountCache[category.rawValue] = n
         return n
     }

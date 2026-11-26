@@ -61,8 +61,14 @@ final class NVSelfCheck: ObservableObject {
         #if targetEnvironment(simulator)
         store.nvInjectSampleLibrary()
         // 真机上灌完片单到用户点开第一个区，中间还有几秒（界面先出来、后台在预热）。
-        // 这里也留同样的窗口，否则冷计算全算到第一次切区头上。
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        // 这里直接等预热跑完再开始量，否则量到的是冷缓存 ——
+        // 上一轮 366/367 两份报告同一个区一个 95ms 一个 164ms，就是预热撞上了。
+        var waited = 0
+        while !VideoItem.warmFinished, waited < 80 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            waited += 1
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
         #endif
 
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）

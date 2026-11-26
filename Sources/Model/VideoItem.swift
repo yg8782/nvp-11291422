@@ -161,16 +161,51 @@ struct VideoItem: Identifiable, Hashable {
                      isLTX: ltx, isJasna: jasna)
     }
 
+    // MARK: - 「这条属于哪些区」的位图
+
+    /// 一条片子属于哪些专区，预先算成位图。切区 / 数数时只做一次位与。
+    /// 以前是每条片子 × 每个专区的 `matches`（里面还有闭包和字符串比较）。
+    private static let maskLock = NSLock()
+    private static var maskCache: [String: UInt64] = [:]
+    /// 预热跑完了没有。自检要等它，不然量到的是冷缓存。
+    private(set) static var warmFinished = false
+
+    /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
+    func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
+        if c == .favorite { return favorites.contains(id) }
+        Self.maskLock.lock()
+        let mask = Self.maskCache[id]
+        Self.maskLock.unlock()
+        if let mask { return mask & c.bit != 0 }
+        return c.matches(self, favorites: favorites)
+    }
+
     /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。
     /// 由 `AppStore.mergeAll`（本来就在后台线程）调，界面完全感觉不到。
     static func warmFacts(_ list: [VideoItem]) {
+        Self.warmFinished = false
+        // 总账没就绪就先不算归属：「欧美TVB」那一格要靠官网核过才算数，
+        // 这时候算出来的位图会把整区标成「不属于」。等 readyNote 之后
+        // AppStore 会重建一次、再预热一次。
+        guard VixenGroupCatalog.shared.ready else { return }
+        var masks: [String: UInt64] = [:]
+        masks.reserveCapacity(list.count)
         for it in list {
             _ = it.facts
             // 这两个也是「认一次就记住」的：厂牌要对着官网总账逐场比，
             // 不预热的话第一次点进欧美区就得现算几千条。
             _ = it.studio
             _ = it.strictStudio
+            var m: UInt64 = 0
+            for c in VaultCategory.allCases where c != .favorite {
+                if c.matches(it, favorites: []) { m |= c.bit }
+            }
+            masks[it.id] = m
         }
+        Self.maskLock.lock()
+        Self.maskCache = masks
+        Self.maskLock.unlock()
+        Self.warmFinished = true
     }
 
     /// 真 4K：res、标签、片名、站内路径任一说得出 4K 就算。
@@ -499,6 +534,16 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     case favorite
 
     var id: String { rawValue }
+
+    /// 这一格在「条目属于哪些区」那张位图里占的位。
+    /// 一次切区要把整库过一遍，逐条跟十几个 case 比 `contains` 太贵；
+    /// 先在后台把归属算成一张位图，主线程就只剩一次位与。
+    var bit: UInt64 { VaultCategory.bitOf[self] ?? 0 }
+    static let bitOf: [VaultCategory: UInt64] = {
+        var out: [VaultCategory: UInt64] = [:]
+        for (i, c) in VaultCategory.allCases.enumerated() { out[c] = 1 << UInt64(i) }
+        return out
+    }()
 
     var title: String {
         switch self {
