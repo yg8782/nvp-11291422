@@ -219,6 +219,22 @@ final class VaultSecurity: ObservableObject {
         store.set(false, forKey: K.trusted)
     }
 
+    #if targetEnvironment(simulator)
+    /// 自检专用：跳过口令锁屏。
+    ///
+    /// 为什么必须跳过（2026-11-26 查出来的）：云端模拟器第一次装是全新容器，
+    /// 一进门就是「先设一个只有你知道的口令」那个锁屏 —— 自检在这个锁屏**后面**跑，
+    /// 卡片一张都没渲染。所以那几份报告里的「封面地址 0/60」「115 截帧 0」，
+    /// 不是封面取不到，是界面根本没画出来；主线程卡顿也只量到数据层那部分。
+    func selfCheckUnlock() {
+        pinEnabled = false
+        store.set(false, forKey: K.pinOn)
+        store.set(true, forKey: K.trusted)
+        unlocked = true
+        lastLeave = Date()
+    }
+    #endif
+
     // MARK: - 生物识别
 
     var biometricName: String {

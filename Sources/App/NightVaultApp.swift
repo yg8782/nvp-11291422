@@ -40,6 +40,16 @@ struct NightVaultApp: App {
         Task.detached(priority: .utility) {
             await VixenGroupCatalog.shared.loadIfNeeded()
         }
+
+        #if targetEnvironment(simulator)
+        // 云端模拟器自检：跳过口令锁屏。
+        // 全新容器第一次装，一进门就是「先设一个口令」那一屏，自检在它后面跑——
+        // 卡片一张都没渲染，报告里那些「封面 0/60」「截帧 0」全是没界面时的数，
+        // 等于没测。这里只在模拟器 + 带 -nvSelfCheck 时放行，真机一行都不走。
+        if ProcessInfo.processInfo.arguments.contains("-nvSelfCheck") {
+            VaultSecurity.shared.selfCheckUnlock()
+        }
+        #endif
     }
 
     var body: some Scene {
