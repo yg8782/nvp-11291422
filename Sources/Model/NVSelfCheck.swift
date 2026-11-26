@@ -68,7 +68,11 @@ final class NVSelfCheck: ObservableObject {
         // 上一轮 366/367 两份报告同一个区一个 95ms 一个 164ms，就是预热撞上了。
         // 片墙：模拟器里塞进去的那份真索引先并进来（流水线在装包之后拷到 Caches）。
         // 不并的话片墙永远是 0 条，「卡片构建 / 封面命中 / 官网新片排」这三项等于没测。
-        await XxxClub.shared.refreshFeedIfStale()
+        // ⚠️ 这一步以前是裸 await：模拟器里没网、或者那个地址正好慢，整个自检就停在
+        // 这儿一步不动 —— 报告写不出来，流水线只能报「应用没跑自检」。
+        // 2026-11-26 连挂两轮就是这么来的（截图里界面停在磁力库「片单还没过来」）。
+        // 片墙数据本来就只是「有就更好」，等不到就空跑，绝不能把自检拖住。
+        await Self.withTimeout(seconds: 20) { await XxxClub.shared.refreshFeedIfStale() }
         // 并进片墙会触发一次主库重建（0.45 秒去抖），等它落完再按最终片单预热一遍
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         let finalSnap = store.items
@@ -197,6 +201,11 @@ final class NVSelfCheck: ObservableObject {
                           "pageNote": pageNote,
                           "sample": samples])
             lines.append("\(cat.title)：\(list.count) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+            // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
+            // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
+            Self.writePartial(version: Self.versionText, began: began,
+                              zones: zones, lines: lines, stalls: stalls,
+                              items: store.items.count)
             if !samples.isEmpty {
                 sampleLines.append("\(cat.title)（前 \(min(5, samples.count)) 张卡显示的番号）")
                 for one in samples.prefix(5) { sampleLines.append("    " + one) }
@@ -273,6 +282,46 @@ final class NVSelfCheck: ObservableObject {
             return
         }
         try? data.write(to: url, options: .atomic)
+    }
+
+    /// 给一个 await 套上上限：到点就放行，别让自检卡在某一个网络请求上。
+    ///
+    /// 只用于自检里那些「有最好、没有也能继续」的准备工作（片墙索引之类）。
+    static func withTimeout(seconds: Double, _ work: @escaping () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work() }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    /// 跑到一半就先写一份：让「卡住了」也能留下证据。
+    private static func writePartial(version: String, began: Date,
+                                     zones: [[String: Any]], lines: [String],
+                                     stalls: [(ms: Double, at: Double, zone: String)],
+                                     items: Int) {
+        let slow = stalls.sorted { $0.ms > $1.ms }.prefix(5)
+        let stallText = slow.isEmpty ? "暂无超过 300ms 的卡顿"
+            : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) + ($0.zone.isEmpty ? "" : "（\($0.zone)）") }.joined(separator: "、")
+        var out = ""
+        out += "夜匣自检 · \(version)（进行中）\n"
+        out += "触发 · \(dateText(began)) · 已跑 \(Int(Date().timeIntervalSince(began))) 秒\n"
+        out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
+        out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
+        out += "\n【片库】总 \(items) 条\n"
+        out += "\n（这份是跑到一半先落盘的：后面那个区卡住了 / 挂了，数据只到这里）\n"
+        let report: [String: Any] = [
+            "version": version,
+            "partial": true,
+            "startedAt": ISO8601DateFormatter().string(from: began),
+            "seconds": Int(Date().timeIntervalSince(began)),
+            "items": items,
+            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
+            "zones": zones,
+            "text": out
+        ]
+        writeJSON(report)
     }
 
     static var versionText: String {
