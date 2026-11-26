@@ -62,6 +62,10 @@ struct NightVaultApp: App {
         // 启动阶段留痕：真机上一旦「打开就点不动」，这几行能直接指出卡在哪一段
         // （App 起完 / 主屏出来 / 开始拉片单 / 片单落地 / 片墙首建）。
         NVTrace.mark("boot-app-init-done")
+        // 4.329/378：上一轮要是批活把界面按死过（看门狗拉过闸，旗子落盘了），
+        // 这一轮直接走轻量启动 —— 只铺已经落盘的片单，一条批活都不跑。
+        // 顶栏会挂一行「轻量模式 · 恢复」，用户自己点才放开。
+        HeavyGuard.settleOnLaunch()
     }
 
     var body: some Scene {

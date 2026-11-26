@@ -404,7 +404,10 @@ final class AppStore: ObservableObject {
     // 批量活等静默期结束（或用户已经在用）再分片跑。
     static let launchStamp = Date()
     /// 静默期长度。够首屏出来 + 用户划两下，又不至于让人觉得「怎么一直不补图」。
-    static let launchQuietSeconds: TimeInterval = 8
+    /// 4.329/378：8 秒 → 16 秒。377 把借封面预热提前到 1.2 秒开始，
+    /// 结果首屏刚画出来就被一千多部片的模糊匹配占住了，等于没让。现在先把画面和人交出来，
+    /// 批活等这一轮彻底稳下来再说（而且过闸，见 HeavyGuard）。
+    static let launchQuietSeconds: TimeInterval = 16
     static var launchAge: TimeInterval { Date().timeIntervalSince(launchStamp) }
     static var inLaunchQuiet: Bool { launchAge < launchQuietSeconds }
 
@@ -433,6 +436,7 @@ final class AppStore: ObservableObject {
         heavyScheduled = true
         let wait = max(0.2, Self.launchQuietSeconds - Self.launchAge)
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard HeavyGuard.heavyAllowed else { self?.heavyScheduled = false; return }
             self?.runPendingHeavyIfAny()
         }
     }
@@ -488,7 +492,10 @@ final class AppStore: ObservableObject {
 
         rebuildGen &+= 1
         let gen = rebuildGen
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // 4.329/378：.userInitiated → .utility。这台机器两个核，合并这一趟是几千条
+        // 字符串比对的纯 CPU 活，用 .userInitiated 会跟主线程抢同一颗核，
+        // 表现就是「界面在，但按下去半天才动」。降一档，慢一点没关系，手指优先。
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let t0 = CFAbsoluteTimeGetCurrent()
             let out = Self.mergeAll(input)
             let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -627,11 +634,18 @@ final class AppStore: ObservableObject {
         // 剩下那串整库批活（逐张借封面 / 合集卡对总账 / 六道封面队列）
         // 一律推到静默期之后，或者至少下一帧：先把「能点能滑」交给用户。
         //
-        // 但「借封面预热」不能等（4.328/377）：它是唯一能给首屏那些 115 卡补图的东西，
-        // 等 8 秒静默期结束才开始，前面那几秒就等于整屏占位图。
-        // 这里片单一落地就叫醒，它自己等首屏画完（1.2 秒）再算，算的是**只查表**用的表。
+        // 4.329/378：以前是「推到 8 秒后」「切 6ms 时间片」「拆 7 步各让 80ms」，
+        // 三版都在推迟，没一版真正保证「界面能点」。这一版加闸：
+        // 只要批活把主线程按住过一次，看门狗当场拉闸，这里从此一步都不跑，
+        // 而且旗子落盘、下次启动直接轻量。宁可少几张图，不能点不动。
         let borrowSnap = merged.filter { $0.tags.contains("欧美") }
             .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+        lastBorrowSnap = borrowSnap
+
+        guard HeavyGuard.heavyAllowed else {
+            NVTrace.step("")
+            return
+        }
         XxxClub.shared.warmBorrow(borrowSnap)
 
         if Self.inLaunchQuiet {
@@ -641,6 +655,19 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 上一份交给「借封面预热」的片单快照：用户手动恢复批活时原样重放。
+    private var lastBorrowSnap: [(title: String, studio: String, date: String)] = []
+
+    /// 顶栏「轻量模式 · 点这里恢复」走这里：用户自己放开批活。
+    func resumeHeavyWork() {
+        HeavyGuard.reset()
+        coverURLCache.removeAll(keepingCapacity: true)
+        coverURLNil.removeAll(keepingCapacity: true)
+        XxxClub.shared.resetBorrowWarm()
+        if !lastBorrowSnap.isEmpty { XxxClub.shared.warmBorrow(lastBorrowSnap) }
+        runHeavy(items, sameContent: false)
+    }
+
     /// 整库批活。静默期过了以后跑，或者（非启动时）推一帧再跑。
     private func runHeavy(_ merged: [VideoItem], sameContent: Bool) {
         // 下面这些全是整库遍历（几千条对官网总账、六道封面队列一起开）。
@@ -648,14 +675,19 @@ final class AppStore: ObservableObject {
         // 4.328/377：以前这几步在一个 DispatchQueue.main.async 里一口气串完，
         // 静默期一结束就把主线程又按住好几秒（用户感觉是「刚能动一下又死了」）。
         // 现在一步一步分开跑，每步之间让出 80ms，手指随时接得住。
+        //
+        // 4.329/378：再给每一小步都套上闸。只要主线程被按住过一次，
+        // 剩下的一步都不跑（HeavyGuard 由看门狗在独立线程上拉）。
+        guard HeavyGuard.heavyAllowed else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, HeavyGuard.heavyAllowed else { return }
             self.runHeavySteps(merged, sameContent: sameContent, at: 0)
         }
     }
 
     /// 整库批活的第 `i` 步。每步跑完歇 80ms 再下一步，不一口气按住主线程。
     private func runHeavySteps(_ merged: [VideoItem], sameContent: Bool, at i: Int) {
+        guard HeavyGuard.heavyAllowed else { NVTrace.step(""); return }
         switch i {
         case 0:
             NVTrace.step("整库批活·合集官图归属")

@@ -40,6 +40,8 @@ struct RootView: View {
     /// 上一轮整个进程被打死时留下的那一行（crash-signal 11 · 最后一步 xxx）。
     /// 装上新版还闪的话，顶上这条红条点一下就能复制发过来 —— 不用再翻设置、更不用猜。
     @State private var crashLine = ""
+    /// 轻量模式（批活被掐过）：见 HeavyGuard
+    @State private var lightModeOn = HeavyGuard.lightMode
 
     var body: some View {
         GeometryReader { geo in
@@ -77,6 +79,9 @@ struct RootView: View {
                     if store.section == .home && store.hiddenCardCount > 0
                         && store.category != .magnet {
                         hiddenBar
+                    }
+                    if lightModeOn {
+                        lightModeBar
                     }
                     if !crashLine.isEmpty {
                         crashBar
@@ -159,21 +164,42 @@ struct RootView: View {
             await CloudLibrary.shared.bootstrap()
             store.refreshCloud()
 
-            // 免登录源索引 + 自动配对：不挡首屏，丢到后台慢慢补，补完自己刷一次
+            // 4.329/378：轻量模式（上一轮批活把界面按死过）就到此为止 ——
+            // 片单已经在屏上了，剩下的网络批活一条都不跑。顶栏有「恢复」。
+            guard HeavyGuard.heavyAllowed else {
+                NVTrace.step("")
+                return
+            }
+
+            // 免登录源索引 + 自动配对：不挡首屏，丢到后台慢慢补，补完自己刷一次。
+            // 4.329/378：先让首屏安静 12 秒，别一打开就跟主线程抢。
             Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard HeavyGuard.heavyAllowed else { return }
+                NVTrace.step("免登录源索引")
                 await FreeSource.shared.refreshIfNeeded(base: Defaults.site)
                 store.refreshCloud()
                 // 三个片源站新上的 Lada / LTX：后台一部部去公开源备用，
                 // 能免登录的就别让你再登 115（受补查配额管着，不会把片源站打懵）
+                guard HeavyGuard.heavyAllowed else { NVTrace.step(""); return }
                 await FreeSource.shared.autoMatch(candidates: CloudLibrary.shared.freeCandidates)
                 store.refreshCloud()
+                NVTrace.step("")
             }
 
             // 每次冷启动都对一遍 115 网盘：你在「LTX与LADA无码破解合集」这类
             // 文件夹里刚丢进去的片，开 App 就自己出现在对应的区里，不用手动刷新。
             // 走快扫——只入档、不探分辨率，几秒出一版，不挡你打开就用。
+            //
+            // 4.329/378：这一遍以前是「一进主屏就扫」，几千个文件的标题清洗 / 认番号
+            // 全在 CloudLibrary（@MainActor）上，扫的时候主线程一直被占着。
+            // 现在先让首屏安静 20 秒再扫；批活被掐过就整个跳过。
             if Cloud115.shared.isLoggedIn {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard HeavyGuard.heavyAllowed else { NVTrace.step(""); return }
+                NVTrace.step("115 冷启动快扫")
                 _ = await CloudLibrary.shared.scan(quick: true)
+                NVTrace.step("")
                 await store.reload()
             }
         }
@@ -210,6 +236,8 @@ struct RootView: View {
         .onChange(of: scenePhase) { phase in
             switch phase {
             case .active:
+                // 回前台时对一下「轻量模式」这行要不要显示（批活可能刚被掐过）
+                lightModeOn = HeavyGuard.lightMode
                 // 只留本地：回前台也不去问任何人，本地片和收藏照样在
                 if localOnly.enabled {
                     store.stopMissAVWatch()
@@ -566,6 +594,42 @@ struct RootView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 7)
         .background(Color(red: 0.55, green: 0.12, blue: 0.10).opacity(0.28))
+    }
+
+    /// 轻量模式那一行（4.329/378）。
+    ///
+    /// 上一轮批活把界面按住过，这一轮就只铺已经落盘的片单 —— 打开一定能点。
+    /// 少了什么（新扫到的片、借来的封面）用户自己点一下就能放开，不用等下一版。
+    private var lightModeBar: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "hare.fill")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(Theme.gold)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("轻量模式：补图 / 扫盘这些后台活先停了")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.92))
+                Text("上次它们把界面卡住过，所以这次先保证能点能滑")
+                    .font(.system(size: 10))
+                    .foregroundColor(Theme.dim.opacity(0.85))
+            }
+            Spacer(minLength: 6)
+            Button {
+                store.resumeHeavyWork()
+                lightModeOn = HeavyGuard.lightMode
+            } label: {
+                Text("恢复")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.gold.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 7)
+        .background(Theme.gold.opacity(0.08))
     }
 
     /// 「已隐藏 N 部」那一条。

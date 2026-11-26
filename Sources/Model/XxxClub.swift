@@ -1198,6 +1198,13 @@ final class XxxClub: ObservableObject {
     }
 
     private var borrowWarmTask: Task<Void, Never>?
+
+    /// 用户手动恢复批活时用：把「跑过了」的状态清掉，让预热能真的重新起一轮。
+    func resetBorrowWarm() {
+        borrowWarmTask?.cancel()
+        borrowWarmTask = nil
+        lastBorrowSig = ""
+    }
     /// 上次交给预热的那份快照的指纹。启动时 applyMerged 会被连调好几次，
     /// 内容一样就别把上一轮取消重来（等于白算，图一直补不上）。
     private var lastBorrowSig = ""
@@ -1215,22 +1222,31 @@ final class XxxClub: ObservableObject {
     /// 另外启动静默期内直接推后：刚打开那几秒先让界面活着。
     func warmBorrow(_ snapshot: [(title: String, studio: String, date: String)]) {
         guard !snapshot.isEmpty else { return }
+        // 4.329/378：闸一拉，这一整条预热线立刻不跑。
+        guard HeavyGuard.heavyAllowed else { return }
         let sig = "\(snapshot.count)|\(snapshot.first?.title ?? "")|\(snapshot.last?.title ?? "")"
         if sig == lastBorrowSig, borrowWarmTask != nil { return }
         lastBorrowSig = sig
         borrowWarmTask?.cancel()
         borrowWarmTask = Task { @MainActor in
-            // 4.328/377：以前这里等满 8 秒「启动静默期」才动手。
-            // 可首屏卡片一秒内就要图，等 8 秒等于让那一屏全部现算（≈4 秒主线程）
-            // —— 这就是「装上新版反而更卡」的来历。现在只等首屏画完（1.2 秒）就开始，
-            // 每算完一批就发一次进度号，卡片自己换图，手指全程不被堵。
-            let wait = max(0.25, 1.2 - AppStore.launchAge)
+            NVTrace.step("借封面预热")
+            // 4.329/378：这一圈是「模糊搜索」，单片约 26ms。
+            // 377 让它首屏后 1.2 秒就开始、算全库一千多部 —— 那就是二十几秒的
+            // 主线程占用，中间还每 200ms 发一次进度号让整屏重算一次。
+            // 界面出来了、点哪都不动，主要就是它。现在三件事一起改：
+            //   ① 等首屏彻底稳（16 秒）再动手；② 只算最前面 200 部（屏幕上那两屏多），剩下的
+            //      用户滚到哪张、卡片自己没图时再补，不再提前把整库抢着算完；
+            //   ③ 每部之间先查闸，卡住就整条退出。
+            let wait = max(0.5, AppStore.launchQuietSeconds - AppStore.launchAge)
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard HeavyGuard.heavyAllowed else { NVTrace.step(""); return }
             var sliceStart = CFAbsoluteTimeGetCurrent()
             var lastPing = sliceStart
             var computed = 0
+            let budget = 200
             for one in snapshot {
-                if Task.isCancelled { return }
+                if Task.isCancelled || HeavyGuard.aborted { NVTrace.step(""); return }
+                if computed >= budget { break }
                 let mk = memoKey(one.title, one.studio, one.date)
                 coverMemoLock.lock()
                 let known = coverMemo[mk] != nil
@@ -1239,17 +1255,19 @@ final class XxxClub: ObservableObject {
                 _ = cover(title: one.title, studio: one.studio, date: one.date)
                 computed += 1
                 let now = CFAbsoluteTimeGetCurrent()
-                // 200ms 一次：太密会让整屏反复重算封面地址，太疏用户就盯着占位图
-                if now - lastPing > 0.2 {
+                // 600ms 一次（原来 200ms）：进度号一发，整屏卡片都要重算一遍封面地址，
+                // 太密等于自己给自己加活。
+                if now - lastPing > 0.6 {
                     lastPing = now
                     borrowRev &+= 1
                 }
-                if now - sliceStart > 0.006 {
+                if now - sliceStart > 0.004 {
                     await Task.yield()
-                    try? await Task.sleep(nanoseconds: 8_000_000)
+                    try? await Task.sleep(nanoseconds: 12_000_000)
                     sliceStart = CFAbsoluteTimeGetCurrent()
                 }
             }
+            NVTrace.step("")
             if computed > 0 { borrowRev &+= 1 }
         }
     }

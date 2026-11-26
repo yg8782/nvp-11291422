@@ -1266,6 +1266,13 @@ final class CloudLibrary {
             }
 
             for t in targets {
+                // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
+                // 这个类是 @MainActor 的，扫的时候每一部片的标题清洗 / 认番号都占着主线程；
+                // 停下来最多是这一轮少发现几部新片，下次进「115 库」手动同步一样能补上。
+                if HeavyGuard.aborted {
+                    NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
+                    break
+                }
                 progressText = "正在扫「\(t.name)」…"
                 let files: [(CloudFile, String)]
                 do {

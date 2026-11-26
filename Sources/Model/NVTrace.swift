@@ -1,6 +1,72 @@
 import Foundation
 import Darwin
 
+/// 「批活闸」：启动期那串整库批活（借封面预热 / 官图换代 / 补图排队 / 整库预热）
+/// 只要把主线程按住过一次，就整串停下，而且**记住**，下一次启动干脆不进这条路。
+///
+/// 为什么要有它（4.329/378）：
+/// 374 → 377 连着三版都在拆同一串活，每版只是把它往后推（8 秒静默期）、
+/// 切小口（6ms 时间片）、拆成 7 步各让 80ms。可只要这串活还在主线程上跑，
+/// A10X 上就还是老样子——界面出来了，点哪都不动。每一版都在赌「这次推迟得够了」，
+/// 赌输一次用户就白装一次。
+///
+/// 现在不赌了：主线程只要被按住 2 秒，看门狗（独立线程）当场把闸拉下来——
+/// 批活循环每一步都查这个闸，见到就立刻退出。旗子落盘，下次启动直接轻量：
+/// 只铺已经落盘的片单 + 本地片，一张网络批活都不跑。
+/// 顶栏会挂一行「轻量模式 · 点这里恢复」，用户自己点才重新放开。
+///
+/// 宁可少补几张封面，也不能点不动。
+enum HeavyGuard {
+    private static let key = "nv.heavy.lightmode.v1"
+    private static let lock = NSLock()
+    private static var _aborted = false
+    /// 本进程起来多久了（跟 AppStore 那个分开，免得后台线程碰 @MainActor 的静态量）
+    private static let bootAt = Date()
+    static var bootAge: TimeInterval { Date().timeIntervalSince(bootAt) }
+
+    /// 本轮进程里批活已经被掐掉
+    static var aborted: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _aborted
+    }
+
+    /// 落盘的轻量模式：上一次被掐过 → 这一轮一条批活都不跑
+    static var lightMode: Bool {
+        get { UserDefaults.standard.bool(forKey: key) }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    /// 批活还准不准跑
+    static var heavyAllowed: Bool { !aborted && !lightMode }
+
+    /// 拉闸。只记第一次，别让日志被刷满。
+    static func trip(_ step: String, stalled: Int) {
+        lock.lock()
+        let first = !_aborted
+        _aborted = true
+        lock.unlock()
+        guard first else { return }
+        lightMode = true
+        NVTrace.note("heavy-abort · 批活卡住界面 \(stalled)s · 停在「\(step.isEmpty ? "启动" : step)」"
+                     + " · 已停批活并切轻量模式（下次启动不再跑）")
+    }
+
+    /// 用户手动恢复（顶栏那一行点了走这里）
+    static func reset() {
+        lock.lock(); _aborted = false; lock.unlock()
+        lightMode = false
+        NVTrace.mark("heavy-resume", "用户手动恢复批活")
+    }
+
+    /// 启动时调一次：上一轮是「被掐/被杀」的话，这一轮先按轻量起
+    /// —— 上次没走完正常退出流程，说明批活把这台机器按死过。
+    static func settleOnLaunch() {
+        if lightMode {
+            NVTrace.mark("heavy-light-boot", "上一轮批活卡过界面，这一轮走轻量启动")
+        }
+    }
+}
+
 /// 起播保护：下一次起播要不要先按「省内存 + 轻量」起步。
 ///
 /// 11-24 连着两次（17:39、17:54）都是「点播放之后整段记录断掉」，
@@ -336,6 +402,13 @@ enum NVTrace {
                     }
                 } else {
                     lifeSync.lock(); lifeTick = 0; lifeSync.unlock()
+                }
+                // 主线程被按住 2 秒：这就是「界面出得来、点哪都不动」。
+                // 不管是被哪串批活按的，先把批活整串掐掉（见 HeavyGuard），
+                // 界面才有可能松开。播放页里卡顿不归这条管（那儿是解码 / 建树，不掐）。
+                if age >= 2.0, !step.hasPrefix("player"), !step.hasPrefix("ui-"),
+                   !step.hasPrefix("surface") {
+                    HeavyGuard.trip(step, stalled: Int(age))
                 }
                 if age >= 1.5 && age <= 20 {
                     let secs = Int(age)

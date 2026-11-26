@@ -278,7 +278,10 @@ struct VideoItem: Identifiable, Hashable {
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.factsWarmed = false
-        DispatchQueue.global(qos: .utility).async {
+        // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
+        // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
+        // 「能点但每次点都慢半拍」有一份是它。
+        DispatchQueue.global(qos: .background).async {
             // 总账没就绪就不再整段放弃（4.328/377）：以前这里直接 return，
             // 于是 warmFinished 永远是 false，主屏每张卡都走单区兜底、去重每次都现算身份
             // —— 整台机器一直卡着，还看不出原因。
@@ -287,7 +290,9 @@ struct VideoItem: Identifiable, Hashable {
             let chunk = 240
             var i = 0
             while i < list.count {
-                if !Self.warmIsCurrent(token) { return }
+                // 闸一拉（主线程被按住过）就别再算了：这时候少预热一点无所谓，
+                // 界面点得动才是第一位的。
+                if !Self.warmIsCurrent(token) || HeavyGuard.aborted { return }
                 let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
                 if catalogReady { part.reserveCapacity(end - i) }
@@ -304,7 +309,7 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 if !catalogReady {
                     i = end
-                    if i < list.count { Thread.sleep(forTimeInterval: 0.006) }
+                    if i < list.count { Thread.sleep(forTimeInterval: 0.02) }
                     continue
                 }
                 let stillCurrent: Bool = {
@@ -316,7 +321,7 @@ struct VideoItem: Identifiable, Hashable {
                 }()
                 if !stillCurrent { return }
                 i = end
-                if i < list.count { Thread.sleep(forTimeInterval: 0.006) }
+                if i < list.count { Thread.sleep(forTimeInterval: 0.02) }
             }
             guard Self.warmIsCurrent(token) else { return }
             Self.factsWarmed = true
