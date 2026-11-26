@@ -25,7 +25,14 @@ enum JavCode {
 
     /// 识别规则的版本号。
     /// 改过正则就抬一格，老库里的番号会按新规则重算一遍（见 CloudLibrary.refreshCodes）。
-    static let rulesVersion = "v5"
+    ///
+    /// v6（2026-11-26）：空格 / 下划线隔开的那条路，把英文常用词挡掉。
+    /// 起因是用户报「LTXDA 合集番号错、封面按番号对不上」和「索菲娅专区去重没合并」——
+    /// 查下来是同一件事：`Sophia Locke - First Time 1080P 中字` 被认成 `TIME-1080`、
+    /// `Madrid Shoot BTS 1080p` 被认成 `BTS-1080`、`Vixen … Scene 01` 被认成 `SCENE-001`。
+    /// 假番号一出来，同一部片的 4K 和 1080 两份就顶着两个不同番号（于是去重并不到一起），
+    /// 封面也按这个假号去对（于是对不上、整片墙空白）。
+    static let rulesVersion = "v6"
 
     // MARK: - 词表
 
@@ -49,6 +56,40 @@ enum JavCode {
         "PORN", "FAMILY", "STROKES", "BRATTY", "SIS", "ENJOYX", "MYFANS",
         "CANDFANS", "SHINARYEN", "BRAZZERS", "REALITY", "NAUGHTY", "PASSION",
         "TEAM", "BANG", "BROTHERS", "BLACK", "WHITE", "RAW", "ORIGINAL",
+    ]
+
+    /// 英文常用词：出现在「用空格隔开」的那种写法里，是片名里的词，不是番号头。
+    ///
+    /// 只在 `spacedCode`（`SSIS 001` / `SSIS_001` / `SSIS.001` 那条路）里用：
+    /// 那条路为了认出「空格写法」放宽到任意 2~6 个字母，英文片名就会撞上——
+    /// `First Time 1080P` 里的 `Time 1080`、`Madrid Shoot BTS 1080p` 里的 `BTS 1080`。
+    /// 带连字符 / 连写的真番号（`SSIS-001`、`ssis001`）不走这个词表，一点不受影响：
+    /// 实测拿 1461 条真实 115 片名跑过，这个词表和真实番号头零交集。
+    private static let englishHeads: Set<String> = [
+        "TIME", "SHIFT", "DAY", "DAYS", "SCENE", "SCENES", "HOUR", "HOURS",
+        "MIN", "MINUTES", "FIRST", "LAST", "NEXT", "SESSION", "SHOOT",
+        "PHOTO", "CLIP", "VIDEO", "FULL", "BEST", "NEW", "HOT", "SEX", "SEXY",
+        "HARD", "DEEP", "LOVE", "KISS", "DATE", "YEAR", "WEEK", "MONTH",
+        "NIGHT", "MORNING", "EVENING", "PREVIEW", "TEASER", "TRAILER", "SAMPLE",
+        "POOL", "BEACH", "GYM", "OFFICE", "HOTEL", "SPA", "SHOWER",
+        "BEDROOM", "KITCHEN", "PARTY", "WORKOUT", "YOGA", "DANCE",
+        "BABE", "BABES", "GIRL", "GIRLS", "TEEN", "TEENS", "MILF", "MOM",
+        "WIFE", "WIVES", "COUPLE", "AMATEUR", "ANAL", "ASS", "PUSSY", "CUM",
+        "ORGASM", "FUCK", "RIDE", "SQUIRT", "CREAMPIE", "THREESOME",
+        "LESBIAN", "BDSM", "HARDCORE", "MASSAGE", "BLONDE", "BRUNETTE",
+        "REDHEAD", "LATINA", "ASIAN", "EBONY", "PETITE", "BUSTY", "BIG",
+        "SMALL", "TIGHT", "WET", "BOSS", "BOSSES", "BOMBSHELL", "ANGEL",
+        "ANGELS", "DOLL", "DOLLS", "KITTEN", "KITTY", "BUNNY", "HONEY",
+        "BABY", "PLAY", "PLAYING", "PLAYS", "FUCKED", "FUCKING", "SUCKS",
+        "SUCKING", "LICKS", "LICKING", "TAKES", "GIVES", "GETS",
+        "MORE", "MOST", "ONLY", "JUST", "LIKE", "WANT", "NEED", "MAKE",
+        "MAKES", "GOT", "GIVE", "TAKE", "SCANDAL", "SECRET", "STORY",
+        "STORIES", "TALE", "TALES", "EDITION", "SPECIAL", "COLLECTION",
+        "LIVE", "SHOW", "SHOWS", "MOVIE", "MOVIES", "FILM", "FILMS",
+        "SERIES", "SEASON", "EPISODE", "ROOM", "HOUSE", "HOME", "CAR",
+        "OUTDOOR", "INDOOR", "PRIVATE", "PUBLIC", "FIRSTTIME",
+        "CASTING", "AUDITION", "INTERVIEW", "BACKSTAGE", "BTS", "BEHIND",
+        "XXX", "XXXX",
     ]
 
     private static let videoExts: Set<String> = [
@@ -174,6 +215,9 @@ enum JavCode {
                 let head = ns.substring(with: m.range(at: 1))
                 let num = trimRun(ns.substring(with: m.range(at: 2)))
                 guard !junkHeads.contains(head), !brandHeads.contains(head) else { continue }
+                // 英文常用词 + 数字，是片名（`First Time 1080P`、`BTS 1080p`、`Scene 01`），
+                // 不是番号。带连字符 / 连写的真番号不走这条路，不受影响。
+                guard !englishHeads.contains(head) else { continue }
                 guard num.count <= 5 else { continue }
                 cands.append(Cand(score: 86, pos: m.range.location, code: canon(head, num)))
             }

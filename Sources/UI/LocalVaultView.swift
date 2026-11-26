@@ -844,7 +844,11 @@ struct LocalVaultView: View {
     }
 
     private func presentImporter() {
-        FilePickerPresenter.present(types: videoTypes, allowsMultiple: true, asCopy: true) { urls in
+        NVTrace.mark("import-tap", "点了导入（本地视频页）")
+        // 原位打开（asCopy: false）：立刻回调，不在这儿等系统拷完整个文件。
+        // 拷进片库由 LocalLibrary 自己做（分块 + 进度 + 失败原因），
+        // 网盘里那种「不支持拷贝一份」的提供者也能正常选。详见 RootView 同名方法的注释。
+        FilePickerPresenter.present(types: videoTypes, allowsMultiple: true, asCopy: false) { urls in
             guard !urls.isEmpty else { importing = false; return }
             importing = true
             importPct = 0

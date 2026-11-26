@@ -144,6 +144,23 @@ jobs:
           APP=$(ls -d build/Build/Products/Debug-iphonesimulator/*.app | head -1)
           echo "app: $APP"
           xcrun simctl install "$UDID" "$APP"
+          DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          if [ -n "$DATA" ]; then
+            mkdir -p "$DATA/Library/Caches"
+            # 片墙真数据：客户端冷启动就是先读这份落盘索引（见 XxxClubFeed.cachedItems）。
+            # 不塞这份的话模拟器里片墙永远是 0 条，「卡片构建 / 封面命中 / 官网新片排」等于没测。
+            ok=0
+            for i in 1 2 3; do
+              if curl -fsSL --max-time 180 "https://magnet-vault.web.zaka.live/nv-xxxclub.json" \
+                   -o "$DATA/Library/Caches/nv-xxxclub-feed.json"; then ok=1; break; fi
+              sleep 5
+            done
+            if [ "$ok" = "1" ]; then
+              python3 -c "import json;d=json.load(open('$DATA/Library/Caches/nv-xxxclub-feed.json'));print('片墙索引条数', len(d) if isinstance(d,list) else 'obj')" || true
+            else
+              echo "片墙索引没取到，按空跑"
+            fi
+          fi
           xcrun simctl launch "$UDID" com.nightvault.player -nvSelfCheck || echo "启动失败"
           sleep 25
           xcrun simctl io "$UDID" screenshot shot-01-启动.png || true

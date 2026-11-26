@@ -254,7 +254,18 @@ struct RootView: View {
     }
 
     private func presentImporter() {
-        FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true, asCopy: true) { urls in
+        // 点下去先留一笔：万一选择器根本没弹出来，日志里也能看出「点了」这一步到了。
+        NVTrace.mark("import-tap", "点了导入（本地视频区）")
+        // 2026-11-26：改回「原位打开」（asCopy: false）。
+        //
+        // 364 那版用的是 asCopy: true —— 系统会先把整个文件拷进 App 的 tmp 再交回来。
+        // 几十 G 的片子拷几分钟，这期间选择器已经关了、界面没有任何变化，
+        // 用户看到的就是「点了『打开』没反应」。而且有些网盘/文件提供者根本给不出
+        // 「拷贝一份」这种能力，那一档在选择器里是灰的、右下角「打开」按不动。
+        //
+        // 原位打开是立刻回调（拿到的是安全作用域 URL），拷进片库由我们自己做：
+        // 分块流式 + 进度百分比（按钮上直接显示「导入中 37%」）+ 失败原因可见。
+        FilePickerPresenter.present(types: localVideoTypes, allowsMultiple: true, asCopy: false) { urls in
             handlePick(urls)
         } onCancel: {
             importing = false
@@ -1238,9 +1249,7 @@ struct RootView: View {
     private var officialNewBar: some View {
         let scenes = club.officialNewScenes
         return Group {
-            if club.records.isEmpty {
-                EmptyView()
-            } else if scenes.isEmpty {
+            if scenes.isEmpty {
                 // 没有新片可摆（官网最近两周发的站上都收了）——不藏起来，
                 // 摆一行状态：官网那边走到哪一天、下一场是哪天。
                 // 藏起来用户就又以为「没更新」了。
@@ -1288,8 +1297,17 @@ struct RootView: View {
 
     /// 顶上那句：站上还没收的有几部，今天官网发了几场。
     private func officialBarTitle(_ scenes: [VGScene]) -> String {
-        let miss = scenes.filter { !club.officialOnWall($0) }.count
         let today = club.officialTodayCount
+        // 片墙索引还没到（第一次装、网络没通、索引过期被清了）：
+        // 这时候没法说「站上还没资源」，只能照实说索引还没到 ——
+        // 但**这一排必须照样摆出来**。以前这里靠 `records.isEmpty` 把整排藏掉，
+        // 用户看到的就是「官网今天发了新片、客户端里一张都没有」。
+        if club.records.isEmpty {
+            return today > 0
+                ? "官网新片（美国时间）· 今天发了 \(today) 场 · 片墙索引还没到"
+                : "官网新片（美国时间）· 片墙索引还没到"
+        }
+        let miss = scenes.filter { !club.officialOnWall($0) }.count
         if today > 0 {
             return "官网新片（美国时间）· 今天发了 \(today) 场 · 站上还没资源 \(miss) 部"
         }
@@ -1489,11 +1507,17 @@ struct VideoCard: View {
     /// 用 Text 拼接而不是两个 Text 并排，是为了长片名能自然折到第二行。
     private var titleLine: Text {
         // 合集区（LTXDA 合集）：只写完整番号，不拖片名、中字、画质那一串。
-        // 番号认不出来的时候退回片名，免得整张卡只剩一个空行。
-        if codeOnlyTitle, !item.code.isEmpty {
-            return Text(item.code)
-                .font(.system(size: titleSize, weight: .semibold))
-                .foregroundColor(Theme.gold.opacity(0.95))
+        // 认不出番号的那种，以前退回整条片名——那一格的名字又长又乱（几十个字带水印），
+        // 一张卡上糊成一片，用户说的「别的都没有」就是这个。现在只写「无番号」。
+        if codeOnlyTitle {
+            if !item.code.isEmpty {
+                return Text(item.code)
+                    .font(.system(size: titleSize, weight: .semibold))
+                    .foregroundColor(Theme.gold.opacity(0.95))
+            }
+            return Text("无番号")
+                .font(.system(size: titleSize - 1, weight: .medium))
+                .foregroundColor(Theme.text.opacity(0.45))
         }
         let name = item.titleWithoutCode
         let base = Text(name.isEmpty ? item.displayTitle : name)

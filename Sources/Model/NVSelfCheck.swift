@@ -52,12 +52,15 @@ final class NVSelfCheck: ObservableObject {
         guard !running else { return }
         running = true
         tourDone = false
-        let began = Date()
-        startWatch()
 
         // 模拟器里没有 115 登录，片库是空的——空跑量不出任何东西。
         // 先把包里那份真实 115 片单灌进去（1460 多条真文件名），再灌一组索菲娅的样本，
         // 这样「切区耗时 / 卡片上显示的番号 / 去重后剩几条」都是有内容的数字。
+        //
+        // ⚠️ 2026-11-26：灌数据必须放在 `startWatch()` **之前**。
+        // 368 那份报告里记的「473ms@1.1s / 377ms@0.5s」其实是灌 1460 个节点 +
+        // 编码写盘 + 建片单这几下，真机上根本不存在（真机是读上次存好的库）。
+        // 计时窗口从「灌完、预热完、界面稳定」开始，量的才是用户装上去以后的感觉。
         #if targetEnvironment(simulator)
         store.nvInjectSampleLibrary()
         // 真机上灌完片单到用户点开第一个区，中间还有几秒（界面先出来、后台在预热）。
@@ -70,6 +73,9 @@ final class NVSelfCheck: ObservableObject {
         }
         try? await Task.sleep(nanoseconds: 500_000_000)
         #endif
+
+        let began = Date()
+        startWatch()
 
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）
         let cats: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
@@ -117,7 +123,8 @@ final class NVSelfCheck: ObservableObject {
             case .magnet:
                 pageNote = "资料 \(MagnetLibrary.shared.items.count) 帖"
             case .xxxclub:
-                pageNote = "片墙 \(XxxClub.shared.records.count) 条"
+                let club = XxxClub.shared
+                pageNote = "片墙 \(club.records.count) 条 · 官网新片排 \(club.officialNewScenes.count) 场（美国时间今天 \(club.officialTodayCount) 场）"
             case .sophia:
                 // 候选 / 去重后一起报：单看去重后的数字，分不出「库里就没有」
                 // 和「去重把片子并错了」这两种情况（用户报的就是后者）。
@@ -197,6 +204,11 @@ final class NVSelfCheck: ObservableObject {
             out += "\n【卡片上显示的字】\n" + sampleLines.joined(separator: "\n") + "\n"
         }
         out += "\n【片库】总 \(store.items.count) 条 · 收藏 \(store.favorites.count) · 看过 \(store.history.count)\n"
+        // 留痕尾巴：卡顿到底花在哪一步，光看「几次 >300ms」看不出来。
+        // 这里挑出带毫秒数 / 导入 / 建片单 / 预热的那几行，用户点「复制结果」就能发回来。
+        if let tail = Self.traceTail(), !tail.isEmpty {
+            out += "\n【留痕（关键步）】\n" + tail + "\n"
+        }
 
         let report: [String: Any] = [
             "version": Self.versionText,
@@ -252,6 +264,18 @@ final class NVSelfCheck: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm:ss"
         return f.string(from: d)
+    }
+
+    /// 留痕里「跟卡顿有关」的最后几十行：建片单、预热、导入、卡顿打点都带 ms。
+    private static func traceTail(limit: Int = 24) -> String? {
+        guard let url = NVTrace.fileURL,
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let keys = ["ms", "import", "rebuild", "warm", "stall", "launch", "feed", "seed"]
+        let picked = text.split(separator: "\n")
+            .map(String.init)
+            .filter { line in keys.contains { line.lowercased().contains($0) } }
+        guard !picked.isEmpty else { return nil }
+        return picked.suffix(limit).map { "  " + $0 }.joined(separator: "\n")
     }
 }
 

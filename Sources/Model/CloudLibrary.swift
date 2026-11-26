@@ -188,6 +188,7 @@ final class CloudLibrary {
         guard let data = UserDefaults.standard.data(forKey: key) else { return }
         if let list = try? JSONDecoder().decode([Node].self, from: data) {
             nodes = list
+            loadGen &+= 1
             refreshCodes()
             mergeWesternOnce()
             fixEutvbPackOnce()
@@ -256,7 +257,11 @@ final class CloudLibrary {
 
     /// 老版本存下来的番号是按旧规则认的（`HHD-800` / `IPX-32710` 这种），
     /// 升级后按新规则从标题重算一遍——番号对了，免登录索引、按番号找字幕、
-    /// 搜番号才都跟着对。只补不删：新规则认不出来时保留原值，免得把本来对的改掉。
+    /// 搜番号才都跟着对。
+    ///
+    /// 2026-11-26 起「空值也覆盖」：新规则认不出来，说明原来那个是假的
+    /// （`TIME-1080`、`BTS-1080` 这些英文词 + 分辨率凑出来的），留着它比没有更糟——
+    /// 卡片照样写、封面照样按它去对，对不上就是一张黑卡。
     private func refreshCodes() {
         // 这条以前是每次启动都跑一遍：八千多条 × 每条七八条正则，全压在主线程上，
         // 一开 App 先卡一下，机型越满越明显。规则版本记个号，跑过一次就不再跑。
@@ -266,18 +271,38 @@ final class CloudLibrary {
         // 现在旗号跟着 JavCode.rulesVersion 走：规则一动，老库自动重算一遍。
         let flag = "nv.115.codeRules.\(JavCode.rulesVersion)"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
-        var changed = false
-        for i in nodes.indices {
-            let fresh = JavCode.extract(from: nodes[i].title)
-            guard !fresh.isEmpty, fresh != nodes[i].code else { continue }
-            nodes[i].code = fresh
-            changed = true
+        UserDefaults.standard.set(true, forKey: flag)   // 先记旗号，别让并发进来跑两遍
+
+        let snapshot = nodes
+        guard !snapshot.isEmpty else { return }
+        // 这两个值在后台线程读不到 @MainActor 的东西，先在这儿取好带过去
+        let preferCN = CloudLibrary.preferCN
+        let gen = loadGen
+        DispatchQueue.global(qos: .utility).async {
+            var out = snapshot
+            var changed = false
+            for i in out.indices {
+                let fresh = JavCode.extract(from: out[i].title)
+                // 关键：**空值也要覆盖**。v5 那个假番号（`TIME-1080`）在新规则下认不出来，
+                // 以前这里 `guard !fresh.isEmpty` 直接跳过，假番号就一直留在库里，
+                // 卡片上照样写着它、封面照样按它去对，用户看到的就是「改了规则也没用」。
+                guard fresh != out[i].code else { continue }
+                out[i].code = fresh
+                changed = true
+            }
+            guard changed else { return }
+            // 番号变了等于身份变了，重新合并一次，别让同一部片留两条
+            let merged = CloudLibrary.reconcile(out, preferCN: preferCN)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.loadGen == gen else { return }
+                guard self.nodes.count == snapshot.count,
+                      self.nodes.first?.id == snapshot.first?.id,
+                      self.nodes.last?.id == snapshot.last?.id else { return }
+                self.nodes = merged
+                self.save()
+                NVTrace.note("番号按 \(JavCode.rulesVersion) 重算完 · \(merged.count) 条")
+            }
         }
-        UserDefaults.standard.set(true, forKey: flag)
-        guard changed else { return }
-        // 番号变了等于身份变了，重新合并一次，别让同一部片留两条
-        nodes = CloudLibrary.reconcile(nodes, preferCN: CloudLibrary.preferCN)
-        save()
     }
 
     private func save() {
@@ -296,6 +321,8 @@ final class CloudLibrary {
     private var dataRev = 0
     private var itemsRev = -1
     private var itemsCache: [VideoItem] = []
+    /// 每次从磁盘载入片库 +1：后台算完番号回来时用它核对「这期间片库没被换过」
+    private var loadGen = 0
 
     /// 影响片单结果的全部输入，任何一个变了才重算
     private var itemsSignature: Int {
