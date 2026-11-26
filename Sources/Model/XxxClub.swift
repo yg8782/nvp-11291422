@@ -329,7 +329,11 @@ final class XxxClub: ObservableObject {
             if !scene.date.isEmpty { records[i].date = scene.date }
             changed = true
         }
-        if changed { save() }
+        if changed {
+            // 封面可能整批换成了官网那张：借图索引要重建，不然别的区还借到旧图
+            coverIndexStamp = ""
+            save()
+        }
     }
 
     private static func load() -> [Record] {
@@ -688,6 +692,8 @@ final class XxxClub: ObservableObject {
     ///
     /// 主库（「欧美TVB」区）那条一变就调一次：新下完一部 → 片墙上对应那张撤下来，
     /// 顶栏那条「本地已下载完成」的数字跟着涨一格。
+    private var lastLocalSig = ""
+
     func refreshLocalDone() {
         // 主库那份片单读的是 AppStore 每次重算后留下的快照（它没有单例，
         // 这里是 App 启动时建的唯一那一个 `@StateObject`，只能这么拿）。
@@ -735,6 +741,15 @@ final class XxxClub: ObservableObject {
         if localDone.count != out.count || localDone.first?.id != out.first?.id {
             localDone = out
         }
+        // 什么都没变就别重建片墙：进这一区那一下会连着调两三次，
+        // 每次都把四千多条重排一遍、重算一遍厂牌轮转 —— 用户感觉就是「切进来卡半天」。
+        // 下载进度（status 之和）也算进签名：不然下到 40% 之后卡片上的
+        // 「下载中 x%」就不跟着动了。
+        var statusSum = 0
+        for r in records { statusSum &+= r.status &+ (r.done ? 7 : 0) }
+        let sig = "\(hashes.count)|\(out.count)|\(records.count)|\(statusSum)"
+        if sig == lastLocalSig, !cards.isEmpty { return }
+        lastLocalSig = sig
         // 无条件重建片墙。
         //
         // v308 的做法是「只有判定结果变了才重建」，判等一旦写漏一处，
@@ -965,7 +980,15 @@ final class XxxClub: ObservableObject {
     /// 与 coverPairIndex 同下标的候选（词表 + 封面）
     private var coverPool: [(tokens: [String], cover: String)] = []
 
+    /// 这份索引重建一次要把四千多条片名全部分词（`CoverStore.titleTokens`），
+    /// 而 `refreshLocalDone()` 每次跑完都会 `rebuildCards()` —— 下片过程中每 15 秒一轮，
+    /// 一卡就是几百毫秒。片单没变（条数 + 首尾 hash 一样）就跳过重建。
+    private var coverIndexStamp = ""
+
     private func rebuildCoverIndex() {
+        let stamp = "\(records.count)|\(records.first?.infohash ?? "")|\(records.last?.infohash ?? "")"
+        if stamp == coverIndexStamp, !coverPool.isEmpty { return }
+        coverIndexStamp = stamp
         var idx: [String: [(tokens: [String], cover: String)]] = [:]
         var byName: [String: [(tokens: [String], cover: String)]] = [:]
         var pool: [(tokens: [String], cover: String)] = []
