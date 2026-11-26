@@ -162,12 +162,28 @@ jobs:
             fi
           fi
           xcrun simctl launch "$UDID" com.nightvault.player -nvSelfCheck || echo "启动失败"
-          sleep 25
+          # 报告一出现就收，别写死等多少秒：
+          # 上一版固定等 115 秒，自检要是慢一点（四千多张片墙卡片）就永远收不到，
+          # 云端只报「应用没跑自检」，看不出是慢还是死。
+          DATA2=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          mkdir -p "$DATA2/Documents" 2>/dev/null || true
+          for i in $(seq 1 40); do
+            if [ -f "$DATA2/Documents/nv-selfcheck.json" ]; then
+              echo "报告已出现（第 ${i} 次检查，约 $((i*10)) 秒）"
+              break
+            fi
+            if [ $((i % 6)) -eq 0 ]; then
+              xcrun simctl io "$UDID" screenshot "shot-wait-$i.png" || true
+            fi
+            sleep 10
+          done
           xcrun simctl io "$UDID" screenshot shot-01-启动.png || true
-          sleep 45
-          xcrun simctl io "$UDID" screenshot shot-02-自检中.png || true
-          sleep 45
           xcrun simctl io "$UDID" screenshot shot-03-自检后.png || true
+          # 黑匣子台账：主线程卡死时只有这份能说明卡在哪一步
+          if [ -f "$DATA2/Documents/nv-selfcheck-progress.json" ]; then
+            echo "===== 黑匣子 ====="
+            cat "$DATA2/Documents/nv-selfcheck-progress.json"
+          fi
 
       - name: 取自检报告
         run: |
@@ -176,12 +192,20 @@ jobs:
           mkdir -p simcheck
           DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
           echo "容器: $DATA"
+          # 应用日志先抓：后面就算报错退出，证据也已经在包里了
+          xcrun simctl spawn "$UDID" log show --last 15m --predicate 'process == "NightVault"' > simcheck/app.log 2>&1 || true
+          if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck-progress.json" ]; then
+            cp "$DATA/Documents/nv-selfcheck-progress.json" simcheck/ || true
+          fi
           if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck.json" ]; then
             cp "$DATA/Documents/nv-selfcheck.json" simcheck/
             echo "===== 自检报告 ====="
             cat simcheck/nv-selfcheck.json
           else
             echo "!! 没拿到自检报告（应用没起来 / 没跑自检）"
+            echo "===== 黑匣子（最后阶段）====="
+            cat simcheck/nv-selfcheck-progress.json 2>/dev/null || echo "连黑匣子都没有：进程可能一起没了"
+            grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
             exit 1
           fi
           # 断言：至少有一个专区真的铺出了卡片，说明界面在真实数据上跑起来了
@@ -197,7 +221,6 @@ jobs:
           worst = max([s["ms"] for s in stalls], default=0)
           print("主线程最大卡顿:", worst, "ms · 次数", len(stalls))
           PY
-          xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "NightVault"' > simcheck/app.log 2>&1 || true
           grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
           xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
 

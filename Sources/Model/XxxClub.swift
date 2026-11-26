@@ -1765,6 +1765,24 @@ final class XxxClub: ObservableObject {
         await refreshFeed(force: false)
     }
 
+    /// 自检专用：**只读本地那份索引**并进来，一步网络都不走。
+    ///
+    /// 为什么单独开这一条：自检跑在云端模拟器里，`refreshFeedIfStale` 会走网络
+    /// （索引 1.6MB / 四千多条），拉完还要解析 + 重建卡片，全在自检那条链上。
+    /// 主线程被占着的时候，外面套的超时也不管用——定时任务同样轮不上，
+    /// 结果就是报告写不出来、云端只看到「没跑自检」。CI 那边已经把真索引塞进
+    /// Caches 了，这里直接读它，既不依赖网络，也不会把自检拖死。
+    /// 返回并进来的条数（读不到就是 0）。
+    @discardableResult
+    func nvIngestCachedFeed() async -> Int {
+        let c = await XxxClubFeed.cachedItems()
+        guard !c.isEmpty else { return 0 }
+        ingest(c)
+        feedCount = c.count
+        feedNote = "自检：本地索引 \(c.count) 部"
+        return c.count
+    }
+
     /// 取服务器那份索引并并进片墙。
     ///
     /// 为什么不再让手机现场抓：站点一回 502 / 撞人机验证，现场抓就是白页，

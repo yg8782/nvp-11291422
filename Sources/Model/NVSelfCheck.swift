@@ -53,39 +53,68 @@ final class NVSelfCheck: ObservableObject {
         running = true
         tourDone = false
 
+        let began = Date()
+        var prep: [(String, Int)] = []
+        var zones: [[String: Any]] = []
+        var lines: [String] = []
+        var sampleLines: [String] = []
+
+        // 黑匣子先起来：之后主线程不管被什么占住，它都照旧每 5 秒把「当前阶段」写进
+        // Documents/nv-selfcheck-progress.json。上一轮连挂两次，就是报告只在最后写，
+        // 一卡就一份都拿不到，云端只看到「应用没跑自检」。
+        NVSelfCheckProbe.shared.start()
+        NVSelfCheckProbe.shared.setPhase("开始")
+
+        // 一开跑就先落一份（哪怕还是空的）：云端至少能确认「自检真的起来了」。
+        Self.writePartial(version: Self.versionText, began: began,
+                          zones: zones, lines: lines, stalls: [],
+                          items: store.items.count, prep: prep)
+
         // 模拟器里没有 115 登录，片库是空的——空跑量不出任何东西。
         // 先把包里那份真实 115 片单灌进去（1460 多条真文件名），再灌一组索菲娅的样本，
         // 这样「切区耗时 / 卡片上显示的番号 / 去重后剩几条」都是有内容的数字。
         //
-        // ⚠️ 2026-11-26：灌数据必须放在 `startWatch()` **之前**。
-        // 368 那份报告里记的「473ms@1.1s / 377ms@0.5s」其实是灌 1460 个节点 +
-        // 编码写盘 + 建片单这几下，真机上根本不存在（真机是读上次存好的库）。
-        // 计时窗口从「灌完、预热完、界面稳定」开始，量的才是用户装上去以后的感觉。
+        // ⚠️ 灌数据必须放在 `startWatch()` **之前**：那几下是准备，不是用户装上去以后的感觉。
         #if targetEnvironment(simulator)
+        var t0 = CFAbsoluteTimeGetCurrent()
+        NVSelfCheckProbe.shared.setPhase("准备：灌样本")
         store.nvInjectSampleLibrary()
-        // 真机上灌完片单到用户点开第一个区，中间还有几秒（界面先出来、后台在预热）。
-        // 这里直接等预热跑完再开始量，否则量到的是冷缓存 ——
-        // 上一轮 366/367 两份报告同一个区一个 95ms 一个 164ms，就是预热撞上了。
-        // 片墙：模拟器里塞进去的那份真索引先并进来（流水线在装包之后拷到 Caches）。
-        // 不并的话片墙永远是 0 条，「卡片构建 / 封面命中 / 官网新片排」这三项等于没测。
-        // ⚠️ 这一步以前是裸 await：模拟器里没网、或者那个地址正好慢，整个自检就停在
-        // 这儿一步不动 —— 报告写不出来，流水线只能报「应用没跑自检」。
-        // 2026-11-26 连挂两轮就是这么来的（截图里界面停在磁力库「片单还没过来」）。
-        // 片墙数据本来就只是「有就更好」，等不到就空跑，绝不能把自检拖住。
-        await Self.withTimeout(seconds: 20) { await XxxClub.shared.refreshFeedIfStale() }
+        let seedMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        prep.append(("灌样本", Int(seedMS.rounded())))
+        NVSelfCheckProbe.shared.setItems(store.items.count)
+        NVTrace.mark("selfcheck-prep", "灌样本 \(Int(seedMS.rounded()))ms · \(store.items.count) 条")
+
+        // 片墙：**只读 CI 塞进 Caches 的那份真索引，不走网络。**
+        // 以前这里联网拉 1.6MB / 四千多条，解析 + 重建卡片全压在这条链上；
+        // 主线程一旦被占住，外面套的超时也救不回来（定时任务同样轮不上），
+        // 结果就是报告永远写不出来。这条是 372 连挂两轮的直接原因。
+        NVSelfCheckProbe.shared.setPhase("准备：并片墙（本地索引）")
+        t0 = CFAbsoluteTimeGetCurrent()
+        let fed = await XxxClub.shared.nvIngestCachedFeed()
+        let feedMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        prep.append(("片墙索引", Int(feedMS.rounded())))
+        NVTrace.mark("selfcheck-prep", "片墙索引 \(fed) 条 · \(Int(feedMS.rounded()))ms")
+
         // 并进片墙会触发一次主库重建（0.45 秒去抖），等它落完再按最终片单预热一遍
+        NVSelfCheckProbe.shared.setPhase("准备：等主库重建")
         try? await Task.sleep(nanoseconds: 1_500_000_000)
+
+        NVSelfCheckProbe.shared.setPhase("准备：预热")
+        t0 = CFAbsoluteTimeGetCurrent()
         let finalSnap = store.items
         DispatchQueue.global(qos: .userInitiated).async { VideoItem.warmFacts(finalSnap) }
         var waited = 0
-        while !VideoItem.warmFinished, waited < 80 {
+        while !VideoItem.warmFinished, waited < 48 {
             try? await Task.sleep(nanoseconds: 250_000_000)
             waited += 1
         }
         try? await Task.sleep(nanoseconds: 500_000_000)
+        let warmMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        prep.append(("预热", Int(warmMS.rounded())))
+        NVTrace.mark("selfcheck-prep", "预热 \(Int(warmMS.rounded()))ms · 等 \(waited * 250)ms")
         #endif
 
-        let began = Date()
+        NVSelfCheckProbe.shared.setPhase("开量")
         startWatch()
 
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）
@@ -93,11 +122,9 @@ final class NVSelfCheck: ObservableObject {
                                      .kakaSub, .eutvb, .eutvbPack,
                                      .xxxclub, .melissa, .jessi, .sophia,
                                      .ltxLadaPack, .local, .cloud115]
-        var zones: [[String: Any]] = []
-        var lines: [String] = []
-        var sampleLines: [String] = []
 
         for (i, cat) in cats.enumerated() {
+            NVSelfCheckProbe.shared.setPhase("切区 \(cat.title)（\(i + 1)/\(cats.count)）")
             if i > 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
             // 片单可能在这期间被别的加载任务刷掉（模拟器里又没有网），每轮补灌一次
             #if targetEnvironment(simulator)
@@ -205,7 +232,7 @@ final class NVSelfCheck: ObservableObject {
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
             Self.writePartial(version: Self.versionText, began: began,
                               zones: zones, lines: lines, stalls: stalls,
-                              items: store.items.count)
+                              items: store.items.count, prep: prep)
             if !samples.isEmpty {
                 sampleLines.append("\(cat.title)（前 \(min(5, samples.count)) 张卡显示的番号）")
                 for one in samples.prefix(5) { sampleLines.append("    " + one) }
@@ -226,6 +253,9 @@ final class NVSelfCheck: ObservableObject {
         out += "夜匣自检 · \(Self.versionText)\n"
         out += "机型：\(UIDevice.current.model) · 内存 \(NVDevice.ram / 1_073_741_824)GB\(NVDevice.compact ? "（compact 档）" : "")\n"
         out += "触发：\(reason) · \(Self.dateText(began)) · 用了 \(Int(Date().timeIntervalSince(began))) 秒\n"
+        if !prep.isEmpty {
+            out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
+        }
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
@@ -250,6 +280,7 @@ final class NVSelfCheck: ObservableObject {
             "startedAt": ISO8601DateFormatter().string(from: began),
             "seconds": Int(Date().timeIntervalSince(began)),
             "items": store.items.count,
+            "prep": prep.map { ["step": $0.0, "ms": $0.1] },
             "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
             "zones": zones,
             "images": ["hits": img.hits,
@@ -264,6 +295,7 @@ final class NVSelfCheck: ObservableObject {
         lastRun = Date()
         running = false
         tourDone = true
+        NVSelfCheckProbe.shared.stop()
         NVTrace.mark("selfcheck", "跑了 \(Int(Date().timeIntervalSince(began))) 秒 · 卡顿 \(stalls.count) 次")
     }
 
@@ -300,13 +332,16 @@ final class NVSelfCheck: ObservableObject {
     private static func writePartial(version: String, began: Date,
                                      zones: [[String: Any]], lines: [String],
                                      stalls: [(ms: Double, at: Double, zone: String)],
-                                     items: Int) {
+                                     items: Int, prep: [(String, Int)]) {
         let slow = stalls.sorted { $0.ms > $1.ms }.prefix(5)
         let stallText = slow.isEmpty ? "暂无超过 300ms 的卡顿"
             : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) + ($0.zone.isEmpty ? "" : "（\($0.zone)）") }.joined(separator: "、")
         var out = ""
         out += "夜匣自检 · \(version)（进行中）\n"
         out += "触发 · \(dateText(began)) · 已跑 \(Int(Date().timeIntervalSince(began))) 秒\n"
+        if !prep.isEmpty {
+            out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
+        }
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         out += "\n【片库】总 \(items) 条\n"
@@ -317,6 +352,7 @@ final class NVSelfCheck: ObservableObject {
             "startedAt": ISO8601DateFormatter().string(from: began),
             "seconds": Int(Date().timeIntervalSince(began)),
             "items": items,
+            "prep": prep.map { ["step": $0.0, "ms": $0.1] },
             "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
             "zones": zones,
             "text": out
