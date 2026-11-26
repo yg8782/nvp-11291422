@@ -205,6 +205,16 @@ jobs:
           echo "容器: $DATA"
           # 应用日志先抓：后面就算报错退出，证据也已经在包里了
           xcrun simctl spawn "$UDID" log show --last 15m --predicate 'process == "NightVault"' > simcheck/app.log 2>&1 || true
+          # 先把容器里到底写了什么列出来：一个文件都没有 vs 写了但没写对，是两回事
+          echo "===== Documents ====="
+          ls -la "$DATA/Documents" 2>&1 | head -30 || true
+          echo "===== Caches（留痕）====="
+          ls -la "$DATA/Library/Caches" 2>&1 | head -30 || true
+          if [ -n "$DATA" ] && [ -f "$DATA/Library/Caches/nv-trace.log" ]; then
+            cp "$DATA/Library/Caches/nv-trace.log" simcheck/ || true
+            echo "---- 留痕最后 40 行 ----"
+            tail -40 "$DATA/Library/Caches/nv-trace.log" || true
+          fi
           if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck-progress.json" ]; then
             cp "$DATA/Documents/nv-selfcheck-progress.json" simcheck/ || true
           fi

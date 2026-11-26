@@ -34,6 +34,7 @@ final class NVSelfCheckProbe {
         active = true
         lock.unlock()
         NVTrace.note("selfcheck-probe start")
+        NSLog("NVPROBE start")
 
         let q = DispatchQueue(label: "nv.selfcheck.probe", qos: .utility)
         let t = DispatchSource.makeTimerSource(queue: q)
@@ -55,6 +56,7 @@ final class NVSelfCheckProbe {
         text = "selfcheck-phase \(p) @\(Int(secs))s"
         lock.unlock()
         NVTrace.note(text)
+        NSLog("NVPROBE phase %@", p)
         write()
     }
 
@@ -102,10 +104,20 @@ final class NVSelfCheckProbe {
         ]
         lock.unlock()
 
-        guard let url = Self.progressFile,
-              let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted])
-        else { return }
-        try? data.write(to: url, options: .atomic)
+        guard let url = Self.progressFile else {
+            NSLog("NVPROBE no Documents dir")
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted]) else {
+            NSLog("NVPROBE encode failed")
+            return
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            NSLog("NVPROBE wrote %@ beat %d phase %@", url.path, beat, phase)
+        } catch {
+            NSLog("NVPROBE write failed %@", String(describing: error))
+        }
     }
 
     /// 留痕最后几行：主线程被卡住时，这几行就是「卡在哪一步」的直接证据。

@@ -49,7 +49,9 @@ final class NVSelfCheck: ObservableObject {
 
     /// 依次切过每个专区，量「切过去要多久」，顺手统计每个区有多少条、多少张卡有封面地址。
     func runTour(store: AppStore, reason: String = "手动") async {
-        guard !running else { return }
+        // tourDone：启动那两处（App 层 / 主屏）都会调，跑完一次就不重复跑。
+        guard !running, !tourDone else { return }
+        NSLog("NVSELFCHECK runTour start (%@)", reason)
         running = true
         tourDone = false
 
@@ -301,6 +303,7 @@ final class NVSelfCheck: ObservableObject {
         running = false
         tourDone = true
         NVSelfCheckProbe.shared.stop()
+        NSLog("NVSELFCHECK done · %d 秒 · 卡顿 %d 次", Int(Date().timeIntervalSince(began)), stalls.count)
         NVTrace.mark("selfcheck", "跑了 \(Int(Date().timeIntervalSince(began))) 秒 · 卡顿 \(stalls.count) 次")
     }
 

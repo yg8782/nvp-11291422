@@ -41,6 +41,14 @@ struct NightVaultApp: App {
             await VixenGroupCatalog.shared.loadIfNeeded()
         }
 
+        // 自检黑匣子从这里就起来：它不依赖任何界面，也不碰主线程。
+        // 上一轮云端拿不到任何文件，分不清「没跑自检」和「写不进去」——
+        // 现在应用一起来就先写一笔，日志里也会有一行（NVPROBE ...）。
+        if NVSelfCheck.autoOnLaunch {
+            NSLog("NVPROBE app init · args %@", ProcessInfo.processInfo.arguments.joined(separator: " "))
+            NVSelfCheckProbe.shared.start()
+        }
+
         #if targetEnvironment(simulator)
         // 云端模拟器自检：跳过口令锁屏。
         // 全新容器第一次装，一进门就是「先设一个口令」那一屏，自检在它后面跑——
@@ -89,6 +97,15 @@ struct NightVaultApp: App {
             }
             .environmentObject(store)
             .preferredColorScheme(.dark)
+            .task {
+                // 自检：挂在这一层（而不是只挂主屏）——万一主屏那棵树因为别的原因没出现，
+                // 自检也不会跟着一起不跑。两处都调，runTour 自己有 tourDone 闸。
+                if NVSelfCheck.autoOnLaunch {
+                    NSLog("NVSELFCHECK app-level task fired")
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    await NVSelfCheck.shared.runTour(store: store, reason: "启动(应用层)")
+                }
+            }
             .task {
                 // 崩溃留痕：上一次要是没正常退到后台，说明是被系统收掉的，
                 // 把「停在哪个动作」写进日志，设置页能一键复制。
