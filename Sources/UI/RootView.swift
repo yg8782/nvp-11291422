@@ -135,8 +135,10 @@ struct RootView: View {
         }
         .onAppear {
             if crashLine.isEmpty { crashLine = NVTrace.pendingCrash }
+            NVTrace.markOnce("boot-root-appear", "boot-root-appear")
         }
         .task {
+            NVTrace.markOnce("boot-refresh-start", "boot-refresh-start")
             store.refreshLocal()
             // 打开 App 第一眼要立刻有东西：先把手上的片单铺上屏（纯内存 + 本机缓存），
             // 别等网络。以前这里是「先等 115 片单载入 → 再等免登录源索引 → 才拉站上片单」，

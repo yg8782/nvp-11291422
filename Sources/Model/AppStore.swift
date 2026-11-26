@@ -581,6 +581,7 @@ final class AppStore: ObservableObject {
 
     /// 主线程落地：赋值、记账、发信号、排补图。全是轻活，不扫盘、不算相似度。
     private func applyMerged(_ out: RebuildOutcome, ms: Int) {
+        NVTrace.markOnce("boot-first-apply", "boot-first-apply", "\(out.items.count) 条")
         let merged = out.items
         if ms >= 800 { NVTrace.note("rebuild-slow \(ms)ms · \(merged.count) 条") }
         let sameContent = (merged.count == items.count

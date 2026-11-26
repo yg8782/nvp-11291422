@@ -263,6 +263,10 @@ final class XxxClub: ObservableObject {
     // MARK: - 初始化
 
     private init() {
+        // 片墙首建（四千多条：解码 → 同片合并 → 逐条建卡 → 建借图索引）
+        // 全在这一次 init 里、全在主线程。留两笔痕，卡住时一眼看出是「没进来」
+        // 还是「进来了出不去」。
+        NVTrace.mark("boot-xxxclub-init-start")
         let raw = Self.load()
         let collapsed = Self.collapse(raw)
         records = collapsed.kept.sorted(by: Self.newer)
@@ -289,6 +293,7 @@ final class XxxClub: ObservableObject {
         // 主库可能已经有数据了（从主屏切进来时），先对齐一次；
         // 主库还没加载完也没关系，它加载完会发 .nvLibraryChanged 再对齐。
         refreshLocalDone()
+        NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条")
 
         // 官网总账加载完（或更新完）：把片墙里的记录按官网重核一遍。
         // 服务器索引带的那些不用重算，只补官方封面/日期；老缓存里没带的在这里补核。

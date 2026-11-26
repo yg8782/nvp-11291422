@@ -58,6 +58,10 @@ struct NightVaultApp: App {
             VaultSecurity.shared.selfCheckUnlock()
         }
         #endif
+
+        // 启动阶段留痕：真机上一旦「打开就点不动」，这几行能直接指出卡在哪一段
+        // （App 起完 / 主屏出来 / 开始拉片单 / 片单落地 / 片墙首建）。
+        NVTrace.mark("boot-app-init-done")
     }
 
     var body: some Scene {
