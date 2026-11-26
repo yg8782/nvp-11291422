@@ -95,9 +95,89 @@ struct VideoItem: Identifiable, Hashable {
         tags.contains { $0.contains("中字") || $0.contains("中文字幕") }
     }
 
+    // MARK: - 派生字段（每条只算一次）
+
+    /// 一条片子上「算一次要跑正则/拼字符串」的那几样，打包缓存。
+    ///
+    /// 为什么：主屏每切一次区都要把整库过一遍（东京都三千多条 × 十四个区），
+    /// 每条都要判 4K、判中字、算去重键 —— 这些以前每次现算，
+    /// 切区那一下就是 0.5～1.6 秒的主线程卡死（模拟器实测）。
+    /// 现在按「条目 id + 内容指纹」记住，主线程只做查表。
+    struct Facts {
+        let is4K: Bool
+        let hasCN: Bool
+        let identity: String
+        /// 日本区两路来源的归属，切区时只看这两位，不再逐条翻标签数组。
+        let isLTX: Bool
+        let isJasna: Bool
+    }
+
+    private static let factsLock = NSLock()
+    private static var factsCache: [String: (stamp: Int, facts: Facts)] = [:]
+
+    /// 影响上面那几样结果的字段变了，缓存才作废（标题/文件名改了、画质字段变了）。
+    private var factsStamp: Int {
+        var h = Hasher()
+        h.combine(title)
+        h.combine(fileName)
+        h.combine(code)
+        h.combine(res)
+        h.combine(pxH)
+        h.combine(playPath)
+        h.combine(tags.count)
+        return h.finalize()
+    }
+
+    var facts: Facts {
+        let stamp = factsStamp
+        Self.factsLock.lock()
+        if let hit = Self.factsCache[id], hit.stamp == stamp {
+            Self.factsLock.unlock()
+            return hit.facts
+        }
+        Self.factsLock.unlock()
+        let f = computeFacts()
+        Self.factsLock.lock()
+        if Self.factsCache.count > 40_000 { Self.factsCache.removeAll(keepingCapacity: true) }
+        Self.factsCache[id] = (stamp, f)
+        Self.factsLock.unlock()
+        return f
+    }
+
+    private func computeFacts() -> Facts {
+        // LTX / Jasna 的归属规则跟 VaultCategory.matches 里那两条必须一字不差：
+        // 以前是每次切区都对每条片跑两遍 `tags.contains { … }` 闭包，
+        // 五千条 × 十四个区，光闭包和临时数组就够主线程喝一壶。
+        let hasLTXTag = tags.contains("LTX") || tags.contains("LTX4K")
+        let ltx = tags.contains("LTX无码破解") || hasLTXTag || playPath.contains("/ltx/")
+        var jasna = tags.contains("Jasna无码破解")
+        if !jasna {
+            let anyWuma = tags.contains { $0.contains("无码破解") }
+            let anyWestern = tags.contains { $0.contains("欧美") }
+            jasna = !ltx && !anyWestern && anyWuma
+        }
+        return Facts(is4K: computeIs4K(), hasCN: computeHasCN(),
+                     identity: CoverStore.identityKey(code: code, title: displayTitle),
+                     isLTX: ltx, isJasna: jasna)
+    }
+
+    /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。
+    /// 由 `AppStore.mergeAll`（本来就在后台线程）调，界面完全感觉不到。
+    static func warmFacts(_ list: [VideoItem]) {
+        for it in list {
+            _ = it.facts
+            // 这两个也是「认一次就记住」的：厂牌要对着官网总账逐场比，
+            // 不预热的话第一次点进欧美区就得现算几千条。
+            _ = it.studio
+            _ = it.strictStudio
+        }
+    }
+
     /// 真 4K：res、标签、片名、站内路径任一说得出 4K 就算。
     /// 「欧美 4K」这类按画质分的区靠它，不能只看 res 一个字段（115 转过来的条目常常 res 是空的）。
-    var is4KQuality: Bool {
+    var is4KQuality: Bool { facts.is4K }
+
+    private func computeIs4K() -> Bool {
         // 文件名 / 片名里**明明白白写着 1080** 的，一律不算 4K —— 哪怕
         // 它躺在名字带 4K 的目录下、或者上游给它打了「4K」标。
         // 用户核过专区里混着的那几条 1080，就是这么被算成 4K 的。
@@ -123,7 +203,9 @@ struct VideoItem: Identifiable, Hashable {
     ///
     /// 只认「确实是中文字幕」的写法，纯英文字幕（sub / eng sub）不算，
     /// 词表跟 115 那边同一份（CloudLibrary.hasCNMark），不另起一套。
-    var hasBuiltInCNSub: Bool {
+    var hasBuiltInCNSub: Bool { facts.hasCN }
+
+    private func computeHasCN() -> Bool {
         if hasChineseSubtitle { return true }
         if CloudLibrary.hasCNMark(title) { return true }
         return CloudLibrary.hasCNMark(fileName)
@@ -296,7 +378,7 @@ struct VideoItem: Identifiable, Hashable {
 
     /// 去重用的身份：同一部片不管从站上、115 库、javdb 还是 missav 进来，这个键都一样。
     /// 认不出来的是空串，空串不参与去重（宁可不合并，也不把两部片并成一部）。
-    var identityKey: String { CoverStore.identityKey(code: code, title: displayTitle) }
+    var identityKey: String { facts.identity }
 
     var displayTitle: String {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -502,20 +584,14 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 站上预先筛过的那批：人气白人女优 + 熟女，黑人和大码的已经剔掉了
             return item.tags.contains("知名女优")
         case .jasna:
-            // 日本区两大源之一：非 LTX 的那批无码破解（站上打的 Jasna 标）
-            if item.tags.contains("Jasna无码破解") { return true }
-            return !item.tags.contains("LTX无码破解")
-                && !item.tags.contains("LTX") && !item.tags.contains("LTX4K")
-                && !item.playPath.contains("/ltx/")
-                && item.tags.contains { $0.contains("无码破解") }
-                && !item.tags.contains { $0.contains("欧美") }
+            // 日本区两大源之一：非 LTX 的那批无码破解（站上打的 Jasna 标）。
+            // 判定结果在 facts 里按条目缓存，切区时不做闭包遍历。
+            return item.facts.isJasna
         case .lada:
             return item.tags.contains("Lada") || item.playPath.contains("/lada")
         case .ltx:
             // 日本区两大源之一：LTX 系（含 LTX 4K）
-            return item.tags.contains("LTX无码破解")
-                || item.tags.contains("LTX") || item.tags.contains("LTX4K")
-                || item.playPath.contains("/ltx/")
+            return item.facts.isLTX
         case .lada4k:
             return item.tags.contains("Lada4K")
         case .ltx4k:

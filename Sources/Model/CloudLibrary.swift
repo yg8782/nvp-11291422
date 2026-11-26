@@ -604,6 +604,19 @@ final class CloudLibrary {
             || s.contains("中文") || s.contains("欧美")
     }
 
+    /// 115 里「Sophia Locke / 索菲娅」这类目录：她本人的片都收在这儿。
+    ///
+    /// 为什么按目录认：她这批片是各家上传者自己起的名字，一半以上文件名里
+    /// 根本不写她的名字（`Madrid Shoot BTS 1080p.mp4` 这种），只看片名会漏掉一半。
+    nonisolated static func isSophiaFolder(_ name: String) -> Bool {
+        let low = name.lowercased()
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") {
+            return true
+        }
+        let flat = low.filter { $0.isLetter || $0.isNumber }
+        return flat.contains("sophia") && flat.contains("locke")
+    }
+
     /// 115 里「LTX与LADA无码破解合集」这类目录：整块镜像成一格。
     ///
     /// 认法：目录名里 LTX 和 LADA 两个词都在（大小写、中间带不带空格都算），
@@ -1675,6 +1688,11 @@ final class CloudLibrary {
             }
             if !n.res.isEmpty { tags.append(n.res) }
             if n.is4K && !tags.contains("4K") { tags.append("4K") }
+            // 索菲娅专区：她的片有的存在「Sophia Locke」目录下、文件名本身不带她名字，
+            // 只看片名会漏一半。这里按目录补一个标，专区才收得全。
+            if CloudLibrary.isSophiaFolder(n.folder) && !tags.contains("Sophia Locke") {
+                tags.append("Sophia Locke")
+            }
             // 老库里扫进来的欧美片（那时还没有「115·欧美」这一区）：按片名再认一遍，
             // 认得出的补上「欧美」标，欧美区不用重新扫网盘也能收全
             if !tags.contains("欧美"), CloudLibrary.isWesternNode(n) {
@@ -1713,6 +1731,9 @@ final class CloudLibrary {
             let json: [String: Any] = [
                 "id": n.id,
                 "title": n.title,
+                // 真文件名也要带上：片名是加工过的，索菲娅这类「按文件名认人」、
+                // 字幕找同名 srt、去重洗片名全靠它。
+                "fname": n.title,
                 "code": n.code,
                 "cover": "",
                 "date": n.date,
@@ -1945,3 +1966,101 @@ final class CloudLibrary {
             .map { (code: $0.code, cat: $0.cat) }
     }
 }
+
+#if targetEnvironment(simulator)
+// MARK: - 模拟器自检：灌一份真实片单
+
+extension CloudLibrary {
+    /// 自检专用（真机不编进来）。
+    ///
+    /// 以前自检是直接把 `[VideoItem]` 塞进主片单，标签是手写的 —— 那等于绕过
+    /// 「扫盘 → 打标 → 归类 → 去重」这一整条真逻辑，量出来的专区数、封面命中、
+    /// 番号全都不代表用户装上的样子（上一轮报告里「LTXDA 0 条」就是这么来的）。
+    ///
+    /// 现在改成写 115 节点，再走 `videoItems` 那条正路：标签怎么打、合集怎么归、
+    /// 索菲娅怎么认，全按真实代码跑。
+    func nvSeedFromBundle() {
+        var seeded: [Node] = []
+
+        if let url = Bundle.main.url(forResource: "115-jp", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let raw = obj["items"] as? [[String: Any]] {
+            for (i, r) in raw.enumerated() {
+                guard let pc = r["pc"] as? String, pc.count > 5 else { continue }
+                // code 一律按**当前**规则从真文件名重算：样本里那份 code 是
+                // 导出时按老规则算的，直接拿来用就测不出规则改没改对。
+                let name = (r["n"] as? String) ?? (r["title"] as? String) ?? ""
+                var code = JavCode.extract(from: name)
+                if code.isEmpty { code = (r["code"] as? String) ?? "" }
+                seeded.append(Node(id: pc,
+                                   title: (r["title"] as? String) ?? name,
+                                   code: code,
+                                   cat: (r["cat"] as? String) ?? "115·无码破解",
+                                   res: (r["res"] as? String) ?? "",
+                                   size: Int64((r["size"] as? Int) ?? 0),
+                                   date: (r["date"] as? String) ?? "",
+                                   folder: (r["folder"] as? String) ?? "",
+                                   h: (r["h"] as? Int) ?? 0,
+                                   src: (r["src"] as? String) ?? "",
+                                   alts: nil,
+                                   cid: nil))
+                _ = i
+            }
+        }
+
+        // LTXDA 合集：真库里有这么个目录，抽样几条并进来，专区的命名 / 只显示番号
+        // / 封面按番号对，才能在同一份报告里验到。
+        for (i, base) in seeded.filter({ $0.cat == "115·LTX" }).prefix(40).enumerated() {
+            var n = base
+            n.id = "simltxda\(i)"
+            n.cat = "115·LTX&LADA合集"
+            n.folder = "LTX&LADA合集"
+            seeded.append(n)
+        }
+        // 欧美TVB 中文合集：那格全是 115 里「历年欧美TVB 4K 中文合集」目录下的片。
+        for (i, base) in seeded.filter({ $0.cat == "115·4K无码" && $0.src != "LTX" }).prefix(30).enumerated() {
+            var n = base
+            n.id = "simeutvb\(i)"
+            n.cat = "115·欧美TVB中文合集"
+            n.folder = "历年欧美TVB 4K 中文合集"
+            n.res = "4K"
+            n.h = 2160
+            seeded.append(n)
+        }
+        // 索菲娅：4 部片 × 3 个版本（4K / 1080 / 1080 中字）= 12 条，去重后应正好 4 条。
+        // 再加 2 条放在「Sophia Locke」目录下、文件名不带她名字的：专区的目录识别要靠它验。
+        let titles = ["Sophia Locke - First Time",
+                      "Sophia Locke - Pool Day",
+                      "Sophia Locke - Night Shift",
+                      "Sophia Locke - Office Hours"]
+        let versions: [(String, Int, Int64)] = [("4K", 2160, 8_000_000_000),
+                                                ("1080P", 1080, 3_000_000_000),
+                                                ("1080P 中字", 1080, 3_100_000_000)]
+        for (i, t) in titles.enumerated() {
+            for (j, v) in versions.enumerated() {
+                seeded.append(Node(id: "simsophia\(i)\(j)",
+                                   title: "\(t) \(v.0)",
+                                   code: "",
+                                   cat: "115·欧美",
+                                   res: j == 0 ? "4K" : "1080P",
+                                   size: v.2, date: "",
+                                   folder: "Sophia Locke",
+                                   h: v.1, src: "", alts: nil, cid: nil))
+            }
+        }
+        for (i, t) in ["Madrid Shoot BTS", "Poolside Session"].enumerated() {
+            seeded.append(Node(id: "simsophiaDir\(i)", title: "\(t) 1080p",
+                               code: "", cat: "115·欧美", res: "1080P",
+                               size: 2_500_000_000, date: "", folder: "Sophia Locke",
+                               h: 1080, src: "", alts: nil, cid: nil))
+        }
+
+        guard !seeded.isEmpty else { return }
+        nodes = seeded
+        save()
+        refreshCodes()
+        NVTrace.mark("selfcheck-seed", "灌了 \(nodes.count) 个 115 节点")
+    }
+}
+#endif

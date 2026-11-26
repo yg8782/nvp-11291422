@@ -543,6 +543,11 @@ final class AppStore: ObservableObject {
                            && merged.last?.id == items.last?.id)
         hiddenCardCount = out.hiddenCount
         items = merged
+        // 先把片单交给界面（用户马上能看到卡），再在后台把「切区要现算的重活」
+        // 预热掉（判 4K / 判中字 / 去重键 / 认厂牌）。放这儿而不是 mergeAll 里：
+        // 预热要一秒多，压在前头会让首屏晚一秒才出来。
+        let warmSnapshot = merged
+        DispatchQueue.global(qos: .utility).async { VideoItem.warmFacts(warmSnapshot) }
         searchHayCache.removeAll(keepingCapacity: true)
         resolvePackCoverOwners(merged)
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
@@ -1358,7 +1363,9 @@ final class AppStore: ObservableObject {
         }
         let list = computeFiltered()
         filterCache = list
-        if filterCacheDict.count >= 10 { filterCacheDict.removeAll(keepingCapacity: true) }
+        // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
+        // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
+        if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
         filterCacheDict[sig] = list
         // 签名便宜，用来判断主屏要不要重新排队补封面
         listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
