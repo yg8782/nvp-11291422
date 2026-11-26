@@ -12,7 +12,7 @@ import SwiftUI
 /// 所有子系统（片墙 / 主库合并 / 官网总账 / 115 登录 / 封面）都排进 `afterFirstFrame`，
 /// 等第一帧真画出来了再依次放行。
 ///
-/// 另外自带一个熔断：连着两轮没走到首帧（也就是上次死在启动路上），
+/// 另外自带一个熔断：上一轮没走到首帧（也就是上次死在启动路上），
 /// 这一轮按安全模式起 —— 只画界面和锁屏，一个数据源都不碰，
 /// 让用户至少能进设置、把诊断日志导出来。点提示条上那颗按钮再恢复。
 final class BootGate {
@@ -33,8 +33,9 @@ final class BootGate {
         let d = UserDefaults.standard
         let attempts = d.integer(forKey: attemptKey)
         let reached = d.bool(forKey: okKey)
-        // 上一轮没走到首帧：计数往上走。连着两轮 = 稳定复现，这一轮走安全模式。
-        safeMode = (attempts >= 2 && !reached)
+        // 上一轮没走到首帧（死在启动路上）→ **这一轮直接安全模式**。
+        // 别让用户连崩两三次才有救：崩一次，下次就能进得来。
+        safeMode = (attempts >= 1 && !reached)
         d.set(attempts + 1, forKey: attemptKey)
         d.set(false, forKey: okKey)
     }
