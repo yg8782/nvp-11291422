@@ -1193,6 +1193,10 @@ struct SettingsView: View {
                             NVTraceCard()
                         }
 
+                        section("自检") {
+                            NVSelfCheckCard()
+                        }
+
                         Color.clear.frame(height: 30)
                     }
                     .padding(.horizontal, 26)

@@ -1294,11 +1294,24 @@ final class AppStore: ObservableObject {
 
     /// 截帧补上来一张：封面 URL 那层缓存整批作废，让卡片换成新图。
     /// 只在真的截到新图时调（一次启动最多几条到几十条），不会一直重算。
+    /// 后台补到一张新图（115 截帧 / 补图队列）就要把封面地址缓存作废一次。
+    ///
+    /// 但截帧是一张一张回来的：一张就是「清空全表 + 通知整屏重算」，
+    /// 一屏一百多张卡跟着抖一百多次，滑起来自然一顿一顿。
+    /// 这里合并成「攒一小会儿、一次性刷」，一批新图一起上来，界面只重画一次。
+    private var coverRefreshWork: DispatchWorkItem?
+
     func refreshCoverCache() {
-        coverURLCache.removeAll(keepingCapacity: true)
-        coverURLNil.removeAll(keepingCapacity: true)
-        coverURLRev = -1
-        objectWillChange.send()
+        coverRefreshWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.coverURLCache.removeAll(keepingCapacity: true)
+            self.coverURLNil.removeAll(keepingCapacity: true)
+            self.coverURLRev = -1
+            self.objectWillChange.send()
+        }
+        coverRefreshWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
     }
 
     /// 搜索词去抖。停手 0.22 秒之后才把关键词交给筛选；

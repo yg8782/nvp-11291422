@@ -1,0 +1,182 @@
+name: Sim Check (iPad 模拟器自检)
+
+# 为什么要有这条流水线：
+# 前面几轮改完只能靠「云端编译通过」交差，装上却还是老样子——
+# 编译过 ≠ 跑得起来、更 ≠ 不卡。这里在云端的 macOS 上真开一台 iPad 模拟器，
+# 装上、启动、让它自己切一遍所有专区，把耗时/卡顿/封面统计写成 JSON 取出来。
+# 出包之前先看这份报告，不再拿「应该没问题」当结论。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Sources/**'
+      - 'Resources/**'
+      - 'project.yml'
+      - '.github/workflows/simcheck.yml'
+
+concurrency:
+  group: simcheck-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simcheck:
+    name: 模拟器跑一遍
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+
+      - name: 选 Xcode
+        run: |
+          set -e
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          elif [ -d /Applications/Xcode_16.3.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.3.app
+          fi
+          xcodebuild -version
+          xcrun simctl list runtimes || true
+
+      - name: 装 xcodegen
+        run: |
+          set -e
+          if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
+          xcodegen --version
+
+      - name: 缓存 SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            build/SourcePackages
+          key: spm-sim-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-sim-${{ runner.os }}-
+            spm-${{ runner.os }}-
+
+      - name: 生成工程
+        run: |
+          set -e
+          xcodegen generate --spec project.yml
+          ls -d NightVault.xcodeproj
+
+      - name: 解析解码库
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -derivedDataPath "$PWD/build" || true
+
+      - name: 编模拟器版
+        run: |
+          set -e
+          set +e
+          xcodebuild \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -quiet build > /tmp/simbuild.log 2>&1
+          RC=$?
+          tail -60 /tmp/simbuild.log
+          echo "编译退出码: $RC"
+          if [ "$RC" -ne 0 ]; then
+            echo "==== 错误行 ===="
+            grep -E "error:" /tmp/simbuild.log | sort -u | head -40
+            exit 1
+          fi
+          ls -d build/Build/Products/Debug-iphonesimulator/*.app
+
+      - name: 起一台 iPad 模拟器
+        id: sim
+        run: |
+          set -e
+          python3 - <<'PY' > /tmp/simchoice.txt
+          import json, subprocess
+          rt = json.loads(subprocess.check_output(["xcrun","simctl","list","runtimes","-j"]))
+          ios = [r for r in rt["runtimes"] if r.get("isAvailable") and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS")]
+          # 优先 iOS 16（用户那台 iPad Pro 2017 的天花板就是 16），没有就退到最新的
+          ios.sort(key=lambda r: r["version"], reverse=True)
+          pick = None
+          for r in ios:
+              if r["version"].split(".")[0] == "16":
+                  pick = r; break
+          if pick is None and ios: pick = ios[0]
+          if pick is None:
+              print(""); print(""); raise SystemExit
+          dt = json.loads(subprocess.check_output(["xcrun","simctl","list","devicetypes","-j"]))
+          pads = [d for d in dt["devicetypes"] if "iPad" in d["name"]]
+          def score(d):
+              n = d["name"]
+              for i, key in enumerate(["iPad Pro 12.9-inch (6th generation)", "iPad Pro 12.9-inch (5th generation)", "iPad Pro 11-inch"]):
+                  if key in n: return i
+              return 90
+          pads.sort(key=score)
+          print(pick["identifier"])
+          print(pads[0]["identifier"] if pads else "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M4-16GB")
+          print(pick["name"])
+          PY
+          RUNTIME=$(sed -n '1p' /tmp/simchoice.txt)
+          DEVICE=$(sed -n '2p' /tmp/simchoice.txt)
+          RNAME=$(sed -n '3p' /tmp/simchoice.txt)
+          echo "运行时: $RNAME ($RUNTIME)"
+          echo "机型: $DEVICE"
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
+          echo "device=$DEVICE" >> "$GITHUB_OUTPUT"
+          echo "rname=$RNAME" >> "$GITHUB_OUTPUT"
+          UDID=$(xcrun simctl create "NVCheck" "$DEVICE" "$RUNTIME")
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "模拟器: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: 装上并启动（带上自检参数）
+        id: run
+        run: |
+          set -e
+          UDID="${{ steps.sim.outputs.udid }}"
+          APP=$(ls -d build/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          echo "app: $APP"
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" com.nightvault.player -nvSelfCheck || echo "启动失败"
+          sleep 25
+          xcrun simctl io "$UDID" screenshot shot-01-启动.png || true
+          sleep 45
+          xcrun simctl io "$UDID" screenshot shot-02-自检中.png || true
+          sleep 45
+          xcrun simctl io "$UDID" screenshot shot-03-自检后.png || true
+
+      - name: 取自检报告
+        run: |
+          set -e
+          UDID="${{ steps.sim.outputs.udid }}"
+          mkdir -p simcheck
+          DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          echo "容器: $DATA"
+          if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck.json" ]; then
+            cp "$DATA/Documents/nv-selfcheck.json" simcheck/
+            echo "===== 自检报告 ====="
+            cat simcheck/nv-selfcheck.json
+          else
+            echo "!! 没拿到自检报告"
+          fi
+          xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "NightVault"' > simcheck/app.log 2>&1 || true
+          grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
+          xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
+
+      - name: 上传证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simcheck-evidence
+          path: |
+            shot-*.png
+            simcheck/**
+            /tmp/simbuild.log
+          if-no-files-found: warn

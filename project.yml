@@ -32,6 +32,7 @@ targets:
       - path: Sources/Model/CloudLibrary.swift
       - path: Sources/Model/JavCode.swift
       - path: Sources/Model/NVTrace.swift
+      - path: Sources/Model/NVSelfCheck.swift
       - path: Sources/Model/WesternScene.swift
       - path: Sources/Model/Cloud115Offline.swift
       - path: Sources/Model/Cloud115OfflineKernel.swift
@@ -129,6 +130,7 @@ targets:
       - path: Sources/UI/MagnetLibraryView.swift
       - path: Sources/UI/MagnetDetailView.swift
       - path: Sources/UI/SiteVerifyView.swift
+      - path: Sources/UI/NVSelfCheckView.swift
       - path: Sources/UI/SophiaSpecialView.swift
       - path: Resources/Assets.xcassets
       - path: Resources/115-jp.json
@@ -167,8 +169,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.317.0"
-        CURRENT_PROJECT_VERSION: "364"
+        MARKETING_VERSION: "4.318.0"
+        CURRENT_PROJECT_VERSION: "365"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

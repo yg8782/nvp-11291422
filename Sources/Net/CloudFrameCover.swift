@@ -74,8 +74,14 @@ enum CloudFrameCover {
     }
 }
 
-/// 截帧队列：一次最多两张，失败过的这次启动不再重试。
+/// 截帧队列：一次最多两三条，失败过的过一阵允许再来。
 /// 只给「滚到眼前、又确实没图」的卡片用，不抢播放的带宽。
+///
+/// 2026-11-26 修一个真 bug：以前写的是
+/// `guard active < limit else { return }` —— 队列占满时**后来的请求直接被丢掉**，
+/// 而且卡片那一次失败回调只来一遍，这张图就永远不会再被排上。
+/// 「欧美TVB 中文合集」那种一格几百条全靠截帧的区，结果就是九成一直空着。
+/// 现在改成排队：满了就挂着，位置空出来接着做。
 @MainActor
 final class CloudFrameQueue: ObservableObject {
     static let shared = CloudFrameQueue()
@@ -84,27 +90,52 @@ final class CloudFrameQueue: ObservableObject {
     @Published private(set) var rev = 0
     private var done: Set<String> = []
     private var busy: Set<String> = []
-    private var failed: Set<String> = []
+    /// 失败时间。以前是一次失败就整轮不再试；115 登录态晚到、或者网络抖一下，
+    /// 那一格就永久空了。现在过 10 分钟允许再来一次。
+    private var failed: [String: Date] = [:]
+    private var pending: [String] = []
     private var active = 0
-    private let limit = 2
+    private var limit: Int { NVDevice.compact ? 2 : 3 }
+
+    /// 自检要看这几个数
+    private(set) var okCount = 0
+    private(set) var failCount = 0
+
+    var statsLine: String {
+        "截帧：已存 \(done.count) · 排队 \(pending.count) · 进行中 \(active) · 失败 \(failCount)"
+    }
 
     func request(_ pickcode: String) {
         let pc = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pc.count >= 8, pc.count <= 40 else { return }
-        guard !done.contains(pc), !busy.contains(pc), !failed.contains(pc) else { return }
-        guard active < limit else { return }
-        busy.insert(pc)
-        active += 1
-        Task { [weak self] in
-            let url = await CloudFrameCover.grab(pc)
-            guard let self else { return }
-            self.active -= 1
-            self.busy.remove(pc)
-            if url != nil {
-                self.done.insert(pc)
-                self.rev &+= 1
-            } else {
-                self.failed.insert(pc)
+        guard !done.contains(pc), !busy.contains(pc) else { return }
+        if let t = failed[pc], Date().timeIntervalSince(t) < 600 { return }
+        guard !pending.contains(pc) else { return }
+        guard pending.count < 600 else { return }
+        pending.append(pc)
+        pump()
+    }
+
+    private func pump() {
+        while active < limit, !pending.isEmpty {
+            let pc = pending.removeFirst()
+            if done.contains(pc) || busy.contains(pc) { continue }
+            busy.insert(pc)
+            active += 1
+            Task { [weak self] in
+                let url = await CloudFrameCover.grab(pc)
+                guard let self else { return }
+                self.active -= 1
+                self.busy.remove(pc)
+                if url != nil {
+                    self.done.insert(pc)
+                    self.okCount += 1
+                    self.rev &+= 1
+                } else {
+                    self.failed[pc] = Date()
+                    self.failCount += 1
+                }
+                self.pump()
             }
         }
     }

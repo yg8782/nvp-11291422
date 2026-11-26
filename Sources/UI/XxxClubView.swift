@@ -28,8 +28,7 @@ struct XxxClubView: View {
     /// 片墙一屏交给界面多少张。
     /// 以前是一次把四千多张卡全塞进 ForEach：光「备数据 + 网格记账」就要一两秒，
     /// 切进这一区那阵卡就是这么来的。现在先给 120 张，滑到底再要下一批。
-    @State private var renderCap = 120
-    private var wallCards: [VideoItem] { Array(shown.prefix(renderCap)) }
+    @State private var renderCap = NVDevice.compact ? 72 : 120
     /// 「本地已下载完成」那张清单
     @State private var showLocalDone = false
     /// 站点体检结果（「查站」那张纸）
@@ -1058,8 +1057,12 @@ struct XxxClubView: View {
     }
 
     private var content: some View {
-        Group {
-            if club.running && shown.isEmpty {
+        // 这一页每画一次 body，`shown` 以前会被问五六遍（三个 if 判断 + 网格 + 底部按钮），
+        // 每一遍都是拿四千多条重筛一遍。A10X 上这就是「一进来先僵一下」。
+        // 现在一次算好，往下传。
+        let list = shown
+        return Group {
+            if club.running && list.isEmpty {
                 VStack(spacing: 14) {
                     ProgressView().tint(Theme.gold).scaleEffect(1.2)
                     Text(club.phase.isEmpty ? "正在抓片单…" : club.phase)
@@ -1067,7 +1070,7 @@ struct XxxClubView: View {
                         .foregroundColor(Theme.dim)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if shown.isEmpty {
+            } else if list.isEmpty {
                 EmptyStateView(icon: "bolt.horizontal.circle",
                                title: emptyTitle,
                                detail: emptyDetail,
@@ -1082,14 +1085,15 @@ struct XxxClubView: View {
                     }
                 }
             } else {
-                grid
+                grid(list)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var grid: some View {
+    private func grid(_ list: [VideoItem]) -> some View {
         GeometryReader { geo in
+            let cards = Array(list.prefix(renderCap))
             let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
             let gap = cover.gap
             // 这一面墙全是欧美片：卡片按官网横版剧照的规格(1256×704 -> 16:9)摆。
@@ -1122,7 +1126,7 @@ struct XxxClubView: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: gap), count: cols),
                               alignment: .leading,
                               spacing: 24) {
-                        ForEach(wallCards) { item in
+                        ForEach(cards) { item in
                             VideoCard(item: item,
                                       coverURL: store.coverURL(for: item, thumb: !wantBigCover),
                                       record: store.record(for: item),
@@ -1153,11 +1157,11 @@ struct XxxClubView: View {
                     }
                     .padding(.horizontal, 26)
 
-                    if shown.count > wallCards.count {
+                    if list.count > cards.count {
                         Button {
-                            renderCap = min(renderCap + 120, shown.count)
+                            renderCap = min(renderCap + 120, list.count)
                         } label: {
-                            Text("再看一批（还有 \(shown.count - wallCards.count) 部）")
+                            Text("再看一批（还有 \(list.count - cards.count) 部）")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(Theme.gold)
                                 .frame(maxWidth: .infinity)

@@ -165,7 +165,9 @@ struct CoverImage: View {
             // 满屏黑卡片有一半是这么来的，不是站上没图。
             // 现在自己隔几秒重试两次，实在取不到才落占位。
             var img: UIImage?
-            for (i, wait) in [0.0, 3.0, 9.0].enumerated() {
+            // 重试窗口别拖太散：以前 0 / 3 / 9 秒，一张失败图要占着一个任务 12 秒，
+            // 一屏 120 张全失败时就是几百个任务在后台排队 —— 老机器越滑越堵。
+            for (i, wait) in [0.0, 2.0, 5.0].enumerated() {
                 if wait > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                     if Task.isCancelled { return }

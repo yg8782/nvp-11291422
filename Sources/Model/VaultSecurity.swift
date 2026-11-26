@@ -88,6 +88,11 @@ final class VaultSecurity: ObservableObject {
         } else {
             unlocked = Defaults.unlocked
         }
+        // 自检模式（只有模拟器构建里才可能带这个参数）：直接进主界面，
+        // 不然流水线停在「设一个口令」的锁屏上，什么都测不到。
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-nvSelfCheck") { unlocked = true }
+        #endif
         startMonitoring()
     }
 

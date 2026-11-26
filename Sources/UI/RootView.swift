@@ -36,7 +36,7 @@ struct RootView: View {
     @ObservedObject private var localOnly = LocalOnlyMode.shared
     /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
     /// 一千多部一次交给 ForEach，光备数据在 A10X 上就是肉眼可见的一下卡。
-    @State private var renderCap = 150
+    @State private var renderCap = NVDevice.compact ? 90 : 150
     /// 上一轮整个进程被打死时留下的那一行（crash-signal 11 · 最后一步 xxx）。
     /// 装上新版还闪的话，顶上这条红条点一下就能复制发过来 —— 不用再翻设置、更不用猜。
     @State private var crashLine = ""
@@ -175,12 +175,19 @@ struct RootView: View {
                 await store.reload()
             }
         }
+        .task {
+            // 自检：云端 iPad 模拟器自动跑；真机只在带 -nvSelfCheck 时才跑。
+            // 界面先上屏，等三秒再开始切区，免得把启动本身的耗时算进去。
+            guard NVSelfCheck.autoOnLaunch else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await NVSelfCheck.shared.runTour(store: store, reason: "启动")
+        }
         .onChange(of: showSettings) { open in
             // 设置页里可能刚改过「主屏封面大小」。关掉时读一次新值，网格当场重排，
             // 不用退出 App 再进。
             if !open { coverLevel = KernelSettings.coverSize.rawValue }
         }
-        .onChange(of: store.section) { _ in renderCap = 150 }
+        .onChange(of: store.section) { _ in renderCap = NVDevice.compact ? 90 : 150 }
         // 后台截到一帧视频画面（115 里那些生来没图的片）：把封面缓存作废一次，
         // 卡片当场换上这张。不订阅的话得等滚出去再滚回来才变。
         .onReceive(CloudFrameQueue.shared.$rev) { _ in
