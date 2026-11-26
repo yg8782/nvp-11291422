@@ -127,7 +127,13 @@ final class MagnetLibrary: ObservableObject {
     static let shared = MagnetLibrary()
 
     nonisolated static let site = "https://magnet-vault.web.zaka.live"
-    nonisolated static let dataURL = URL(string: "https://magnet-vault.web.zaka.live/nv-magnets.json")!
+    /// 每小时换一个查询串：站上那份 json 由后台每天生成，CDN 会缓存旧的那份。
+    /// 以前固定地址 + 缓存头一压，客户端拿到的就一直是几天前的内容
+    /// （用户看到的「每天更新只更到 25 号」有这一半原因）。
+    nonisolated static var dataURL: URL {
+        let h = Int(Date().timeIntervalSince1970 / 3600)
+        return URL(string: "https://magnet-vault.web.zaka.live/nv-magnets.json?h=\(h)")!
+    }
 
     /// 图片地址带一个版本参数。
     ///

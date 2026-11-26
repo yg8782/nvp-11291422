@@ -134,7 +134,27 @@ enum MagnetParse {
     /// 结果就是「点某家的图标，下面出来的不是这家的片」。
     ///
     /// 返回：厂名 / `""`（开头明确是别家）/ `nil`（开头没写厂牌，认不出）
+    /// 厂牌 / 日期解析的缓存。
+    ///
+    /// 这两条在「并片墙」时对四千多条各跑一遍，一跑就是 5 秒多全压在主线程上
+    /// （自检里「并片墙（本地索引）5.4s」就是它）。同一个片名在整轮里会被反复问
+    /// （并索引 / 重修片墙 / 官网海报换代），算过就别再算一遍。
+    private static var studioMemo: [String: String?] = [:]
+    private static let studioMemoLock = NSLock()
+
     static func studioLeading(_ title: String) -> String? {
+        studioMemoLock.lock()
+        if let hit = studioMemo[title] { studioMemoLock.unlock(); return hit }
+        studioMemoLock.unlock()
+        let v = studioLeadingUncached(title)
+        studioMemoLock.lock()
+        if studioMemo.count > 30000 { studioMemo.removeAll(keepingCapacity: true) }
+        studioMemo[title] = v
+        studioMemoLock.unlock()
+        return v
+    }
+
+    private static func studioLeadingUncached(_ title: String) -> String? {
         let parts = title.split(whereSeparator: { " ._-—–·[]()【】/\\|,;:".contains($0) })
         guard let first = parts.first else { return nil }
         let one = flatLower(String(first))
@@ -202,7 +222,22 @@ enum MagnetParse {
     static let dateDayFirstRE = try! NSRegularExpression(
         pattern: "(?<!\\d)(\\d{2})[.\\-_ ](\\d{2})[.\\-_ ](20\\d{2})(?!\\d)", options: [])
 
+    private static var dateMemo: [String: String] = [:]
+    private static let dateMemoLock = NSLock()
+
     static func date(_ text: String) -> String {
+        dateMemoLock.lock()
+        if let hit = dateMemo[text] { dateMemoLock.unlock(); return hit }
+        dateMemoLock.unlock()
+        let v = dateUncached(text)
+        dateMemoLock.lock()
+        if dateMemo.count > 30000 { dateMemo.removeAll(keepingCapacity: true) }
+        dateMemo[text] = v
+        dateMemoLock.unlock()
+        return v
+    }
+
+    private static func dateUncached(_ text: String) -> String {
         let ns = text as NSString
         let all = NSRange(location: 0, length: ns.length)
         if let m = date4RE.firstMatch(in: text, range: all), m.numberOfRanges >= 4 {

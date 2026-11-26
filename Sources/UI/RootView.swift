@@ -32,6 +32,8 @@ struct RootView: View {
     @State private var officialTick = 0
     /// 片墙（XXXClub）本体：只为了官网总账更新后这一排能刷出来
     @ObservedObject private var club = XxxClub.shared
+    /// 磁力库：分类条上那一格的数字要跟着它更新（它自己的页里另有一份）
+    @ObservedObject private var magnets = MagnetLibrary.shared
     /// 只留本地：开着的时候顶栏挂一个小标，别让人忘了自己在断网状态
     @ObservedObject private var localOnly = LocalOnlyMode.shared
     /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
@@ -73,7 +75,7 @@ struct RootView: View {
                     if store.section == .home && store.category == .eutvb {
                         weeklyBar
                     }
-                    if store.section == .favorite && store.favMissingCount > 0 {
+                    if store.section == .favorite && (!store.favorites.isEmpty || !store.favCards.isEmpty) {
                         favoriteFixBar
                     }
                     if store.section == .home && store.hiddenCardCount > 0
@@ -526,25 +528,38 @@ struct RootView: View {
     /// 以前这几条就是几格「这一条的卡片信息没存下来」，摆到天荒地老也没人管。
     private var favoriteFixBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "heart.slash")
+            Image(systemName: "heart.text.square")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Theme.gold.opacity(0.85))
-            Text(store.favFixing
-                 ? "正在按哈希去站上找…"
-                 : "有 \(store.favMissingCount) 条只剩哈希，片名和封面没存下来")
+            Text(store.favFixing ? "正在按哈希去站上找…" : store.favCheckupText)
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.dim)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Spacer(minLength: 6)
-            Button {
-                Task { await store.fixOneMissingFavorite() }
-            } label: {
-                Text(store.favFixing ? "找着…" : "联网补回来")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(store.favFixing ? Theme.dim.opacity(0.6) : Theme.gold)
+            // 对不上的那几条（片库没这条、封面也空）：一键藏起来 / 放回来。
+            // 收藏本身一条不动，只是这一页先不摆那些点不开的灰板。
+            if store.favCheckup.missing > 0 {
+                Button {
+                    store.favHideMissing.toggle()
+                } label: {
+                    Text(store.favHideMissing ? "显示灰卡" : "隐藏灰卡")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.gold)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .disabled(store.favFixing)
+            if store.favMissingCount > 0 {
+                Button {
+                    Task { await store.fixOneMissingFavorite() }
+                } label: {
+                    Text(store.favFixing ? "找着…" : "联网补回来")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(store.favFixing ? Theme.dim.opacity(0.6) : Theme.gold)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.favFixing)
+            }
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 6)
@@ -1241,6 +1256,7 @@ struct RootView: View {
                                           },
                                           canDeleteInCloud: item.source == "115",
                                           onDeleteInCloud: { pendingCloudDelete = item })
+                                    .opacity(store.section == .favorite && store.isFavGrey(item) ? 0.42 : 1)
                             }
 
                             // 哨兵格：LazyVGrid 只在它快滑进屏幕时才会创建这一格，

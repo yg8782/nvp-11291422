@@ -2157,6 +2157,19 @@ final class AppStore: ObservableObject {
     private var catCountCache: [String: Int] = [:]
 
     func count(for category: VaultCategory) -> Int {
+        // 三格不吃主片单：磁力库、XXXClub 片墙、索菲娅专区各有自己的数据源。
+        // 以前它们都走 `category.matches`（那三格故意 return false，别让主库筛一遍），
+        // 结果分类条上永远是 0 —— 用户看到的「索菲娅专区一直 0」就是这个。
+        switch category {
+        case .sophia:
+            return SophiaVault.pickCached(from: items).count
+        case .magnet:
+            return MagnetLibrary.shared.items.count
+        case .xxxclub:
+            return XxxClub.shared.cards.count
+        default:
+            break
+        }
         if let hit = catCountCache[category.rawValue] { return hit }
         // 一次遍历把所有专区都数出来。
         //
@@ -2218,17 +2231,182 @@ final class AppStore: ObservableObject {
     /// 主库一重组（下完的片 id 变了、片墙撤卡、扫盘换了 pickcode），收藏就整批消失。
     /// 现在**快照就是收藏本身** —— 收藏那一刻存下的整张卡，主库认得到就换成能播的那条，
     /// 认不到原样摆着。只要点过心形，这一页就一定看得见它。
+    // MARK: - 收藏自愈（按番号接回 / 空封面标灰 / 收藏页体检）
+    //
+    // 用户 11-26 报的那 38 条收藏里有 11 条对不上：115 那边改了编号、换了目录，
+    // 或者片子真没了。以前只能导文件给我人工对，App 里看不出来也处理不了。
+    // 这一坨做三件事：
+    //   1. 按番号把「换了编号的同一条片」自动接回（主库那条能播、有封面）
+    //   2. 对不上的标记出来（卡片灰掉），可以一键隐藏
+    //   3. 收藏页给一份体检数字：在库 / 已接回 / 不在库
+
+    /// 收藏里「片库里找不到」的那几条是不是先藏起来（只影响收藏页显示，不取消收藏）
+    @Published var favHideMissing: Bool = UserDefaults.standard.bool(forKey: "nv.fav.hideMissing") {
+        didSet {
+            UserDefaults.standard.set(favHideMissing, forKey: "nv.fav.hideMissing")
+            invalidateFilter()
+        }
+    }
+
+    struct FavCheckup {
+        var total = 0
+        var inLibrary = 0
+        var healed = 0
+        var missing = 0
+    }
+
+    private var favCodeIndexCache: [String: VideoItem] = [:]
+    private var favCodeIndexKey = ""
+
+    /// 片库按「番号 → 条目」建一份索引，收藏自愈 / 体检都查它。
+    /// 只在片单真的变了（条数 / 首尾 id）才重建。
+    private func favCodeIndex() -> [String: VideoItem] {
+        let key = "\(items.count)|\(items.first?.id ?? "")|\(items.last?.id ?? "")"
+        if key == favCodeIndexKey { return favCodeIndexCache }
+        var m: [String: VideoItem] = [:]
+        for it in items where it.isNativePlayable {
+            let c = it.code.isEmpty
+                ? VideoItem.guessCode(title: it.title, fileName: it.fileName)
+                : it.code
+            guard !c.isEmpty else { continue }
+            let k = JavCode.matchKey(c)
+            guard k.count >= 4 else { continue }
+            // 同一番号有多版本时留能播优先的那条（115 > 本地 > 其他）
+            if let old = m[k], old.source == "115" { continue }
+            m[k] = it
+        }
+        favCodeIndexCache = m
+        favCodeIndexKey = key
+        return m
+    }
+
+    private var favLibIDCache: Set<String> = []
+    private var favLibIDKey = ""
+
+    /// 片库所有 id（收藏体检用）。三千多条每帧重建成 Set 太贵，缓存一份。
+    private func favLibraryIDs() -> Set<String> {
+        let key = "\(items.count)|\(items.first?.id ?? "")|\(items.last?.id ?? "")"
+        if key == favLibIDKey { return favLibIDCache }
+        favLibIDCache = Set(items.map { $0.id })
+        favLibIDKey = key
+        return favLibIDCache
+    }
+
+    private static func codeOf(_ it: VideoItem) -> String {
+        it.code.isEmpty ? VideoItem.guessCode(title: it.title, fileName: it.fileName) : it.code
+    }
+
+    private static func codeMatch(_ it: VideoItem, in index: [String: VideoItem]) -> VideoItem? {
+        let c = codeOf(it)
+        guard !c.isEmpty else { return nil }
+        return index[JavCode.matchKey(c)]
+    }
+
+    /// 收藏里「片库对不上」的那批 id（灰卡）。给界面用：网格里每张卡都要问一句，
+    /// 所以整批算一次缓存起来 —— 单条现算就是每帧几千次字符串比较。
+    private var favOrphanCache: Set<String> = []
+    private var favOrphanKey = ""
+
+    func favOrphans() -> Set<String> {
+        let key = "\(items.count)|\(items.first?.id ?? "")|\(items.last?.id ?? "")|\(favorites.count)|\(favCards.count)"
+        if key == favOrphanKey { return favOrphanCache }
+        var s = Set<String>()
+        for id in favorites {
+            if let card = favCards[id], favIsOrphan(card) { s.insert(card.id) }
+        }
+        favOrphanCache = s
+        favOrphanKey = key
+        return s
+    }
+
+    func isFavGrey(_ card: VideoItem) -> Bool { favOrphans().contains(card.id) }
+
+    /// 这条收藏现在在片库里还能不能找到（id / 番号 / 片名三条路）。
+    /// 只用来做体检和「灰掉」，不影响收藏本身。
+    func favIsOrphan(_ card: VideoItem) -> Bool {
+        if card.source == "placeholder" { return true }
+        if items.contains(where: { $0.id == card.id }) { return false }
+        if Self.codeMatch(card, in: favCodeIndex()) != nil { return false }
+        return Self.liveMatch(card, in: items) == nil
+    }
+
+    /// 这条收藏有没有封面（没有的那几条在收藏页只能看到一块灰板）
+    func favHasCover(_ card: VideoItem) -> Bool {
+        !card.coverPath.isEmpty || !card.siteCover.isEmpty || coverURL(for: card, thumb: true) != nil
+    }
+
+    /// 收藏体检：在库 / 换了编号已接回 / 片库对不上。
+    var favCheckup: FavCheckup {
+        var c = FavCheckup(total: favorites.count)
+        guard !favorites.isEmpty else { return c }
+        let idx = favCodeIndex()
+        let ids = favLibraryIDs()
+        for id in favorites {
+            guard let card = favCards[id] else { c.missing += 1; continue }
+            if ids.contains(card.id) {
+                c.inLibrary += 1
+                continue
+            }
+            if let hit = Self.codeMatch(card, in: idx) {
+                c.inLibrary += 1
+                if hit.id != card.id { c.healed += 1 }
+            } else if Self.liveMatch(card, in: items) != nil {
+                c.inLibrary += 1
+            } else {
+                c.missing += 1
+            }
+        }
+        return c
+    }
+
+    /// 收藏页顶上那一行要显示的话。体检数字 + 隐藏开关的状态一句话说清。
+    var favCheckupText: String {
+        let c = favCheckup
+        var s = "体检：在库 \(c.inLibrary) 条"
+        if c.healed > 0 { s += " · 换编号接回 \(c.healed)" }
+        if c.missing > 0 { s += " · 对不上 \(c.missing)" }
+        return s
+    }
+
+    /// 进入收藏页时跑一次：把「换了编号的同一条片」按番号接回主库那条。
+    /// 接回后卡片能播、有封面，心形还是原来那颗（收藏键不变）。
+    @discardableResult
+    func healFavoritesByCode() -> Int {
+        guard !favorites.isEmpty else { return 0 }
+        let idx = favCodeIndex()
+        guard !idx.isEmpty else { return 0 }
+        var healed = 0
+        for id in favorites {
+            guard let snap = favCards[id] else { continue }
+            guard let hit = Self.codeMatch(snap, in: idx) else { continue }
+            if hit.id != snap.id {
+                favCards[id] = hit
+                healed += 1
+            }
+        }
+        if healed > 0 {
+            saveFavoriteStore()
+            invalidateFilter()
+        }
+        return healed
+    }
+
     private func favoriteItems() -> [VideoItem] {
         guard !favorites.isEmpty || !favCards.isEmpty else { return [] }
         var out: [VideoItem] = []
         var seen = Set<String>()
 
+        let codeIdx = favCodeIndex()
         for id in favorites {
             // 1) 快照优先
             if let snap = favCards[id] {
                 // 下完的片会从「磁力卡」变成 115 上的另一条（pickcode 变了），
-                // 按片名回主库认一遍，认到就把能播的那条摆上来
-                let card = Self.liveMatch(snap, in: items) ?? snap
+                // 按片名回主库认一遍，认到就把能播的那条摆上来；
+                // 片名对不上的再按番号认（换编号那几条就走这条路）。
+                var card = Self.liveMatch(snap, in: items) ?? snap
+                if card.id == snap.id, let hit = Self.codeMatch(snap, in: codeIdx) {
+                    card = hit
+                }
                 if seen.insert(id).inserted { out.append(card) }
                 continue
             }
@@ -2260,6 +2438,11 @@ final class AppStore: ObservableObject {
         }
 
         out.sort { $0.date > $1.date }
+        // 「片库里对不上 + 没封面」的那几条 = 收藏页一块打不开的灰板。
+        // 用户要的是能一键藏起来（收藏本身不动，关掉开关就回来）。
+        if favHideMissing {
+            out = out.filter { !(favIsOrphan($0) && !favHasCover($0)) }
+        }
         return out
     }
 
@@ -2337,10 +2520,16 @@ final class AppStore: ObservableObject {
     @Published private(set) var favAutoRunning = false
 
     func autoFillFavorites() async {
+        guard !favorites.isEmpty || !favCards.isEmpty else { return }
+
+        // 零、按番号自愈：115 那边换了编号 / 改名的，先把能接回的接回来。
+        //     纯本机查表、幂等、不联网 —— 放在 10 分钟节流之前：
+        //     每次进收藏页都先对齐一遍，看到的就是接回来以后的样子。
+        _ = healFavoritesByCode()
+
         let now = Date().timeIntervalSince1970
         let last = UserDefaults.standard.double(forKey: favAutoKey)
         guard now - last > 10 * 60 else { return }
-        guard !favorites.isEmpty || !favCards.isEmpty else { return }
         UserDefaults.standard.set(now, forKey: favAutoKey)
 
         // 一、封面：收藏里没图的那批（片墙 / 专区进来的卡、115 库条目）

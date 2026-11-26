@@ -547,6 +547,46 @@ struct VideoItem: Identifiable, Hashable {
     ///   · 里面有连字符 / 下划线 / 点，且带数字（`SSIS-503-U-LTX-4K`、`MIAB-678_ltx`）
     ///   · 里面有 FC2
     /// 认不出来的照旧空着，宁可空着也不乱认。
+    /// 那几个「按 115 目录名打上去」的欧美演员名。目录归错了就会串到日本番号片上。
+    static let crossActorLabels: Set<String> = ["Melissa Stratton", "Jessi Rae", "Sophia Locke"]
+
+    /// 日本番号片的错标自愈（见 init 里的调用）。
+    ///
+    /// 只动「认得出是日本番号」的条目：欧美片本来就没有 `XXX-123` 这种番号，
+    /// 所以不会误伤。清掉的是那种「按目录串过来的」演员名 + 欧美区标，
+    /// 顺手补回「无码破解」，免得它从原来那一区里也消失。
+    static func fixCrossLabelledTags(code: String, tags: [String], label: String)
+        -> (tags: [String], label: String) {
+        guard isJapaneseCode(code) else { return (tags, label) }
+        let actorHit = crossActorLabels.contains(label) || tags.contains { crossActorLabels.contains($0) }
+        guard actorHit else { return (tags, label) }
+        var out = tags.filter {
+            !crossActorLabels.contains($0) && $0 != "欧美大厂" && $0 != "欧美" && $0 != "欧美TVB"
+                && $0 != "欧美4K" && $0 != "卡卡欧美中文字幕"
+        }
+        // 原来靠「欧美」那套标进来的，清干净以后还得留在无码破解那一区，
+        // 不然这几条会在所有区里都消失（用户要的是「标签对」，不是「片子没了」）。
+        if !out.contains("无码破解") { out.append("无码破解") }
+        return (out, crossActorLabels.contains(label) ? "" : label)
+    }
+
+    /// `DLDSS-504` / `WANZ-265` 这种（非欧美厂牌的「字母-数字」）。
+    static func isJapaneseCode(_ code: String) -> Bool {
+        let up = code.uppercased().trimmingCharacters(in: .whitespaces)
+        guard let dash = up.firstIndex(of: "-") else { return false }
+        let head = String(up[up.startIndex..<dash])
+        let tail = String(up[up.index(after: dash)...])
+        guard head.count >= 2, head.count <= 6, tail.count >= 2, tail.count <= 5,
+              head.allSatisfy({ $0.isLetter }), tail.allSatisfy({ $0.isNumber }) else { return false }
+        let western: Set<String> = [
+            "BLACKED", "BLACKEDRAW", "TUSHY", "TUSHYRAW", "VIXEN", "DEEPER", "BRAZZERS",
+            "MILFY", "WIFEY", "SLAYED", "REALITYKINGS", "PASSIONHD", "ADULTIME",
+            "JULESJORDAN", "EVILANGEL", "BANGBROS", "PRIVATE", "PORNHUB", "XVIDEOS",
+            "ONLYFANS", "MANYVIDS", "MOFOS", "FAKEHUB", "DORCEL", "DORCELCLUB"
+        ]
+        return !western.contains(head)
+    }
+
     static func guessCode(title: String, fileName: String) -> String {
         for raw in [title, fileName] where !raw.isEmpty {
             if let c = fastCode(in: raw) { return c }
@@ -649,15 +689,29 @@ struct VideoItem: Identifiable, Hashable {
         // ——名字里明明有番号，只是这一路片单没把 code 带过来。
         // 番号一空，卡片上就少一行字、封面按番号对不上、同一部片的 4K/1080 也并不到一起。
         let given = (json["code"] as? String) ?? ""
-        self.code = given.isEmpty ? VideoItem.guessCode(title: rawTitle, fileName: rawFile) : given
+        let resolvedCode = given.isEmpty
+            ? VideoItem.guessCode(title: rawTitle, fileName: rawFile)
+            : given
+        self.code = resolvedCode
         self.coverPath = (json["cover"] as? String) ?? ""
         self.date = (json["date"] as? String) ?? ""
-        self.tags = (json["tags"] as? [String]) ?? []
+        let givenTags = (json["tags"] as? [String]) ?? []
+        let givenLabel = (json["label"] as? String) ?? ""
+        // 标签自愈：日本番号的片被挂上欧美演员名（Melissa Stratton / Jessi Rae / Sophia Locke）。
+        //
+        // 这些条目都在 115 里那几个「演员名」文件夹下（LTX 破解的 DLDSS / WANZ / START 批量
+        // 被塞进同一个目录），扫描按目录名打标，于是卡片上写着欧美演员、进了欧美区。
+        // 认得出番号的是日本片，以番号为准：把演员名 / 欧美那套标清掉。
+        let fixed = VideoItem.fixCrossLabelledTags(
+            code: resolvedCode,
+            tags: givenTags,
+            label: givenLabel)
+        self.tags = fixed.tags
         self.res = (json["res"] as? String) ?? ""
         self.playPath = (json["play"] as? String) ?? ""
         self.embedURL = (json["embed"] as? String) ?? ""
         self.source = (json["source"] as? String) ?? ""
-        self.label = (json["label"] as? String) ?? ""
+        self.label = fixed.label
         self.duration = VideoItem.parseDuration(json["dur"])
         self.pageURL = (json["page"] as? String) ?? ""
         self.actress = (json["actress"] as? String) ?? ""

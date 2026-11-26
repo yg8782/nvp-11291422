@@ -1863,11 +1863,26 @@ final class XxxClub: ObservableObject {
     /// 返回并进来的条数（读不到就是 0）。
     @discardableResult
     func nvIngestCachedFeed() async -> Int {
+        let t0 = CFAbsoluteTimeGetCurrent()
         let c = await XxxClubFeed.cachedItems()
+        let t1 = CFAbsoluteTimeGetCurrent()
         guard !c.isEmpty else { return 0 }
+        // 四千多条的日期 / 厂牌解析以前全在主线程跑（自检里「并片墙」5.4 秒）。
+        // 这一步是纯字符串正则，跟界面无关，先丢后台把缓存焐热，
+        // 主线程再跑 ingest 时全是查表。
+        await Task.detached(priority: .userInitiated) {
+            for it in c {
+                _ = MagnetParse.date(it.title)
+                _ = MagnetParse.studioLeading(it.title)
+            }
+        }.value
+        let t2 = CFAbsoluteTimeGetCurrent()
         ingest(c)
+        let t3 = CFAbsoluteTimeGetCurrent()
         feedCount = c.count
         feedNote = "自检：本地索引 \(c.count) 部"
+        NVTrace.mark("selfcheck-prep",
+                     "片墙 读盘解码 \(Int((t1 - t0) * 1000))ms · 解析预热 \(Int((t2 - t1) * 1000))ms · 合并上屏 \(Int((t3 - t2) * 1000))ms")
         return c.count
     }
 
@@ -1885,6 +1900,16 @@ final class XxxClub: ObservableObject {
         feedCount = r.items.count
         feedNote = r.note
         guard !r.items.isEmpty else { return }
+        // 跟自检那条一样：日期 / 厂牌解析先丢后台（主线程只管合并）
+        if !r.items.isEmpty {
+            let list = r.items
+            await Task.detached(priority: .utility) {
+                for it in list {
+                    _ = MagnetParse.date(it.title)
+                    _ = MagnetParse.studioLeading(it.title)
+                }
+            }.value
+        }
         ingest(r.items)
         Self.feedAt = Date().timeIntervalSince1970
     }
