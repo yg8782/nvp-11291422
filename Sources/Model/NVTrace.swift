@@ -480,6 +480,11 @@ enum NVTrace {
         for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP] {
             signal(sig) { s in
                 nvCrashWrite("crash-signal \(s)")
+                // 4.336/386：光有「最后一步」不够 —— 383 那份日志停在「落地·广播」，
+                // 但那只是主线程最后设的那个值，真正的 trap 可能在后台上万条的预热里。
+                // 这里直接把调用栈写出来：下次崩了，日志里就是「哪个函数第几帧」，
+                // 不用再靠猜。这是独立文件、独立 fd，不碰主日志的锁。
+                nvCrashStackDump()
                 // 4.329/378：记完必须让进程真的退出。
                 // 以前处理完就直接 return —— 信号处理函数返回后会**回到出错那条指令**，
                 // 于是同一个信号再触发一次，无限循环（377 那 337 万行就是这么来的）。
@@ -504,6 +509,11 @@ enum NVTrace {
             let crash = lastCrashLine
             if crash.isEmpty { d.removeObject(forKey: K.crash) } else { d.set(crash, forKey: K.crash) }
             AccountShield.shared.log("夜匣", "上次异常退出，停在：\(last)", level: "warn")
+            // 4.336/386：把上次崩的调用栈搬进主日志。
+            // 主日志会镜像到 Documents（用户在「文件」里取得到），
+            // `.stack` 那份在沙盒 Caches 里他拿不到 —— 搬过来才算真拿到现场。
+            let stack = takeCrashStack()
+            if !stack.isEmpty { note("上次崩溃调用栈：\n\(stack)") }
             // 死在这一段 → 下一次起播先按省内存 + 轻量来
             PlayGuard.evaluate(lastLine: last, crashLine: crash)
         } else {
@@ -537,7 +547,19 @@ enum NVTrace {
             .map(String.init) ?? ""
     }
 
-    /// 上一次启动留下的那条崩溃现场（首页红条显示 / 一键复制用）
+    /// 上一次进程崩时写下的调用栈（读完就清掉，别越积越大）。
+    static func takeCrashStack() -> String {
+        guard let url = fileURL else { return "" }
+        let path = url.path + ".stack"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8),
+              !text.isEmpty else { return "" }
+        try? FileManager.default.removeItem(atPath: path)
+        // 只留最后 24 行：栈顶那几帧就够定位，多余的没必要塞进日志
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return lines.suffix(24).joined(separator: "\n")
+    }
+
+    /// 上次启动留下的那条崩溃现场（首页红条显示 / 一键复制用）
     static var pendingCrash: String {
         UserDefaults.standard.string(forKey: K.crash) ?? ""
     }
@@ -609,5 +631,27 @@ private func nvCrashWrite(_ text: String) {
     // fsync 会把整个进程卡在磁盘上等落盘，崩溃那一刻正好是个「越界 trap 到处乱飞」的现场，
     // 好几个线程一起进来，一个 fsync 就能把退出流程拖过系统的 5 秒线。
     // 写进内核缓冲就够用了 —— 进程被收掉之后这段仍然会落盘，只丢断电那一种情况。
+    Darwin.close(fd)
+}
+
+/// 崩溃那一刻的调用栈（独立文件、独立 fd、不碰主日志那把锁）。
+///
+/// 为什么非要有它：`crash-signal 5 · 最后一步 落地·广播` 只说明「主线程最后设的值」，
+/// 真正 trap 的那一帧可能在后台上万条的预热里 —— 383 就是这样，知道停在哪，
+/// 不知道死在哪一行。这里把栈直接写出来，下次一眼就能看到是哪个函数。
+private var nvStackDumped = false
+
+private func nvCrashStackDump() {
+    if nvStackDumped { return }
+    nvStackDumped = true
+    let stackPath = nvCrashPath + ".stack"
+    let fd = Darwin.open(stackPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+    guard fd >= 0 else { return }
+    let onMain = pthread_main_np() != 0
+    let head = "=== crash stack · \(onMain ? "主线程" : "后台线程") ===\n"
+    head.withCString { _ = Darwin.write(fd, $0, Darwin.strlen($0)) }
+    var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 48)
+    let n = backtrace(&frames, 48)
+    if n > 0 { backtrace_symbols_fd(&frames, n, fd) }
     Darwin.close(fd)
 }

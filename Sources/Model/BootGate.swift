@@ -28,16 +28,31 @@ final class BootGate {
 
     private let attemptKey = "nv.boot.attempt.v1"
     private let okKey = "nv.boot.reachedFrame.v1"
+    /// 上一轮有没有**好好收尾**（正常退到后台 / 正常结束）。
+    ///
+    /// 4.336/386：这是熔断的新判据，替换掉「有没有走到首帧」。
+    /// 为什么必须换：用户 383/384 这几轮都是「界面出来了、片单也落地了、然后才崩」——
+    /// 首帧早就到了，旧判据就认为这轮是好的，于是熔断永远不触发，
+    /// 崩一轮、装一轮、再崩一轮，永远进不了安全模式，也永远导不出日志。
+    /// 现在只要上一轮没正常收尾（崩溃 / 被看门狗收掉 / 被杀都算），
+    /// 这一轮直接安全模式：先保证 App 进得来，能进设置导日志。
+    private let cleanKey = "nv.boot.cleaned.v1"
 
     private init() {
         let d = UserDefaults.standard
         let attempts = d.integer(forKey: attemptKey)
-        let reached = d.bool(forKey: okKey)
-        // 上一轮没走到首帧（死在启动路上）→ **这一轮直接安全模式**。
-        // 别让用户连崩两三次才有救：崩一次，下次就能进得来。
-        safeMode = (attempts >= 1 && !reached)
+        let cleaned = d.bool(forKey: cleanKey)
+        safeMode = (attempts >= 1 && !cleaned)
         d.set(attempts + 1, forKey: attemptKey)
-        d.set(false, forKey: okKey)
+        d.set(false, forKey: cleanKey)
+    }
+
+    /// App 正常退到后台 / 正常收尾：这一轮算活下来了，下次按正常启动。
+    func markClean() {
+        let d = UserDefaults.standard
+        d.set(true, forKey: cleanKey)
+        d.set(true, forKey: okKey)
+        d.set(0, forKey: attemptKey)
     }
 
     var isReleased: Bool {
@@ -56,7 +71,9 @@ final class BootGate {
 
         let d = UserDefaults.standard
         d.set(true, forKey: okKey)
-        d.set(0, forKey: attemptKey)
+        // 4.336/386：这里**不能**清 attemptKey。
+        // 首帧到了不等于「这轮活下来了」—— 用户这几轮全是首帧之后才崩的。
+        // 计数只在 markClean()（正常退到后台 / 正常收尾）里清。
         let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
         NVTrace.mark("boot-first-frame",
                      "\(safeMode ? "安全模式" : "正常") · 起来 \(ms)ms · 占 \(NVTrace.footprintMB())M")
@@ -81,8 +98,11 @@ final class BootGate {
     /// 用户点「尝试正常启动」：把熔断计数清掉，下次按正常启动
     func leaveSafeMode() {
         safeMode = false
-        UserDefaults.standard.set(0, forKey: attemptKey)
-        UserDefaults.standard.set(false, forKey: okKey)
+        let d = UserDefaults.standard
+        d.set(0, forKey: attemptKey)
+        // 用户明确要求恢复正常启动：下次别再一进来就安全模式
+        d.set(true, forKey: cleanKey)
+        d.set(false, forKey: okKey)
     }
 }
 

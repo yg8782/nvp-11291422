@@ -15,6 +15,10 @@ struct NightVaultApp: App {
     /// 不然播到一半文件就读不到了（尤其是「文件」里那份在 iCloud 上的）。
     @State private var externalScope: URL?
 
+    /// 首帧壳：true = 屏幕上还只有那一层静态背景。
+    /// 壳出现（onAppear）后下一拍置 false，再把真界面挂上去（4.336/386）。
+    @State private var bootShell = true
+
     init() {
         // 闪退兜底：崩溃那一刻把信号 / 异常也写进留痕（原来只会停在最后一步，分不清是哪一种死法）
         NVTrace.installCrashCapture()
@@ -84,6 +88,22 @@ struct NightVaultApp: App {
             ZStack {
                 Theme.bg.ignoresSafeArea()
 
+                // 4.336/386：**首帧只画这个壳。**
+                //
+                // iOS 的 10 秒预算是给「第一次画面更新」的。之前这一帧里要摆的是
+                // 整棵主界面（根视图 + 分类条 + 卡片墙 + 各种覆盖层），
+                // 数据一多、机器一老，这一帧就要几秒甚至十几秒；超了系统直接收进程
+                // —— 用户看到的就是「点开闪一下回桌面」，连崩溃报告都不一定有。
+                // 现在首帧只画背景 + 一行字（几十毫秒），壳的 onAppear 之后下一拍
+                // 再把真界面挂上去；那时候看门狗已经不管「首个场景更新」了。
+                if bootShell {
+                    BootShellView(done: $bootShell)
+                        .transition(.opacity)
+                } else {
+                // 这一层必须显式包 ZStack：下面是好几个互相重叠的覆盖层
+                // （主界面 / 遮挡 / 自动登录 / 安全模式条 / toast），
+                // 直接罗列在分支里不会叠在一起。
+                ZStack {
                 if security.unlocked {
                     RootView()
                 } else {
@@ -123,6 +143,8 @@ struct NightVaultApp: App {
                     .transition(.opacity)
                     .allowsHitTesting(false)
                 }
+                }   // ← 内层 ZStack
+                }   // ← 首帧壳之后挂的真界面（4.336/386）
             }
             .environmentObject(store)
             .preferredColorScheme(.dark)
@@ -215,6 +237,9 @@ struct NightVaultApp: App {
                 case .background:
                     // 这一笔落下去，下次启动就不会把「正常切后台」误报成闪退
                     NVTrace.cleanExit()
+                    // 4.336/386：这一轮算「活下来了」。启动熔断只看这一笔 ——
+                    // 没留下它（崩溃 / 被杀）才会让下一轮进安全模式。
+                    BootGate.shared.markClean()
                     // 退出 / 切走之前把最新登录态写回本机四处。
                     // 115 在请求回包里续下来的 cookie 万一只落在内存，这一下就补进磁盘——
                     // 下次打开（哪怕进程已经被系统收掉）还是登录状态。
@@ -264,6 +289,37 @@ struct NightVaultApp: App {
             return
         }
         openedLocal = item
+    }
+}
+
+/// 首帧壳：只画背景和一行字，保证「第一次画面更新」几十毫秒就完成。
+///
+/// 为什么要它（4.336/386）：iOS 给「首个场景更新」的预算是 **10 秒**，超了直接收进程，
+/// 表现出来就是「点开闪一下回桌面」，连崩溃报告都不一定有。以前这一帧里摆的是
+/// 整棵主界面 + 各种覆盖层，数据一多、机器一老就超。
+/// 现在壳先上屏，真界面等下一拍再挂 —— 那时候看门狗已经不管首帧了。
+struct BootShellView: View {
+    @Binding var done: Bool
+
+    var body: some View {
+        ZStack {
+            Theme.bg
+            VStack(spacing: 9) {
+                Text("夜匣")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(Theme.gold.opacity(0.85))
+                Text("正在打开…")
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.dim.opacity(0.65))
+            }
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            // 首帧（这一层）已经画出来了 —— 放行闸门，让片单/片墙开始加载。
+            BootGate.shared.release()
+            // 再排一拍才把真界面挂上去：同一帧里既画壳又画主界面，等于白画。
+            DispatchQueue.main.async { done = true }
+        }
     }
 }
 

@@ -1774,3 +1774,77 @@ iOS 给「首个场景更新」的预算是 **10 秒**，超了直接收进程 �
 ## 385（4.335.1）追加
 熔断口径改严：**上一轮没走到首帧 → 这一轮直接安全模式**（原来要连崩两轮）。
 崩一次，下次就能进得来，能把诊断日志导出来。
+
+# NightVault · 4.336.0 / 386（2026-11-27 凌晨 · 384 装上仍闪）
+
+## 用户这次发来的两份文件，先说清楚是哪一版
+- `NightVault-2026-11-27-001926.ips`：**4.328.0 / 377**，就是之前那份（同一 incident）。
+  栈还是 `VixenGroupCatalog.compute` 越界，383 已修。不是新现场。
+- `夜匣-诊断日志.txt`：镜像时间 11-27 03:41:59，但里面**没有** `boot-first-frame`、
+  没有 `boot-store-bootstrap-start`，`boot-xxxclub-init-done` 还写着「8 条」（384 之后会带
+  「· 建卡等首帧」）。→ **这份日志是 383 那版跑出来的，不是 384/385。**
+  384 提交 03:46、385 提交 04:14（北京时间），都晚于这份日志。
+- 也就是说：384/385 真机上的现场，我们手上一个都没有。384 明显是「启动极早阶段就死」，
+  连日志都没来得及镜像。
+
+## 383 那份日志已经给出的事实（可用）
+```
+boot-app-init-done 8M → xxxclub-init(8 条) → boot-root-appear → launch
+boot-refresh-start → main-hang 1s → heavy-abort(2s) → main-ok(卡在 磁力库·拉新版)
+mem 105M → boot-first-apply · 14416 条 · mem 81M
+crash-signal 5 · 最后一步 落地·广播      ← 两次启动完全一致
+```
+1. **14416 条**：真机主库合并后的规模（模拟器是 0 条）——这是「模拟器全绿、真机全崩」的根。
+2. trap 精确停在 `applyMerged` 里 `post(.nvLibraryChanged)` 之后。`post` 是同步的，
+   但 Combine 的 `receive(on: .main)` 把 `refreshLocalDone()` 排到下一拍 ——
+   所以真正的死点在这条链里，或者在同一刻启动的后台预热 `warmFactsInBackground`（377 的
+   崩溃栈上主线程和后台线程**同时**在 compute 里，说明 trap 也可能来自后台）。
+
+## 这一版改了什么
+### 1. 崩溃现场直接记调用栈（这版最重要的一条）
+`nvCrashWrite` 只会写「最后一步」，而那是主线程最后一次 `step()` 的值 ——
+383 就卡在这：知道停在「落地·广播」，不知道哪一行 trap。
+现在信号处理里多调一次 `nvCrashStackDump()`：独立文件、独立 fd、
+`backtrace` + `backtrace_symbols_fd` 直接把栈写出来，并标注主线程/后台线程。
+下次启动 `launchCheck` 把这份栈搬进主日志（主日志会镜像到 Documents，用户取得到）。
+
+### 2. 熔断判据修好（这是 384/385 白改的原因之一）
+旧判据：`attempts >= 1 && !reached`，而 `reached` 在**首帧**就置 true。
+用户的崩法全是「首帧之后崩」→ 每一轮都被判成「这轮是好的」→ 熔断永远不触发 →
+崩一轮装一轮，永远进不了安全模式、永远导不出日志。
+新判据：`attempts >= 1 && !cleaned`，`cleaned` 只在 `scenePhase == .background`
+（`BootGate.markClean()`）时才写。首帧不再清计数。
+
+### 3. 安全模式对片墙真正生效
+`XxxClub` 的 `afterFirstFrame`（建卡 + 本地对齐 + 总账核对）和 `nvLibraryChanged` 订阅
+原来**完全不看 safeMode** —— 熔断说好「只画界面」，片墙照样跑，该崩还是崩。
+现在两条都过 `guard !BootGate.shared.safeMode`。
+
+### 4. 首帧只画一个壳（治「首个场景更新 10 秒」的直接手段）
+`WindowGroup` 里加 `BootShellView`：首帧只有背景 + 「正在打开…」，几十毫秒画完；
+壳 `onAppear` 里 `BootGate.release()`，下一拍才把真界面挂上（`bootShell` 状态位）。
+iOS 的 10 秒预算只盯「第一次画面更新」，这一帧轻了就不可能超。
+真界面挂载那一帧已经是第二帧，看门狗不再管。
+
+### 5. 同类越界全部钳位
+- `XxxClub.matchLocal`：`localPool[i]` → `guard i >= 0, i < localPool.count`
+- `XxxClub.coverFor`：`coverPool[i]` → 同上
+（383 修的是 `VixenGroupCatalog.compute` 那处；这两处是同一个「倒排存池下标」模式，
+一直没加钳位。）
+
+### 6. 启动期不再跟真界面抢
+- `XxxClub` 首帧后的建卡延后 220ms；`AppStore.bootstrap()` 延后 150ms。
+- `applyMerged` 里 14416 条的「欧美筛选」挪到 `HeavyGuard` 判断之后（被掐时不再白扫）。
+
+### 7. 分段留痕
+`refreshLocalDone` 拆成 取快照 / 建索引 / 逐条匹配 / 重建片墙 四段 `step()`；
+`XxxClub` 首帧后那三步也各打一笔。下次再看 `main-hang` / `crash-signal` 就是函数级。
+
+## 待验（必须真机）
+1. 装上能不能开、壳过后主界面出不出来
+2. 若还闪：第二次点图标会进安全模式（顶部「安全启动」），进设置导日志
+3. 日志里应该出现 `上次崩溃调用栈：` 后面跟着 `NightVault 函数名 + 偏移`
+   —— 那几行就是真凶，发我即可
+
+## 自检
+`check.swift.py Sources`：117 个文件 · 语法问题 0 · 扩展存储属性 0 · 缺 shared 0

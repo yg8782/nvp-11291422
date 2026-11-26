@@ -290,7 +290,11 @@ final class AppStore: ObservableObject {
         // 再挂五条 Combine 订阅；模拟器上这一段是 2.4 秒，真机 A10X 上要翻倍。
         // 现在 init 只建对象，真正的初始化等第一帧出来再做（`bootstrap`）。
         BootGate.shared.afterFirstFrame { [weak self] in
-            Task { @MainActor in self?.bootstrap() }
+            Task { @MainActor in
+                // 先让壳换成真界面，再读盘/挂订阅（4.336/386）
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self?.bootstrap()
+            }
         }
     }
 
@@ -695,14 +699,16 @@ final class AppStore: ObservableObject {
         // 三版都在推迟，没一版真正保证「界面能点」。这一版加闸：
         // 只要批活把主线程按住过一次，看门狗当场拉闸，这里从此一步都不跑，
         // 而且旗子落盘、下次启动直接轻量。宁可少几张图，不能点不动。
-        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
-            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
-        lastBorrowSnap = borrowSnap
-
+        // 4.336/386：这段先算 14416 条的欧美筛选，再判断要不要跑 —— 顺序反了。
+        // 批活已经被掐过（heavyAllowed=false）时，这一整笔在主线程上就是白烧。
+        // 现在先过闸，真要跑才筛。
         guard HeavyGuard.heavyAllowed else {
             NVTrace.step("")
             return
         }
+        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
+            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+        lastBorrowSnap = borrowSnap
         XxxClub.shared.warmBorrow(borrowSnap)
 
         if Self.inLaunchQuiet {

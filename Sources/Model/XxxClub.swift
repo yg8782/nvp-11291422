@@ -304,16 +304,32 @@ final class XxxClub: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard BootGate.shared.isReleased else { return }
+                // 4.336/386：安全模式（上一轮崩过）下片墙这一侧一步都不跑。
+                guard !BootGate.shared.safeMode else { return }
                 self?.refreshLocalDone()
             }
         // 建卡 + 对齐本地状态，一起等首帧。
         // 用 `XxxClub.shared` 而不是 `self`：BootGate 的回调永远排到主队列下一拍，
         // 那时单例已经建好，不会在 init 里回调到自己身上。
-        BootGate.shared.afterFirstFrame {
-            Task { @MainActor in
-                XxxClub.shared.rebuildCards()
-                XxxClub.shared.refreshLocalDone()
-                XxxClub.shared.applyVixenGroupCatalog()
+        //
+        // 4.336/386：安全模式下这一段整段跳过。
+        // 以前这里没看 safeMode —— 熔断说好「只画界面」，结果片墙照样建卡、
+        // 照样逐条对官网，该崩还是崩，用户永远进不来、永远导不出日志。
+        if !BootGate.shared.safeMode {
+            BootGate.shared.afterFirstFrame {
+                Task { @MainActor in
+                    // 4.336/386：先让壳换成真界面（那一帧比片墙建卡重要），
+                    // 再回来建卡。抢在一起就是「界面先卡一下再出来」。
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !BootGate.shared.safeMode else { return }
+                    NVTrace.step("片墙·首帧后建卡")
+                    XxxClub.shared.rebuildCards()
+                    NVTrace.step("片墙·本地对齐")
+                    XxxClub.shared.refreshLocalDone()
+                    NVTrace.step("片墙·总账核对")
+                    XxxClub.shared.applyVixenGroupCatalog()
+                    NVTrace.step("")
+                }
             }
         }
         NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条 · 建卡等首帧")
@@ -668,6 +684,10 @@ final class XxxClub: ObservableObject {
 
         var best: (item: VideoItem, score: Double)?
         for i in cands {
+            // 4.336/386：钳位。倒排里存的是池子下标，两边必须是同一份快照；
+            // 以后谁再改建法、或者池子在中间被换过，也不许一个坏下标把整个 App trap 掉
+            // （383 修的就是这一类，代价是三版闪退）。
+            guard i >= 0, i < localPool.count else { continue }
             let c = localPool[i]
             guard studioCompatible(r, c.item) else { continue }
             // 分母取两边较短的那个：115 那边名字常被砍短（只剩「演员 + 一句话」），
@@ -750,12 +770,15 @@ final class XxxClub: ObservableObject {
     func refreshLocalDone() {
         // 主库那份片单读的是 AppStore 每次重算后留下的快照（它没有单例，
         // 这里是 App 启动时建的唯一那一个 `@StateObject`，只能这么拿）。
+        NVTrace.step("本地对齐·取快照")
         let lib = AppStore.librarySnapshot.filter { Self.isLocalPlayable($0) }
+        NVTrace.step("本地对齐·建索引")
         Self.rebuildLocalIndex(lib)
 
         var byHash: [String: VideoItem] = [:]
         var out: [XxxClubLocalDone] = []
         var misses: [XxxClubMatchMiss] = []
+        NVTrace.step("本地对齐·逐条匹配")
         for r in records {
             guard byHash[r.infohash] == nil else { continue }
             if let item = Self.matchLocal(r) {
@@ -801,14 +824,16 @@ final class XxxClub: ObservableObject {
         var statusSum = 0
         for r in records { statusSum &+= r.status &+ (r.done ? 7 : 0) }
         let sig = "\(hashes.count)|\(out.count)|\(records.count)|\(statusSum)"
-        if sig == lastLocalSig, !cards.isEmpty { return }
+        if sig == lastLocalSig, !cards.isEmpty { NVTrace.step(""); return }
         lastLocalSig = sig
+        NVTrace.step("本地对齐·重建片墙")
         // 无条件重建片墙。
         //
         // v308 的做法是「只有判定结果变了才重建」，判等一旦写漏一处，
         // 就会出现「顶栏说 3 部已下载、墙上那 3 张还在」——用户看到的就是「没改变」。
         // 这一步很便宜（几百条记录过一次），宁可白跑也不要卡住不刷新。
         rebuildCards()
+        NVTrace.step("")
     }
 
     /// 已经下好、能直接播的那批（不看片墙上撤没撤）。
@@ -1362,6 +1387,8 @@ final class XxxClub: ObservableObject {
         let qset = Set(a)
         var bestPair: (cover: String, score: Double)?
         for i in cands {
+            // 4.336/386：同上，池子和倒排必须同一份快照，坏下标一律跳过
+            guard i >= 0, i < coverPool.count else { continue }
             let c = coverPool[i]
             // 粗筛：连 need 个词都撞不上，后面那套逐词前缀比较根本不用跑。
             // 这一句把「四千条里几百个候选 × 每条几十个词」降到「几十个候选」。
