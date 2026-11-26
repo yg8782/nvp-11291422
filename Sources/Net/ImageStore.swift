@@ -373,7 +373,7 @@ final class ImageStore {
             lock.unlock()
             return await existing.value
         }
-        let task = Task<UIImage?, Never> { [weak self] in
+        let task = Task<UIImage?, Never> { [weak self] () -> UIImage? in
             guard let self else { return nil }
             defer {
                 self.lock.lock()
