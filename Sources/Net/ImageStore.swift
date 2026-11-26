@@ -381,7 +381,7 @@ final class ImageStore {
                 self.lock.unlock()
             }
             // 磁盘缓存也放后台读：先看盘上那份，没有再走网络
-            if let onDisk = self.cached(url: url, maxPixel: maxPixel, jacketCrop: jacketCrop) {
+            if let onDisk = self.cached(url, maxPixel: maxPixel, jacketCrop: jacketCrop) {
                 return onDisk
             }
             await self.gate.acquire()
