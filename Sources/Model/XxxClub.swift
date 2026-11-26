@@ -53,6 +53,14 @@ final class XxxClub: ObservableObject {
     @Published private(set) var feedNote = ""
     @Published private(set) var feedLoading = false
     @Published private(set) var feedCount = 0
+
+    /// 本机现场抓这一趟的结论（人话，摆一在片墙顶上）。
+    /// 「站上没新片」和「App 没去取」以前在界面上长得一模一样，就靠这一行分开。
+    @Published private(set) var siteNote = ""
+    /// 片单里「站上收录日期」的最后一天（yyyy-MM-dd）。空 = 一条都没有收录日期。
+    var newestSiteDay: String {
+        records.compactMap { $0.addedAt }.filter { !$0.isEmpty }.max() ?? ""
+    }
     /// 索引什么时候取过（秒）。超过 6 小时进页面就顺手更新一次。
     private static let feedAtKey = "nv.xc.feedAt"
     private static var feedAt: Double {
@@ -152,6 +160,8 @@ final class XxxClub: ObservableObject {
         static let page = "nv.xc.page"
         static let only4K = "nv.xc.only4k"
         static let onlyStudios = "nv.xc.onlyStudios"
+        /// 上一次「本机直连站点补最新」的时间（秒）。自动版靠它限流，别一进这一区就抓。
+        static let deviceFeedAt = "nv.xc.deviceFeedAt"
     }
 
     /// 「过验证」那一页开哪个地址：用户在设置里粘的那个优先，没粘就用第一个候选。
@@ -1914,6 +1924,109 @@ final class XxxClub: ObservableObject {
         Self.feedAt = Date().timeIntervalSince1970
     }
 
+    // MARK: - 本机直连补最新（服务器被站点挡住时走这条）
+
+    /// 上一次本机直连抓的时间（秒）。
+    private static var deviceFeedAt: Double {
+        get { UserDefaults.standard.double(forKey: Key.deviceFeedAt) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.deviceFeedAt) }
+    }
+
+    private static var todayText: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    /// 用**用户自己的网络**去站上抓最新的一批。
+    ///
+    /// 为什么要有这条路：片单索引是服务器抓好、客户端只读的；而这站给机房 IP
+    /// 回 502（服务器那边一条都抓不到），索引自然就停在抓得到的那天。
+    /// 用户的 iPad 网络能进站 —— 那就让设备自己补，不再干等服务器。
+    ///
+    /// `quiet` 只在自动跑时用：不抢状态行（用户看不见它在那儿翻页），结论写 `siteNote`。
+    @discardableResult
+    func refreshFromDevice(quiet: Bool = false, detail: Int = 12, budget: Double = 80) async -> Int {
+        guard !running, !feedLoading else { return 0 }
+        running = true
+        defer { running = false; if !quiet { phase = "" } }
+        if !quiet { phase = "用本机连站点…" }
+        Self.deviceFeedAt = Date().timeIntervalSince1970
+
+        var hits: [MagnetHit] = []
+        var notes: [String] = []
+        var didAutoVerify = false
+        let bases = await MagnetSites.reachableFirst(MagnetSites.list(from: StudioWeekly.siteRaw))
+        for base in bases {
+            let host = URL(string: base)?.host ?? base
+            var crawler = MagnetCrawler()
+            crawler.onPhase = { [weak self] s in if !quiet { self?.phase = s } }
+            hits = await crawler.browse(base: base, paths: Self.listPaths(page: 1),
+                                        maxDetail: detail, budget: budget)
+            // 撞上要真点一下的验证页：这一趟只过一次验证
+            if hits.isEmpty, crawler.hitChallenge, SiteChallenge.autoVerify, !didAutoVerify {
+                didAutoVerify = true
+                let before = SiteChallenge.shared.verifiedAt
+                SiteChallenge.shared.requestVerify()
+                if !quiet { phase = "等你在验证页上点一下…" }
+                if await Self.waitVerified(since: before, timeout: 120) {
+                    crawler = MagnetCrawler()
+                    crawler.onPhase = { [weak self] s in if !quiet { self?.phase = s } }
+                    hits = await crawler.browse(base: base, paths: Self.listPaths(page: 1),
+                                                maxDetail: detail, budget: budget)
+                }
+            }
+            if !hits.isEmpty { break }
+            if crawler.hitChallenge {
+                notes.append("\(host) → 站上人机验证挡着（点顶栏「过验证」过一次就好）")
+            } else if let first = crawler.pageNotes.first {
+                notes.append("\(host) → \(first)")
+            } else {
+                notes.append("\(host) → 一个页面都没打开（超时 / 被挡 / 域名没解析）")
+            }
+        }
+
+        guard !hits.isEmpty else {
+            diag = notes
+            let why = notes.first ?? ""
+            siteNote = "本机直连：这趟没抓到。" + why
+            return 0
+        }
+        diag = []
+        let added = merge(hits)
+        save()
+
+        // 站上「这批最新的片名日期」：片名里带日期（Tushy 26 11 24 …）认得出，
+        // 认不出就空着，不瞎猜。有这个数就能一眼分清「站上真没新片」和「App 没去取」。
+        let newest = records.compactMap { r -> String? in
+            let d = Self.issueDate(r)
+            return d.isEmpty ? nil : d
+        }.max() ?? ""
+        var note = "本机直连：站上给 \(hits.count) 部 · 新增 \(added) 部"
+        if !newest.isEmpty { note += " · 这批最新片名日期 \(newest)" }
+        if added == 0 { note += "（这一页都已在墙上，站上也没更新的）" }
+        siteNote = note
+        return added
+    }
+
+    /// 进这一区时顺手调一次：本地片单还停在前天以前、且 6 小时没本机抓过，就静默补一趟。
+    ///
+    /// 限流很要紧：这一趟要开 WebKit 翻列表、进详情页，抓太勤会被站拉黑，
+    /// 而且老机型上连着翻页也抢 CPU。6 小时一次、只抓第一页（12 条详情）够了。
+    func autoFillIfStale() async {
+        guard !running, !feedLoading else { return }
+        let now = Date().timeIntervalSince1970
+        guard now - Self.deviceFeedAt > 6 * 3600 else { return }
+        let newest = newestSiteDay
+        if !newest.isEmpty, newest >= Self.todayText { return }
+        // 先等首屏画完再开抓：这一趟要开网页容器翻页、进详情页，
+        // 跟首屏抢 CPU 不值当（老机型上尤其）。8 秒后用户还在这一区、没在搜，就悄悄补。
+        try? await Task.sleep(nanoseconds: 8_000_000_000)
+        guard !running, !feedLoading, !searching else { return }
+        await refreshFromDevice(quiet: true)
+    }
+
     /// 把索引里的条目并进本地记录：同一条（infohash）只更新图和字段，
     /// 下载状态（status / fileID / note）一个都不动。
     private func ingest(_ list: [XxxClubFeedItem]) {
@@ -2248,6 +2361,12 @@ final class XxxClub: ObservableObject {
             lastNote = extra + (why.isEmpty
                 ? "「\(q)」没搜到。换个写法再试：演员名照站上拼（如 Melissa Stratton），厂牌用英文（Blacked / Vixen）"
                 : "「\(q)」没搜到：\(because.isEmpty ? why : because)")
+            // 新片还没在站上架的时候，怎么搜都对不上。把片单里「站上收录到哪天」
+            // 直接摆进结论里，一眼分得清是「搜索坏了」还是「站上还没发」。
+            let newest = newestSiteDay
+            if !newest.isEmpty {
+                lastNote += "。片单里站上收录到 \(newest) —— 比这更新的片子得等站上先上架，进这一区会自动用本机网络补一趟"
+            }
             return
         }
 

@@ -103,6 +103,9 @@ struct XxxClubView: View {
             await club.refreshFeedIfStale()
             club.refreshLocalDone()
             if club.cards.isEmpty { await club.feed() }
+            // 服务器那份索引停在抓得到的那天（这站给机房 IP 回 502），
+            // 用户的网络能进站 —— 所以再让本机自己补一趟。静默跑，6 小时最多一次。
+            await club.autoFillIfStale()
             await club.harvest()
             // 收割完状态可能变了（刚下完一条），再对齐一次
             club.refreshLocalDone()
@@ -246,6 +249,16 @@ struct XxxClubView: View {
 
     // MARK: - 顶栏
 
+    /// 顶栏那行小字：片单里站上收录到哪天 + 本机直连抓回来的结论。
+    private var sourceLine: String {
+        var parts: [String] = []
+        if !club.newestSiteDay.isEmpty {
+            parts.append("片单里站上收录到 \(club.newestSiteDay)")
+        }
+        if !club.siteNote.isEmpty { parts.append(club.siteNote) }
+        return parts.joined(separator: " · ")
+    }
+
     private var topBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -344,6 +357,24 @@ struct XxxClubView: View {
                 .buttonStyle(.plain)
                 .disabled(club.running)
 
+                // 服务器抓不到这个站（机房 IP 被挡），用户的网络能进 ——
+                // 这颗按钮走的是本机直连，抓完把「站上这批最新日期」写在下面那行。
+                Button {
+                    Task { await club.refreshFromDevice() }
+                } label: {
+                    Text(club.running ? "抓取中…" : "本机补最新")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(Theme.dim)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(club.running)
+
                 // 抓不到片时最需要的不是「再试一次」，而是「到底卡在哪」。
                 // 这个按钮把每个候选域名打开一遍，把页面自己写的东西摆出来。
                 Button {
@@ -388,6 +419,21 @@ struct XxxClubView: View {
                     )
                 }
                 .buttonStyle(.plain)
+            }
+
+            // 站上到底有没有新片。这行是本机直连抓回来的结论 ——
+            // 「App 没去更」和「站上真的没发」以前在界面上长得一模一样，就靠它分开。
+            if !club.siteNote.isEmpty || !club.newestSiteDay.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 9.5))
+                    Text(sourceLine)
+                        .font(.system(size: 10.5))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .foregroundColor(Theme.dim.opacity(0.9))
             }
 
             searchRow
