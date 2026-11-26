@@ -1589,6 +1589,37 @@ final class CloudLibrary {
 
     // MARK: - 转成片单条目
 
+    /// 把所有版本都摊开成条目。
+    ///
+    /// 主片库为了不重复陈列，把「同一部片的 4K / 1080P / 中字」合成了「主 + 备选」，
+    /// 主屏只看到选中的那一条。索菲娅专题要的是「在这一堆版本里挑最高画质」——
+    /// 它得先能看见所有版本，不然 4K 被合成了备选，专区里就只剩 1080。
+    ///
+    /// 同步执行、当场还原，不会有别的地方看到这个临时状态。
+    func explodedVideoItems() -> [VideoItem] {
+        let backup = nodes
+        var flat: [Node] = []
+        for n in backup {
+            var main = n
+            main.alts = nil
+            flat.append(main)
+            for a in (n.alts ?? []) {
+                var x = n
+                x.id = a.id
+                x.title = a.title
+                x.res = a.res
+                x.h = a.h
+                x.size = a.size
+                x.alts = nil
+                flat.append(x)
+            }
+        }
+        nodes = flat
+        let out = buildVideoItems()
+        nodes = backup
+        return out
+    }
+
     var videoItems: [VideoItem] {
         let sig = itemsSignature
         if sig == itemsRev { return itemsCache }

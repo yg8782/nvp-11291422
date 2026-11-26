@@ -76,7 +76,11 @@ struct SophiaSpecialView: View {
     }
 
     private func rebuild() {
-        let list = SophiaVault.pickCached(from: store.items)
+        // 主片库把「同一部片的 4K / 1080 / 中字」合成了一条，专题这边看不到被合并掉的版本，
+        // 也就挑不出最高画质。这里拿摊开后的全量版本再交给 SophiaVault 去重。
+        let flat = CloudLibrary.shared.explodedVideoItems()
+        let pool = flat.isEmpty ? store.items : flat
+        let list = SophiaVault.pickCached(from: pool)
         all = list
         loading = list.isEmpty && store.items.isEmpty
     }
