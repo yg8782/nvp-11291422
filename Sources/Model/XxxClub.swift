@@ -1001,8 +1001,13 @@ final class XxxClub: ObservableObject {
     /// 头两个词一错位，桶就整个对不上，一次也命中不了 —— v300「那几格封面看着没变」就是死在这儿。
     /// 现在把每条片的所有词对都建进索引，查询时用自己的词对去撞，撞上了再算覆盖率选最像的那张。
     private var coverPairIndex: [String: [Int]] = [:]
-    /// 与 coverPairIndex 同下标的候选（词表 + 封面）
-    private var coverPool: [(tokens: [String], cover: String)] = []
+    /// 与 coverPairIndex 同下标的候选（词表 + 词集合 + 封面）
+    ///
+    /// 那个 `set` 是 2026-11-26 加的：四千多条片、每张 115 卡片都要借一次图，
+    /// 一条查询的候选能有几百上千个，每个候选都要跑一遍 `coverage`（逐词前缀比较），
+    /// 一屏卡下来就是几秒 —— 自检里「Melissa Stratton 区卡 3853ms」就是这一坨。
+    /// 先用集合粗筛掉「连 need 个词都撞不上」的，剩下几十个再算覆盖率。
+    private var coverPool: [(tokens: [String], set: Set<String>, cover: String)] = []
 
     /// 这份索引重建一次要把四千多条片名全部分词（`CoverStore.titleTokens`），
     /// 而 `refreshLocalDone()` 每次跑完都会 `rebuildCards()` —— 下片过程中每 15 秒一轮，
@@ -1015,7 +1020,7 @@ final class XxxClub: ObservableObject {
         coverIndexStamp = stamp
         var idx: [String: [(tokens: [String], cover: String)]] = [:]
         var byName: [String: [(tokens: [String], cover: String)]] = [:]
-        var pool: [(tokens: [String], cover: String)] = []
+        var pool: [(tokens: [String], set: Set<String>, cover: String)] = []
         var pairs: [String: [Int]] = [:]
         for r in records where !r.cover.isEmpty {
             let key = Self.filmKey(r)
@@ -1038,7 +1043,7 @@ final class XxxClub: ObservableObject {
             let ct = nt.filter { !$0.allSatisfy { $0.isNumber } }
             if ct.count >= 2 {
                 let at = pool.count
-                pool.append((ct, r.cover))
+                pool.append((ct, Set(ct), r.cover))
                 for k in Self.pairKeys(ct) { pairs[k, default: []].append(at) }
             }
         }
@@ -1182,9 +1187,22 @@ final class XxxClub: ObservableObject {
         // 至少要命中几个词才算同一部：像「Melissa Stratton」这种只有演员名的两词标题，
         // 配上她任何一部片都说得通，只对上两个人名就认成同一部是要出错的。
         let need = min(3, a.count)
+        let qset = Set(a)
         var bestPair: (cover: String, score: Double)?
         for i in cands {
             let c = coverPool[i]
+            // 粗筛：连 need 个词都撞不上，后面那套逐词前缀比较根本不用跑。
+            // 这一句把「四千条里几百个候选 × 每条几十个词」降到「几十个候选」。
+            // 留一格余量（need-1）：`coverage` 还认「一方是另一方的前缀」
+            // （Westcoastproductions 对 Westcoast Productions 这种），
+            // 粗筛只负责把明显不相干的刷掉，不能把这个能力也筛没了。
+            let gate = max(1, need - 1)
+            var quick = 0
+            for t in qset where c.set.contains(t) {
+                quick += 1
+                if quick >= gate { break }
+            }
+            if quick < gate { continue }
             let ct = c.tokens
             let r = Self.coverage(a, ct)
             guard r.score >= 0.66, r.hits >= need else { continue }

@@ -1772,7 +1772,23 @@ final class AppStore: ObservableObject {
     /// （`Blacked.24.11.15.xxx.2160p`、`Tushy 2024-11-15 ...`）。
     /// 欧美区要按发行日期从新到旧铺，就得先把这些从片名里认回来，
     /// 否则一整屏 115 片全是 0 分日期、挤在最后按片名顺序糊一堆，看着就是乱的。
+    /// `releaseDate` 的记忆化。
+    ///
+    /// 它是排序时的逐条调用：每条要跑四条日期正则 + 认厂牌前缀（`isSeriesItem`）。
+    /// 欧美TVB 只有 460 条，排一次就是 460 × 四条正则 —— 自检里「排序 264ms」就是它。
+    /// 片名 / 日期 / 文件名这三样没变就直接取上次那份。
+    private static var releaseDateCache: [String: (stamp: String, value: String)] = [:]
+
     private static func releaseDate(_ it: VideoItem) -> String {
+        let stamp = it.title + "|" + it.date + "|" + it.fileName
+        if let hit = releaseDateCache[it.id], hit.stamp == stamp { return hit.value }
+        let value = releaseDateUncached(it)
+        if releaseDateCache.count > 20_000 { releaseDateCache.removeAll(keepingCapacity: true) }
+        releaseDateCache[it.id] = (stamp, value)
+        return value
+    }
+
+    private static func releaseDateUncached(_ it: VideoItem) -> String {
         let raw = it.date.trimmingCharacters(in: .whitespacesAndNewlines)
         // 先认片名 / 文件名里的日期。
         //
