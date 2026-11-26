@@ -1009,6 +1009,18 @@ final class XxxClub: ObservableObject {
     /// 先用集合粗筛掉「连 need 个词都撞不上」的，剩下几十个再算覆盖率。
     private var coverPool: [(tokens: [String], set: Set<String>, cover: String)] = []
 
+    /// 词 → 候选下标（倒排）。
+    ///
+    /// 2026-11-26：`coverPairIndex` 那套是按「词对 + 够长的单词」建键，一条查询用自己
+    /// 十几个键去撞，撞出来的候选经常上千个，然后每个候选都要跑一遍 `coverage`。
+    /// 自检里「Melissa Stratton 区卡 3551ms」（那一格 132 张卡，每张借一次图）就是这一坨；
+    /// 371 加的粗筛只把每条候选的代价降下来，候选数量还是上千。
+    ///
+    /// 现在按**每个词**建倒排：查询时先看每个词的候选有多少，只取最稀有的两三个词的候选
+    /// （人名 / 片名实词的候选通常几十个，`sex`、`xxx` 这种才上千），候选直接少一个数量级。
+    /// 键取词的前 5 个字母，兼容「一边连写一边分写」（Westcoastproductions / Westcoast）。
+    private var coverWordIndex: [String: [Int]] = [:]
+
     /// 这份索引重建一次要把四千多条片名全部分词（`CoverStore.titleTokens`），
     /// 而 `refreshLocalDone()` 每次跑完都会 `rebuildCards()` —— 下片过程中每 15 秒一轮，
     /// 一卡就是几百毫秒。片单没变（条数 + 首尾 hash 一样）就跳过重建。
@@ -1022,6 +1034,7 @@ final class XxxClub: ObservableObject {
         var byName: [String: [(tokens: [String], cover: String)]] = [:]
         var pool: [(tokens: [String], set: Set<String>, cover: String)] = []
         var pairs: [String: [Int]] = [:]
+        var words: [String: [Int]] = [:]
         for r in records where !r.cover.isEmpty {
             let key = Self.filmKey(r)
             let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
@@ -1045,12 +1058,18 @@ final class XxxClub: ObservableObject {
                 let at = pool.count
                 pool.append((ct, Set(ct), r.cover))
                 for k in Self.pairKeys(ct) { pairs[k, default: []].append(at) }
+                var seen: Set<String> = []
+                for t in ct where t.count >= 3 && !seen.contains(t) {
+                    seen.insert(t)
+                    words[Self.wordKey(t), default: []].append(at)
+                }
             }
         }
         coverIndex = idx
         coverNameIndex = byName
         coverPool = pool
         coverPairIndex = pairs
+        coverWordIndex = words
     }
 
     /// 词表 → 索引键：每个相邻词对（最多取前 6 对）+ 每个够长的单词。
@@ -1065,6 +1084,11 @@ final class XxxClub: ObservableObject {
         }
         for t in tokens where t.count >= 4 { keys.append(t) }
         return keys
+    }
+
+    /// 倒排键：5 个字母以上取前 5 个（兼容连写 / 分写），短的整词当键。
+    private static func wordKey(_ t: String) -> String {
+        t.count >= 5 ? "p:" + String(t.prefix(5)) : "e:" + t
     }
 
     /// 一个词在候选里算不算对上：完全相等，或者一方是另一方的前缀（够长才算）。
@@ -1140,6 +1164,29 @@ final class XxxClub: ObservableObject {
         return found
     }
 
+    private var borrowWarmTask: Task<Void, Never>?
+
+    /// 后台（主线程上小口小口地）把「115 卡片去片墙借封面」这一圈先跑掉。
+    ///
+    /// 卡片是边滚边画的，封面要在主线程上现取；以前第一屏滚过去时，
+    /// 每张 115 卡都要现场搜一遍片墙（自检里那一格卡了 3.5 秒）。
+    /// 现在片单一落地就先在后台把这一圈算进记忆化里，用户滚到哪张都是查表。
+    ///
+    /// 每 12 张让一次 runloop：一旦用户在滚，手势优先，不会因为预热反而卡住。
+    func warmBorrow(_ snapshot: [(title: String, studio: String, date: String)]) {
+        borrowWarmTask?.cancel()
+        guard !snapshot.isEmpty else { return }
+        borrowWarmTask = Task { @MainActor in
+            var n = 0
+            for one in snapshot {
+                if Task.isCancelled { return }
+                _ = cover(title: one.title, studio: one.studio, date: one.date)
+                n += 1
+                if n % 12 == 0 { await Task.yield() }
+            }
+        }
+    }
+
     /// 片墙数据换了：记忆化整批作废（不然新片的图永远借不出来）。
     private func dropCoverMemo() {
         coverMemoLock.lock()
@@ -1180,8 +1227,22 @@ final class XxxClub: ObservableObject {
         //     这是现在真正兜住「同一部片」的那条路（前两条要求词序接近，常常直接空手）。
         guard a.count >= 2, !coverPool.isEmpty else { return nil }
         var cands = Set<Int>()
-        for k in Self.pairKeys(a) {
-            for i in coverPairIndex[k] ?? [] { cands.insert(i) }
+        // 先走词倒排：按「这个词在多少条片名里出现过」排序，只取最稀有的两三个词。
+        // 两个词的标题（`Melissa Stratton`）就是两个人名，各自几十条；
+        // 十几个词的长片名取最稀有两三个也够把同一部片圈进来。
+        let keyLists = a.map { Self.wordKey($0) }
+            .compactMap { coverWordIndex[$0] }
+            .sorted { $0.count < $1.count }
+        if keyLists.isEmpty {
+            // 兜底：词倒排还没建好（或者全是短词）就走老的词对索引
+            for k in Self.pairKeys(a) {
+                for i in coverPairIndex[k] ?? [] { cands.insert(i) }
+            }
+        } else {
+            for l in keyLists.prefix(3) {
+                for i in l { cands.insert(i) }
+                if cands.count > 700 { break }
+            }
         }
         guard !cands.isEmpty else { return nil }
         // 至少要命中几个词才算同一部：像「Melissa Stratton」这种只有演员名的两词标题，

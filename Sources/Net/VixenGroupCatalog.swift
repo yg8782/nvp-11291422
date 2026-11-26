@@ -90,6 +90,14 @@ final class VixenGroupCatalog {
     private var entries: [Entry] = []
     private var bySeries: [String: [Entry]] = [:]
     private var bySeriesDate: [String: [Entry]] = [:]
+    /// 系列 → 片名里的词 → 这个系列里带这个词的场次下标。
+    ///
+    /// 2026-11-26 加的。`compute` 的第 ② 步（片名里的日期对不上官网时，退回整个系列找）
+    /// 以前是把整个系列几百上千场**逐场打分**：Blacked 823 场、Tushy 681 场，
+    /// 一场一场跑 `nt.contains(演员名)` + 词表比较，一条片就是 5 毫秒。
+    /// 自检里「欧美TVB 区 去重 2448ms」就是这一坨 —— 那一格四百多条片，每条都要认厂牌。
+    /// 现在先按词把候选缩到「跟这条片撞得上几个词的」，再打分（几十条而不是上千条）。
+    private var bySeriesToken: [String: [String: [Int]]] = [:]
     private var byID: [String: VGScene] = [:]
     private var cache: [String: VGScene?] = [:]
     private let lock = NSLock()
@@ -195,6 +203,7 @@ final class VixenGroupCatalog {
         list.reserveCapacity(scenes.count)
         var bs: [String: [Entry]] = [:]
         var bsd: [String: [Entry]] = [:]
+        var bst: [String: [String: [Int]]] = [:]
         var ids: [String: VGScene] = [:]
         for s in scenes where !s.id.isEmpty && !s.series.isEmpty {
             let e = Entry(scene: s,
@@ -204,15 +213,23 @@ final class VixenGroupCatalog {
                                         .map(String.init)
                                         .filter { $0.count > 3 }),
                           models: s.models.map(Self.norm).filter { $0.count >= 4 })
+            let at = list.count
             list.append(e)
             bs[s.series, default: []].append(e)
             bsd[s.series + "|" + s.date, default: []].append(e)
+            // 每场按片名里的词建倒排：同一个词在这个系列里出现在哪几场
+            var seen: Set<String> = []
+            for t in e.tokens where t.count >= 4 && !seen.contains(t) {
+                seen.insert(t)
+                bst[s.series, default: [:]][t, default: []].append(at)
+            }
             ids[s.id] = s
         }
         lock.lock()
         entries = list
         bySeries = bs
         bySeriesDate = bsd
+        bySeriesToken = bst
         byID = ids
         cache.removeAll(keepingCapacity: true)
         sceneCount = list.count
@@ -288,6 +305,7 @@ final class VixenGroupCatalog {
         lock.lock()
         let pool = bySeries[series] ?? []
         let index = bySeriesDate
+        let tokenIndex = bySeriesToken[series] ?? [:]
         lock.unlock()
         guard !pool.isEmpty else { return nil }
 
@@ -313,8 +331,22 @@ final class VixenGroupCatalog {
 
         //  ② 日期对不上（站上写的日期和官网差得远、或者片子重命名过）：
         //     退回整个系列里找，但必须撞到官网写的演员名，而且只能有一个最像的。
+        // 先按词倒排把候选缩下来：只扫「跟这条片至少撞上一个词」的场次。
+        // 一个都撞不上就没必要打分（打出来也全是 0 分 / 只有日期分）。
+        var seen = Set<Int>()
+        var cand: [Entry] = []
+        for t in tt {
+            for i in tokenIndex[t] ?? [] where seen.insert(i).inserted {
+                cand.append(pool[i])
+            }
+        }
+        guard !cand.isEmpty else { return nil }
+        // 撞上的词特别多（比如满屏都是 amalia / davis 这种常见人名）时给个上限，
+        // 别让一次查询又退化成全系列扫描；这种片第一步按日期基本都能命中。
+        if cand.count > 900 { cand = Array(cand.prefix(900)) }
         var scored: [(Int, Int, Entry)] = []
-        for e in pool {
+        scored.reserveCapacity(cand.count)
+        for e in cand {
             let s = Self.score(e, nt: nt, tt: tt, day: day)
             scored.append((s.0, s.1, e))
         }

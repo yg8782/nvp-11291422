@@ -549,6 +549,11 @@ final class AppStore: ObservableObject {
         let warmSnapshot = merged
         DispatchQueue.global(qos: .utility).async { VideoItem.warmFacts(warmSnapshot) }
         searchHayCache.removeAll(keepingCapacity: true)
+        // 欧美那几格（115 卡）的封面要去片墙借：先在后台把这一圈算进记忆化，
+        // 用户滚到哪张都是查表，而不是滚一下卡一下。
+        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
+            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+        XxxClub.shared.warmBorrow(borrowSnap)
         resolvePackCoverOwners(merged)
         // 先把这份快照留好，再发通知 —— 顺序反了，收通知那边会读到上一版，
         // 于是「刚下完的那部」要等下一次刷新才从片墙撤下来。
@@ -1613,7 +1618,15 @@ final class AppStore: ObservableObject {
     /// 同一部片只留一条，留画质最高、体积最大、有封面的那条；
     /// 判不出身份的（identityKey 是空串）一律原样留着，绝不乱并。
     private func dedupe(_ list: [VideoItem]) -> [VideoItem] {
-        dedupeWestern(dedupeByIdentity(list))
+        // 分段计时留在这儿：去重是整个切区里最贵的一步，但它里外两套规则
+        // （按番号认同一部 / 欧美片按片名认同一部），慢的时候得知道是哪一套。
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let byIdentity = dedupeByIdentity(list)
+        NVPerf.add("去重·身份", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let out = dedupeWestern(byIdentity)
+        NVPerf.add("去重·欧美", (CFAbsoluteTimeGetCurrent() - t1) * 1000)
+        return out
     }
 
     private func dedupeByIdentity(_ list: [VideoItem]) -> [VideoItem] {
@@ -1644,6 +1657,7 @@ final class AppStore: ObservableObject {
     /// 只在欧美片之间做：日本片有番号，走上面那条路就够了。
     private func dedupeWestern(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        let tSetup = CFAbsoluteTimeGetCurrent()
 
         var infos: [Int: WesternScene.Info] = [:]
         var groups: [String: [Int]] = [:]
@@ -1656,6 +1670,7 @@ final class AppStore: ObservableObject {
             // 组里再靠词表判（没日期就只能靠片名逐词对上，绝不乱并）
             groups[WesternScene.bucket(info, studio: it.studio), default: []].append(i)
         }
+        NVPerf.add("去重·解析", (CFAbsoluteTimeGetCurrent() - tSetup) * 1000)
         guard groups.contains(where: { $0.value.count > 1 }) else { return list }
 
         var drop = Set<Int>()

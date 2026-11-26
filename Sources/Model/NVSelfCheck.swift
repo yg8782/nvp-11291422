@@ -134,7 +134,14 @@ final class NVSelfCheck: ObservableObject {
                 pageNote = "资料 \(MagnetLibrary.shared.items.count) 帖"
             case .xxxclub:
                 let club = XxxClub.shared
-                pageNote = "片墙 \(club.records.count) 条 · 官网新片排 \(club.officialNewScenes.count) 场（美国时间今天 \(club.officialTodayCount) 场）"
+                // 卡片数单独报：索引有 3563 条不等于墙上有 3563 张卡
+                // （8 系列只收 4K、同片多版本要收成一张），用户报的「新片没进卡片」
+                // 就是卡在这一环 —— 光看索引条数看不出。
+                let today = VixenGroupCatalog.usTodayString()
+                // 只比 date 这个纯字段，不去碰 studio（那个要问官网总账，
+                // 三千多张卡在主线程上问一遍，自检本身就会卡出一次新的卡顿）
+                let todayCards = club.cards.filter { $0.date == today }.count
+                pageNote = "片墙 \(club.records.count) 条 → 卡片 \(club.cards.count) 张 · 官网新片排 \(club.officialNewScenes.count) 场（美国时间今天 \(club.officialTodayCount) 场，其中进卡 \(todayCards) 张）"
             case .sophia:
                 // 候选 / 去重后一起报：单看去重后的数字，分不出「库里就没有」
                 // 和「去重把片子并错了」这两种情况（用户报的就是后者）。

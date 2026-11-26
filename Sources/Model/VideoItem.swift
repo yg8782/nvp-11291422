@@ -429,6 +429,24 @@ struct VideoItem: Identifiable, Hashable {
     /// 认不出来的是空串，空串不参与去重（宁可不合并，也不把两部片并成一部）。
     var identityKey: String { facts.identity }
 
+    /// 来源片单没带番号时，从片名 / 真文件名里认一个。
+    ///
+    /// 只在这两种「一看就可能有番号」的字符串上跑，别让两千多条日文长片名每条都去跑七八条正则：
+    ///   · 里面有连字符 / 下划线 / 点，且带数字（`SSIS-503-U-LTX-4K`、`MIAB-678_ltx`）
+    ///   · 里面有 FC2
+    /// 认不出来的照旧空着，宁可空着也不乱认。
+    static func guessCode(title: String, fileName: String) -> String {
+        for raw in [title, fileName] where !raw.isEmpty {
+            guard raw.contains(where: { $0.isNumber }) else { continue }
+            let looksCodey = raw.contains("-") || raw.contains("_") || raw.contains(".")
+                || raw.uppercased().contains("FC2")
+            guard looksCodey else { continue }
+            let c = JavCode.extract(from: raw)
+            if !c.isEmpty { return c }
+        }
+        return ""
+    }
+
     var displayTitle: String {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? code : t
@@ -464,9 +482,18 @@ struct VideoItem: Identifiable, Hashable {
     init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
-        self.title = (json["title"] as? String) ?? ""
-        self.fileName = (json["fname"] as? String) ?? (json["file_name"] as? String) ?? ""
-        self.code = (json["code"] as? String) ?? ""
+        let rawTitle = (json["title"] as? String) ?? ""
+        let rawFile = (json["fname"] as? String) ?? (json["file_name"] as? String) ?? ""
+        self.title = rawTitle
+        self.fileName = rawFile
+        // 番号：来源给了就用来源的；没给（站上那几路片单经常不带）就从片名 / 真文件名里认。
+        //
+        // 2026-11-26：自检里 LTX 那一格 40 张卡有 6 张空着番号，写的是
+        // `Ssis-503-u-ltx-4k`、`Miab-678 ltx`、`www 98t La@juq-773 Restored wm` 这种
+        // ——名字里明明有番号，只是这一路片单没把 code 带过来。
+        // 番号一空，卡片上就少一行字、封面按番号对不上、同一部片的 4K/1080 也并不到一起。
+        let given = (json["code"] as? String) ?? ""
+        self.code = given.isEmpty ? VideoItem.guessCode(title: rawTitle, fileName: rawFile) : given
         self.coverPath = (json["cover"] as? String) ?? ""
         self.date = (json["date"] as? String) ?? ""
         self.tags = (json["tags"] as? [String]) ?? []
