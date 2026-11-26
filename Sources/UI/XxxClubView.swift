@@ -1172,9 +1172,9 @@ struct XxxClubView: View {
                 .padding(.bottom, 36)
             }
             .refreshable { await club.feed(more: false) }
-            .onAppear {
-                CoverStore.shared.claimAll(Array(shown.prefix(60)))
-            }
+            // 片墙的图是站上详情页那张原图直链（imgxclub / imgtraffic），
+            // 不用再走「站上封面目录」那套补图队列 —— 那套对这批 id（infohash）
+            // 一定查不到，白占四个下载槽，别的区的图跟着一起慢。
             .onChange(of: club.boardStudio) { _ in renderCap = 120 }
             .onChange(of: actorFilter) { _ in renderCap = 120 }
         }

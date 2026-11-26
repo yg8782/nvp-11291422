@@ -420,10 +420,18 @@ final class ImageStore {
     private func fetch(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> (Data, UIImage)? {
         var bases = [url]
         if let alt = Self.alternateHost(url) { bases.append(alt) }
-        // 已知不通的域名排到后面；两个都通就按原顺序
+        // 已知不通（连错 6 张）的域名**直接跳过**，不排到后面再试。
+        // 以前是排到后面照样试：一台死图床就是 8 秒超时 × 2 次，一屏 120 张卡
+        // 每张都白等一轮 —— 用户说的「封面长时间不加载、划都划不动」有一半是这个。
+        // 现在跳过后这一条会很快落到占位卡，别的图床继续正常出图。
         let live = bases.filter { hostOK($0.host) }
-        let dead = bases.filter { !hostOK($0.host) }
-        bases = live + dead
+        if live.isEmpty {
+            // 全都被判死：这一轮直接放弃（hostDead 30 秒后自动解除，
+            // 到时候卡片重试一次就能回来）
+            ImageDiag.shared.miss(url, "域名临时不可用")
+            return nil
+        }
+        bases = live
         var why = "连不上"
         for base in bases {
             var connectFailed = false

@@ -425,11 +425,20 @@ final class CoverStore: ObservableObject {
         return CoverNet.dmmURLs(code).filter { !CoverMirror.isMirrored($0) }
     }
 
+    /// 卡片每帧要问两次「这条是不是官网横图」（框比例 + 要不要裁正面），
+    /// 每次都现拼 key 再查两个 Set —— 一屏 120 张卡就是几百次字符串拼接。
+    /// 这里按 id 缓存，封面世代变了自动作废。
+    private var wideFlagCache: [String: Bool] = [:]
+    private var wideFlagRev = -1
+
     func hasOfficialWideCover(for item: VideoItem) -> Bool {
+        if wideFlagRev != rev { wideFlagCache.removeAll(keepingCapacity: true); wideFlagRev = rev }
+        if let hit = wideFlagCache[item.id] { return hit }
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
-        guard !key.isEmpty, vendorWide.contains(key),
-              let name = hits[key], ready.contains(name) else { return false }
-        return true
+        let r = !key.isEmpty && vendorWide.contains(key)
+            && (hits[key].map { ready.contains($0) } ?? false)
+        wideFlagCache[item.id] = r
+        return r
     }
 
     /// 记下「这条存的是官网原图」，顺手落盘（重启后卡片框不会突然变回竖的）
