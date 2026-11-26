@@ -272,6 +272,13 @@ jobs:
           # 崩溃报告：Debug 版里 Swift 的 fatalError / assert 走 SIGTRAP，
           # 只有系统的 .ips 里有真堆栈（我们的留痕只能记到「最后一步」）。
           cp ~/Library/Logs/DiagnosticReports/*NightVault*.ips simcheck/ 2>/dev/null || true
+          # 模拟器的崩溃报告落在设备容器里，不在宿主机的 DiagnosticReports。
+          # 379 那次 SIGTRAP 只留下「最后一步 selfcheck-prep」，没有任何栈 ——
+          # 就是漏了这一条。Debug 版的 fatalError / assert / MainActor 断言都在这里。
+          cp "$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/Logs/DiagnosticReports/"*.ips simcheck/ 2>/dev/null || true
+          find "$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/Logs/DiagnosticReports" -name "*NightVault*" -exec cp {} simcheck/ \; 2>/dev/null || true
+          echo "---- 崩溃报告 ----"
+          ls -la simcheck/*.ips 2>/dev/null || echo "没有 .ips" 
           ls -la simcheck/ || true
 
       - name: 上传证据

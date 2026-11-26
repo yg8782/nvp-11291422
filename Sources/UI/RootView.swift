@@ -75,7 +75,7 @@ struct RootView: View {
                     if store.section == .home && store.category == .eutvb {
                         weeklyBar
                     }
-                    if store.section == .favorite && (!store.favorites.isEmpty || !store.favCards.isEmpty) {
+                    if store.section == .favorite && store.hasFavStore {
                         favoriteFixBar
                     }
                     if store.section == .home && store.hiddenCardCount > 0

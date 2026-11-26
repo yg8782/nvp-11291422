@@ -120,6 +120,9 @@ final class AppStore: ObservableObject {
     /// 这几条在收藏页也要摆出来，不能因为「查不到卡」就整条消失。
     var favMissingCount: Int { favorites.filter { favCards[$0] == nil }.count }
 
+    /// 收藏里有没有东西（收藏页那条体检栏要不要摆出来）。
+    var hasFavStore: Bool { !favorites.isEmpty || !favCards.isEmpty }
+
     var favHealth: String {
         var s = "收藏 \(favorites.count) 条 · 卡片快照 \(favCards.count) 张"
         if favMissingCount > 0 {
