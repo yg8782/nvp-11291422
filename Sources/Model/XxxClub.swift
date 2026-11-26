@@ -16,7 +16,11 @@ final class XxxClub: ObservableObject {
 
     // MARK: - 对外状态
 
-    @Published private(set) var records: [Record] = []
+    @Published private(set) var records: [Record] = [] {
+        // 片墙数据一变（入索引 / 下载状态变了 / 清空），借封面的记忆化就整批作废。
+        // 放在这儿而不是散在各处调用点：漏一处就是「新片的图永远借不出来」。
+        didSet { dropCoverMemo() }
+    }
     /// 片墙（records 转成 VideoItem：可播的 source=115，还没下的 source=xxxclub）
     @Published private(set) var cards: [VideoItem] = []
     @Published private(set) var running = false
@@ -1100,8 +1104,45 @@ final class XxxClub: ObservableObject {
         return nil
     }
 
+    /// `cover(title:studio:date:)` 的记忆化。
+    ///
+    /// 为什么要这个：那是个「桶 + 相似度 + 词对」的模糊搜索，一条要扫几十上百个候选。
+    /// 主屏一屏 120 张 115 卡片、每张都要走一遍（115 条目自己不带图），
+    /// 片墙索引一就位（四千多条）这一圈就是实打实的几百毫秒——
+    /// 用户说的「XXXClub 加载封面卡得要死、划不动」有它一大份。
+    ///
+    /// 键是「片名|厂牌|日期」，值是找到了的封面（找不到也记一个空串，别再白算）。
+    /// 片墙一变（ingest / 抓新一批）就整批作废。
+    private var coverMemo: [String: String] = [:]
+    private var coverMemoLock = NSLock()
+
+    private func memoKey(_ title: String, _ studio: String, _ date: String) -> String {
+        title.lowercased() + "|" + studio.lowercased() + "|" + date
+    }
+
     func cover(title: String, studio: String, date: String) -> String? {
         if coverIndex.isEmpty && coverNameIndex.isEmpty && coverPool.isEmpty { return nil }
+        let mk = memoKey(title, studio, date)
+        coverMemoLock.lock()
+        let memo = coverMemo[mk]
+        coverMemoLock.unlock()
+        if let memo { return memo.isEmpty ? nil : memo }
+        let found = coverUncached(title: title, studio: studio, date: date)
+        coverMemoLock.lock()
+        if coverMemo.count > 12_000 { coverMemo.removeAll(keepingCapacity: true) }
+        coverMemo[mk] = found ?? ""
+        coverMemoLock.unlock()
+        return found
+    }
+
+    /// 片墙数据换了：记忆化整批作废（不然新片的图永远借不出来）。
+    private func dropCoverMemo() {
+        coverMemoLock.lock()
+        coverMemo.removeAll(keepingCapacity: true)
+        coverMemoLock.unlock()
+    }
+
+    private func coverUncached(title: String, studio: String, date: String) -> String? {
         // 一、厂牌+日期+片名全对上，最可靠
         let key = Self.filmKey(title: title, studio: studio, date: date)
         let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)

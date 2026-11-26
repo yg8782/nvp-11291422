@@ -177,7 +177,21 @@ struct VideoItem: Identifiable, Hashable {
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
         if let mask { return mask & c.bit != 0 }
-        return c.matches(self, favorites: favorites)
+        // 没预热到这一条（片单在预热之后又并进来一批：MissAV 现搜、115 刚扫完、片墙下完…）：
+        // 在这儿补算**一次全量位图**，顺手存回去。
+        //
+        // 以前这里只算当前这一个区、而且**不写回**——于是每条片每切一次区都要重跑
+        // 一遍 `matches()`（里面还要认厂牌、查官网总账），五千多条就是几百毫秒，
+        // 而且切几次付几次。自检里「欧美TVB 分区筛选 746ms」就是这么来的。
+        var m: UInt64 = 0
+        for cat in VaultCategory.allCases where cat != .favorite {
+            if cat.matches(self, favorites: favorites) { m |= cat.bit }
+        }
+        Self.maskLock.lock()
+        if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
+        Self.maskCache[id] = m
+        Self.maskLock.unlock()
+        return m & c.bit != 0
     }
 
     /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。

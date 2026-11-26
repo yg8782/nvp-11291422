@@ -27,7 +27,7 @@ final class NVSelfCheck: ObservableObject {
 
     private init() {}
 
-    private var stalls: [(ms: Double, at: Double)] { NVStallWatcher.shared.stalls }
+    private var stalls: [(ms: Double, at: Double, zone: String)] { NVStallWatcher.shared.stalls }
 
     /// 真机带 `-nvSelfCheck` 才跑；模拟器里默认就跑（那条流水线本来就是用来验的）。
     static var autoOnLaunch: Bool {
@@ -66,6 +66,13 @@ final class NVSelfCheck: ObservableObject {
         // 真机上灌完片单到用户点开第一个区，中间还有几秒（界面先出来、后台在预热）。
         // 这里直接等预热跑完再开始量，否则量到的是冷缓存 ——
         // 上一轮 366/367 两份报告同一个区一个 95ms 一个 164ms，就是预热撞上了。
+        // 片墙：模拟器里塞进去的那份真索引先并进来（流水线在装包之后拷到 Caches）。
+        // 不并的话片墙永远是 0 条，「卡片构建 / 封面命中 / 官网新片排」这三项等于没测。
+        await XxxClub.shared.refreshFeedIfStale()
+        // 并进片墙会触发一次主库重建（0.45 秒去抖），等它落完再按最终片单预热一遍
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        let finalSnap = store.items
+        DispatchQueue.global(qos: .userInitiated).async { VideoItem.warmFacts(finalSnap) }
         var waited = 0
         while !VideoItem.warmFinished, waited < 80 {
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -93,6 +100,9 @@ final class NVSelfCheck: ObservableObject {
             store.nvInjectSampleLibrary()
             #endif
             NVPerf.reset()
+            // 卡顿探针记下来的这一刻在哪个区：报告里「2845ms@4.6s」这种
+            // 光看秒数根本不知道是谁按住的，带上区名才有用。
+            NVStallWatcher.shared.currentZone = cat.title
             let t0 = CFAbsoluteTimeGetCurrent()
             store.category = cat
             var list = store.visibleList
@@ -189,7 +199,7 @@ final class NVSelfCheck: ObservableObject {
         let kinds = img.kinds.prefix(4).map { "\($0.0)×\($0.1)" }.joined(separator: " / ")
         let slow = stalls.sorted { $0.ms > $1.ms }.prefix(5)
         let stallText = slow.isEmpty ? "没有超过 300ms 的卡顿"
-            : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) }.joined(separator: "、")
+            : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) + ($0.zone.isEmpty ? "" : "（\($0.zone)）") }.joined(separator: "、")
 
         var out = ""
         out += "夜匣自检 · \(Self.versionText)\n"
@@ -219,7 +229,7 @@ final class NVSelfCheck: ObservableObject {
             "startedAt": ISO8601DateFormatter().string(from: began),
             "seconds": Int(Date().timeIntervalSince(began)),
             "items": store.items.count,
-            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10)] as [String: Any] },
+            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
             "zones": zones,
             "images": ["hits": img.hits,
                        "misses": img.misses,
@@ -288,7 +298,9 @@ final class NVSelfCheck: ObservableObject {
 final class NVStallWatcher {
     static let shared = NVStallWatcher()
 
-    private(set) var stalls: [(ms: Double, at: Double)] = []
+    private(set) var stalls: [(ms: Double, at: Double, zone: String)] = []
+    /// 自检正在量哪个区：卡顿记下来时带上它，报告里才分得清是谁按住的
+    var currentZone: String = ""
     private var timer: Timer?
     private var lastTick: CFAbsoluteTime = 0
     private var startedAt: CFAbsoluteTime = 0
@@ -303,7 +315,7 @@ final class NVStallWatcher {
             let now = CFAbsoluteTimeGetCurrent()
             let late = (now - self.lastTick - 0.1) * 1000
             if late > 300 {
-                self.stalls.append((late, now - self.startedAt))
+                self.stalls.append((late, now - self.startedAt, self.currentZone))
             }
             self.lastTick = now
         }

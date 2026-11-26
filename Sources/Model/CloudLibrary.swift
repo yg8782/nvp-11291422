@@ -1771,8 +1771,11 @@ final class CloudLibrary {
                 "page": page,
                 "source": source,
                 // 详情页上直接显示分区名：合集那一格用「欧美TVB·中文合集」这种写法，
-                // 不把内部目录标记（115·…）摆给用户看
-                "label": n.cat == CloudLibrary.eutvbPackCat ? VideoItem.eutvbPackTag : n.cat,
+                // 不把内部目录标记（115·…）摆给用户看。
+                // LTXDA 合集同理：内部标记还是 115·LTX&LADA合集（筛选用），
+                // 卡片 / 详情页上写「LTXDA 合集」——用户点名「文件夹显示错误应该是 LTXDA 合集」。
+                "label": n.cat == CloudLibrary.eutvbPackCat ? VideoItem.eutvbPackTag
+                       : (n.cat == CloudLibrary.packCat ? "LTXDA 合集" : n.cat),
                 "dur": 0,
                 "size": Int(n.size)
             ]

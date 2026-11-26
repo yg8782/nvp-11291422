@@ -1094,7 +1094,12 @@ struct XxxClubView: View {
     private func grid(_ list: [VideoItem]) -> some View {
         GeometryReader { geo in
             let cards = Array(list.prefix(renderCap))
-            let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
+            // 这一面墙至少按「大」档摆：用户连着两版说「封面要求大封面还是没改」，
+            // 而他那台机器上存着的还是老默认「中」——不抬这一档，改多少遍他都看不见变化。
+            // 手动挑过「大」的照旧；挑「小」也按大档摆，片墙本来就是看图的地方。
+            let picked = KernelSettings.CoverSize(rawValue: coverLevel) ?? .large
+            let cover: KernelSettings.CoverSize =
+                picked.rawValue < KernelSettings.CoverSize.large.rawValue ? .large : picked
             let gap = cover.gap
             // 这一面墙全是欧美片：卡片按官网横版剧照的规格(1256×704 -> 16:9)摆。
             // 2026-11-26：列宽再放大一档（用户：「封面要求大封面还是没改」）——

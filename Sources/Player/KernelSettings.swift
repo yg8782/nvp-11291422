@@ -417,12 +417,14 @@ enum KernelSettings {
 
     private static let coverSizeKey = "nv.kernel.coverSize"
 
-    /// 主屏封面大小。默认「中」——老的那档在 12.9 寸上确实太小。
+    /// 主屏封面大小。默认「大」——老的那档在 12.9 寸上确实太小。
+    /// 2026-11-26：默认从「中」改成「大」（用户连着两版说「封面要求大封面还是没改」）。
+    /// 只在没手动调过的时候生效，调过的那档照用户自己选的来。
     static var coverSize: CoverSize {
         get {
             let d = UserDefaults.standard
-            if d.object(forKey: coverSizeKey) == nil { return .medium }
-            return CoverSize(rawValue: d.integer(forKey: coverSizeKey)) ?? .medium
+            if d.object(forKey: coverSizeKey) == nil { return .large }
+            return CoverSize(rawValue: d.integer(forKey: coverSizeKey)) ?? .large
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: coverSizeKey) }
     }
