@@ -20,6 +20,7 @@ targets:
       - path: Sources/App/NightVaultApp.swift
       - path: Sources/Model/AccountShield.swift
       - path: Sources/Model/AppStore.swift
+      - path: Sources/Model/BootGate.swift
       - path: Sources/Model/Cloud115.swift
       - path: Sources/Model/Cloud115Account.swift
       - path: Sources/Model/Cloud115AutoLogin.swift
@@ -170,8 +171,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.334.0"
-        CURRENT_PROJECT_VERSION: "383"
+        MARKETING_VERSION: "4.335.0"
+        CURRENT_PROJECT_VERSION: "384"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

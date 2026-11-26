@@ -392,6 +392,23 @@ final class AppStore: ObservableObject {
     }
 
     private var rebuildDebounce: DispatchWorkItem?
+
+    /// 首帧放行只挂钩一次：启动那几秒 rebuild 会被连着叫好几次，
+    /// 每次都挂一个回调，首帧一到就同时排进一堆重建，等于又自己给自己叠了一张账单。
+    private var bootReleaseHooked = false
+
+    private func hookBootReleaseOnce() {
+        guard !bootReleaseHooked else { return }
+        bootReleaseHooked = true
+        BootGate.shared.afterFirstFrame { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                // 首帧之后还要再等一小拍：让第一屏的卡片先铺出去
+                self.scheduleRebuild(0.12)
+            }
+        }
+    }
+
     /// 上一次重建用的是什么输入。输入没变就直接跳过，别白算一遍。
     private var lastBuildSig = ""
 
@@ -473,6 +490,18 @@ final class AppStore: ObservableObject {
     /// 要 1～4 秒，启动那几十秒里连着触发好几次，界面就一段段被按住。
     /// 现在主线程只读快照比签名，计算全在后台，算完回主线程赋值（`applyMerged`）。
     private func rebuild() {
+        // 4.335/384：**首帧之前不合并片单。**
+        //
+        // 这一段看着只是读快照，但那几个快照分别来自云库 / 周更 / 片墙 / 本地库四个单例；
+        // 片墙那个 init 要在几千条记录上建卡、还要算「哪些已经下好」——
+        // 真机上光这一串就能把首个场景更新顶过 10 秒，系统当场收进程 =「打开就闪退」。
+        // 现在先让界面出来，片单等首帧之后再算（差半秒，用户根本看不出来）。
+        if !BootGate.shared.isReleased {
+            hookBootReleaseOnce()
+            return
+        }
+        if BootGate.shared.safeMode { return }
+
         // 主线程这一段：读快照 + 比签名，都是数组读取，不烧 CPU。
         let input = RebuildInput(remote: remoteItems,
                                  local: localItems,

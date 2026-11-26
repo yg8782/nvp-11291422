@@ -292,18 +292,31 @@ final class XxxClub: ObservableObject {
                 fixed = true
             }
         }
-        rebuildCards()
         // 老版本只按 hash 去重，库里可能已经躺着同片的多条；这次启动顺手合掉
         if fixed || records.count != raw.count { persist() }
         // 主库（「欧美TVB」区）刷新以后重算一次「哪些已经在本地下好了」：
         // 那边新下完一部，这边的片墙就要把对应那张撤下来、改成一句「本地已下载完成」。
+        //
+        // 4.335/384：首帧之前这条一律不跑。这是启动栈上最贵的一步 ——
+        // 主库一千多条逐条问官网总账；377 的崩溃报告里，主线程正停在
+        // refreshLocalDone → studioLookup → match → compute 这条链上。
         libSub = NotificationCenter.default.publisher(for: .nvLibraryChanged)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshLocalDone() }
-        // 主库可能已经有数据了（从主屏切进来时），先对齐一次；
-        // 主库还没加载完也没关系，它加载完会发 .nvLibraryChanged 再对齐。
-        refreshLocalDone()
-        NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条")
+            .sink { [weak self] _ in
+                guard BootGate.shared.isReleased else { return }
+                self?.refreshLocalDone()
+            }
+        // 建卡 + 对齐本地状态，一起等首帧。
+        // 用 `XxxClub.shared` 而不是 `self`：BootGate 的回调永远排到主队列下一拍，
+        // 那时单例已经建好，不会在 init 里回调到自己身上。
+        BootGate.shared.afterFirstFrame {
+            Task { @MainActor in
+                XxxClub.shared.rebuildCards()
+                XxxClub.shared.refreshLocalDone()
+                XxxClub.shared.applyVixenGroupCatalog()
+            }
+        }
+        NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条 · 建卡等首帧")
 
         // 官网总账加载完（或更新完）：把片墙里的记录按官网重核一遍。
         // 服务器索引带的那些不用重算，只补官方封面/日期；老缓存里没带的在这里补核。

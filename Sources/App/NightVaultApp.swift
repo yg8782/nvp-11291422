@@ -27,7 +27,11 @@ struct NightVaultApp: App {
         // 冷启动第一件事：把本机那份 115 登录态读进内存，顺手把缺的备份补齐。
         // 纯本地、几十毫秒，不等网络、不等界面；
         // 这样打开客户端的那一刻就已经是登录状态，播放页 / 115 页 / 挂载页谁都不用再摸磁盘。
-        Cloud115Session.shared.preload()
+        // 4.335/384：115 登录态要读好几份文件（主份 + 几个备份互校），
+        // 这笔磁盘 I/O 不再算进首帧预算，等第一帧出来再读。
+        BootGate.shared.afterFirstFrame {
+            Task { @MainActor in Cloud115Session.shared.preload() }
+        }
         // 字幕库里那些「名字写着 zh、内容其实是英文」的老文件，开机挪到 en/ 去。
         // 不挪的话它们会被当成中文字幕挂上来，看着就是「字幕全是英文」。
         // 这件事要翻一遍目录，纯属维护活儿——放到后台队列去跑，别卡在启动那一下。
@@ -37,8 +41,15 @@ struct NightVaultApp: App {
         // Vixen Group 官方总账：先读本机缓存（有的话立刻可用），再后台要最新那份。
         // 片区（欧美TVB / 片墙的八个系列）只认这份里核过的真实场景，
         // 所以这件事越早做完越好，但对启动不做阻塞。
-        Task.detached(priority: .utility) {
-            await VixenGroupCatalog.shared.loadIfNeeded()
+        // 4.335/384：总账一就绪，主库要重算、片墙要把三千多条逐条对一遍。
+        // 这条链在真机上曾经把首个场景更新顶过 10 秒（系统直接收进程 = 打开就闪退）。
+        // 现在让它等首帧，而且安全模式下这一轮干脆不碰。
+        if !BootGate.shared.safeMode {
+            BootGate.shared.afterFirstFrame {
+                Task.detached(priority: .utility) {
+                    await VixenGroupCatalog.shared.loadIfNeeded()
+                }
+            }
         }
 
         // 自检黑匣子从这里就起来：它不依赖任何界面，也不碰主线程。
@@ -88,6 +99,16 @@ struct NightVaultApp: App {
                 // 115 静默自动登录：看不见的内嵌页，登录态缺了自己补
                 Cloud115AutoLoginHost()
 
+                // 上一轮没走到首帧（死在启动路上）：这一轮走安全模式，顶部说清楚
+                if BootGate.shared.safeMode {
+                    VStack {
+                        SafeBootBanner()
+                        Spacer()
+                    }
+                    .padding(.top, 54)
+                    .transition(.opacity)
+                }
+
                 if let text = toast.text {
                     VStack {
                         Spacer()
@@ -115,6 +136,8 @@ struct NightVaultApp: App {
                 }
             }
             .task {
+                // 首帧兜底：onAppear 万一来不及，这里也放一次（幂等）
+                BootGate.shared.release()
                 // 崩溃留痕：上一次要是没正常退到后台，说明是被系统收掉的，
                 // 把「停在哪个动作」写进日志，设置页能一键复制。
                 NVTrace.launchCheck()
@@ -124,7 +147,11 @@ struct NightVaultApp: App {
                 // · 登录态在本机 → 顺手静默续一次（不阻塞任何界面，也不让你看见转圈）
                 // · 本机没有 → 立刻用包里那组账号自己登，不扫码、不输密码
                 // 这两件事都在后台跑，不串在界面启动前面。
-                Cloud115AutoLogin.shared.onLaunch()
+                // 4.335/384：安全模式下不自动登录 —— 这一轮的目标只有一个：
+                // 让界面能开、能进设置、能把诊断日志导出来
+                if !BootGate.shared.safeMode {
+                    Cloud115AutoLogin.shared.onLaunch()
+                }
                 // 上次是不是在设置页被系统收掉的？查一下留痕，写进账号防护日志里，
                 // 下次闪退的时候能拿这个判断到底是不是设置页的问题。
                 if let t = UserDefaults.standard.object(forKey: "nv.diag.settingsOpen") as? Double {
