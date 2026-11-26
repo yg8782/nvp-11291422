@@ -24,7 +24,7 @@ jobs:
   simcheck:
     name: 模拟器跑一遍
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: 拉取源码
         uses: actions/checkout@v4
@@ -95,6 +95,7 @@ jobs:
 
       - name: 起一台 iPad 模拟器
         id: sim
+        timeout-minutes: 15
         run: |
           set -e
           python3 - <<'PY' > /tmp/simchoice.txt
@@ -138,6 +139,7 @@ jobs:
 
       - name: 装上并启动（带上自检参数）
         id: run
+        timeout-minutes: 15
         run: |
           set -e
           UDID="${{ steps.sim.outputs.udid }}"
@@ -180,12 +182,13 @@ jobs:
               echo "第 $((i*10)) 秒：报告还在进行中（$(grep -o '"seconds" *: *[0-9]*' "$DATA2/Documents/nv-selfcheck.json" | tail -1)）"
             fi
             if [ $((i % 6)) -eq 0 ]; then
-              xcrun simctl io "$UDID" screenshot "shot-wait-$i.png" || true
+              perl -e 'alarm 60; exec @ARGV' xcrun simctl io "$UDID" screenshot "shot-wait-$i.png" || echo "等待截图 $i 超时"
             fi
             sleep 10
           done
-          xcrun simctl io "$UDID" screenshot shot-01-启动.png || true
-          xcrun simctl io "$UDID" screenshot shot-03-自检后.png || true
+          # simctl 截图有可能一直挂着（渲染服务卡住时不自己退），必须套超时
+          perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-01-启动.png || echo "截图 1 超时/失败"
+          perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-03-自检后.png || echo "截图 2 超时/失败"
           # 黑匣子台账：主线程卡死时只有这份能说明卡在哪一步
           if [ -f "$DATA2/Documents/nv-selfcheck-progress.json" ]; then
             echo "===== 黑匣子 ====="
@@ -193,6 +196,7 @@ jobs:
           fi
 
       - name: 取自检报告
+        timeout-minutes: 10
         run: |
           set -e
           UDID="${{ steps.sim.outputs.udid }}"

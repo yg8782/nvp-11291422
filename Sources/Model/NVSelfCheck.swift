@@ -144,7 +144,10 @@ final class NVSelfCheck: ObservableObject {
             // 这里按各自真正用的那份数据去数。
             switch cat {
             case .sophia:
-                list = SophiaVault.pickCached(from: store.items)
+                // 主片单有可能在这一刻正被后台重建冲成空的（模拟器里三条来源都是空的）。
+                // 这一格只认 115 那份，直接读库，不跟着主片单一起归零。
+                let base = store.items.isEmpty ? CloudLibrary.shared.videoItems : store.items
+                list = SophiaVault.pickCached(from: base)
             case .magnet:
                 list = []
             case .xxxclub:
@@ -176,13 +179,15 @@ final class NVSelfCheck: ObservableObject {
             case .sophia:
                 // 候选 / 去重后一起报：单看去重后的数字，分不出「库里就没有」
                 // 和「去重把片子并错了」这两种情况（用户报的就是后者）。
-                let cand = store.items.filter { SophiaVault.isSophia($0) && $0.source == "115" }
+                let base = store.items.isEmpty ? CloudLibrary.shared.videoItems : store.items
+                let cand = base.filter { SophiaVault.isSophia($0) && $0.source == "115" }
                 // 分三层数一遍：哪一层是 0 就说明断在哪 —
                 // 「库里压根没有她的片」和「有片但认不出她」是两种完全不同的病。
-                let byTitle = store.items.filter { SophiaVault.isSophia($0) }.count
-                let byTag = store.items.filter { $0.tags.contains("Sophia Locke") }.count
-                let from115 = store.items.filter { $0.source == "115" }.count
-                pageNote = "候选 \(cand.count) → 去重后 \(list.count) 部（认得出她 \(byTitle) · 目录标 \(byTag) · 115 来源 \(from115) / 总 \(store.items.count)）"
+                let byTitle = base.filter { SophiaVault.isSophia($0) }.count
+                let byTag = base.filter { $0.tags.contains("Sophia Locke") }.count
+                let from115 = base.filter { $0.source == "115" }.count
+                let mainItems = store.items.count
+                pageNote = "候选 \(cand.count) → 去重后 \(list.count) 部（认得出她 \(byTitle) · 目录标 \(byTag) · 115 来源 \(from115) / 库 \(base.count)·主片单 \(mainItems)）"
                 if cand.count != list.count {
                     var groups: [String: Int] = [:]
                     for it in cand { groups[SophiaVault.dedupKey(it), default: 0] += 1 }
@@ -435,8 +440,11 @@ extension AppStore {
     /// 上一轮这里是直接拼 `[VideoItem]`、标签手写，等于绕过了全部真逻辑：
     /// 专区数、封面命中、番号全都不代表用户装上的样子。现在改成写 115 节点。
     func nvInjectSampleLibrary() {
+        // 两个都可能被别处冲掉：模拟器里没有 115 登录，后台有一次重建把 sources
+        // 收成空，就会把片单落成 0 条（371 报告里「总 0」就是这么来的）。
+        // 这里按「源」和「结果」各查一遍，缺哪个补哪个。
+        if CloudLibrary.shared.nodes.isEmpty { CloudLibrary.shared.nvSeedFromBundle() }
         guard items.isEmpty else { return }
-        CloudLibrary.shared.nvSeedFromBundle()
         items = CloudLibrary.shared.videoItems
         NVTrace.mark("selfcheck-sample", "灌了 \(items.count) 条")
 
