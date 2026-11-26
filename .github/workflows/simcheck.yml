@@ -137,6 +137,31 @@ jobs:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
 
+      - name: 先按真机方式静默启动一次（不带自检参数）
+        # 为什么要有这一步：带 -nvSelfCheck 时自检会往库里灌 1461 条样本、
+        # 再并上 4324 条片墙，总条数变成 5200 —— 那不是用户手上的库。
+        # 用户报的「进去就卡死」发生在**普通启动**上，所以先照真机那样起一次，
+        # 只等、不干预，把留痕原样收下来，跟自检那次分开看。
+        run: |
+          set -e
+          UDID="${{ steps.sim.outputs.udid }}"
+          DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
+          mkdir -p simcheck
+          xcrun simctl launch "$UDID" com.nightvault.player || echo "启动失败"
+          sleep 50
+          perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$UDID" screenshot shot-plain-launch.png || echo "截图超时"
+          if [ -n "$DATA" ] && [ -f "$DATA/Library/Caches/nv-trace.log" ]; then
+            cp "$DATA/Library/Caches/nv-trace.log" simcheck/plain-launch-trace.log || true
+            echo "---- 普通启动留痕 ----"
+            cat simcheck/plain-launch-trace.log || true
+          else
+            echo "普通启动没留下留痕文件"
+          fi
+          # 让第二轮从干净状态起（设置里的「轻量模式」旗子会干扰对比）
+          xcrun simctl terminate "$UDID" com.nightvault.player 2>/dev/null || true
+          cp ~/Library/Logs/DiagnosticReports/*NightVault*.ips simcheck/ 2>/dev/null ||             cp "$HOME/Library/Logs/DiagnosticReports"/*NightVault*.ips simcheck/ 2>/dev/null || true
+          ls -la simcheck/ || true
+
       - name: 装上并启动（带上自检参数）
         id: run
         timeout-minutes: 15
@@ -244,6 +269,10 @@ jobs:
           PY
           grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
           xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
+          # 崩溃报告：Debug 版里 Swift 的 fatalError / assert 走 SIGTRAP，
+          # 只有系统的 .ips 里有真堆栈（我们的留痕只能记到「最后一步」）。
+          cp ~/Library/Logs/DiagnosticReports/*NightVault*.ips simcheck/ 2>/dev/null || true
+          ls -la simcheck/ || true
 
       - name: 上传证据
         if: always()
