@@ -55,6 +55,13 @@ final class NVSelfCheck: ObservableObject {
         let began = Date()
         startWatch()
 
+        // 模拟器里没有 115 登录，片库是空的——空跑量不出任何东西。
+        // 先把包里那份真实 115 片单灌进去（1460 多条真文件名），再灌一组索菲娅的样本，
+        // 这样「切区耗时 / 卡片上显示的番号 / 去重后剩几条」都是有内容的数字。
+        #if targetEnvironment(simulator)
+        store.nvInjectSampleLibrary()
+        #endif
+
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）
         let cats: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
                                      .kakaSub, .eutvb, .eutvbPack,
@@ -62,9 +69,14 @@ final class NVSelfCheck: ObservableObject {
                                      .ltxLadaPack, .local, .cloud115]
         var zones: [[String: Any]] = []
         var lines: [String] = []
+        var sampleLines: [String] = []
 
         for (i, cat) in cats.enumerated() {
             if i > 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
+            // 片单可能在这期间被别的加载任务刷掉（模拟器里又没有网），每轮补灌一次
+            #if targetEnvironment(simulator)
+            store.nvInjectSampleLibrary()
+            #endif
             let t0 = CFAbsoluteTimeGetCurrent()
             store.category = cat
             let list = store.visibleList
@@ -81,6 +93,17 @@ final class NVSelfCheck: ObservableObject {
                 if store.coverURL(for: it) != nil { withURL += 1 } else { nilURL += 1 }
             }
 
+            // 卡片上到底显示的是哪串字：有番号就是番号，没有就退回片名。
+            // 「番号错了」这种事光看数字判断不了，得看它跟片名的对应关系。
+            var samples: [String] = []
+            var noCode = 0
+            for it in list.prefix(40) {
+                if it.code.isEmpty { noCode += 1 }
+            }
+            for it in list.prefix(10) {
+                samples.append((it.code.isEmpty ? "（无番号）" : it.code) + " | " + it.title)
+            }
+
             zones.append(["id": cat.rawValue,
                           "title": cat.title,
                           "items": list.count,
@@ -88,8 +111,14 @@ final class NVSelfCheck: ObservableObject {
                           "buildMs": Int(buildMS.rounded()),
                           "countMs": Int(countMS.rounded()),
                           "coverURL": withURL,
-                          "coverNil": nilURL])
+                          "coverNil": nilURL,
+                          "noCode": noCode,
+                          "sample": samples])
             lines.append("\(cat.title)：\(list.count) 条 · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)")
+            if !samples.isEmpty {
+                sampleLines.append("\(cat.title)（前 \(min(5, samples.count)) 张卡显示的番号）")
+                for one in samples.prefix(5) { sampleLines.append("    " + one) }
+            }
         }
 
         try? await Task.sleep(nanoseconds: 400_000_000)
@@ -111,6 +140,9 @@ final class NVSelfCheck: ObservableObject {
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"
         out += "\n【115 截帧】\(CloudFrameQueue.shared.statsLine)\n"
+        if !sampleLines.isEmpty {
+            out += "\n【卡片上显示的字】\n" + sampleLines.joined(separator: "\n") + "\n"
+        }
         out += "\n【片库】总 \(store.items.count) 条 · 收藏 \(store.favorites.count) · 看过 \(store.history.count)\n"
 
         let report: [String: Any] = [
@@ -207,3 +239,82 @@ final class NVStallWatcher {
         timer = nil
     }
 }
+
+
+#if targetEnvironment(simulator)
+extension AppStore {
+    /// 只给模拟器自检用：把包里那份真实 115 片单和一组索菲娅样本灌进主片库。
+    /// 真机上一行都不会执行（整个文件这一段都在 simulator 条件编译里）。
+    func nvInjectSampleLibrary() {
+        guard items.isEmpty else { return }
+        var out: [VideoItem] = []
+
+        if let url = Bundle.main.url(forResource: "115-jp", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let raw = obj["items"] as? [[String: Any]] {
+            for r in raw {
+                guard let pc = r["pc"] as? String, pc.count > 5 else { continue }
+                let title = (r["title"] as? String) ?? ""
+                let name = (r["n"] as? String) ?? title
+                let cat = (r["cat"] as? String) ?? ""
+                let res = (r["res"] as? String) ?? ""
+                var tags = [cat]
+                if res.uppercased().contains("4K") { tags.append("4K") }
+                tags.append("无码破解")
+                let json: [String: Any] = ["id": pc,
+                                           "title": title,
+                                           "fname": name,
+                                           "code": (r["code"] as? String) ?? JavCode.extract(from: name),
+                                           "cover": "",
+                                           "date": (r["date"] as? String) ?? "",
+                                           "tags": tags,
+                                           "res": res,
+                                           "h": (r["h"] as? Int) ?? 0,
+                                           "play": "",
+                                           "page": "",
+                                           "source": "115",
+                                           "label": cat,
+                                           "dur": (r["dur"] as? Int) ?? 0,
+                                           "size": (r["size"] as? Int) ?? 0]
+                if let v = VideoItem(json: json) { out.append(v) }
+            }
+        }
+
+        // 索菲娅：4 部片 × 3 个版本（4K / 1080 / 1080 中字）= 12 条，
+        // 去重后应该正好剩 4 条 —— 报告里那格写 4 就说明去重是对的，写 12 就是没去重。
+        let titles = ["Sophia Locke - First Time",
+                      "Sophia Locke - Pool Day",
+                      "Sophia Locke - Night Shift",
+                      "Sophia Locke - Office Hours"]
+        for (i, t) in titles.enumerated() {
+            let versions: [(String, String, Int)] = [("4K", "2160", 8_000_000_000),
+                                                     ("1080P", "1080", 3_000_000_000),
+                                                     ("1080P 中字", "1080", 3_100_000_000)]
+            for (j, v) in versions.enumerated() {
+                let json: [String: Any] = ["id": "simsophia\(i)\(j)",
+                                           "title": "\(t) \(v.0)",
+                                           "fname": "\(t) \(v.0).mp4",
+                                           "code": "",
+                                           "cover": "",
+                                           "date": "",
+                                           "tags": ["115·欧美", v.0.contains("中字") ? "中字" : "欧美"],
+                                           "res": v.0,
+                                           "h": Int(v.1) ?? 0,
+                                           "play": "",
+                                           "page": "",
+                                           "source": "115",
+                                           "label": "Sophia Locke",
+                                           "dur": 1800,
+                                           "size": v.2]
+                if let item = VideoItem(json: json) { out.append(item) }
+            }
+        }
+
+        if !out.isEmpty {
+            items = out
+            NVTrace.mark("selfcheck-sample", "灌了 \(out.count) 条")
+        }
+    }
+}
+#endif

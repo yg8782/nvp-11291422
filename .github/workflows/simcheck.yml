@@ -164,8 +164,22 @@ jobs:
             echo "===== 自检报告 ====="
             cat simcheck/nv-selfcheck.json
           else
-            echo "!! 没拿到自检报告"
+            echo "!! 没拿到自检报告（应用没起来 / 没跑自检）"
+            exit 1
           fi
+          # 断言：至少有一个专区真的铺出了卡片，说明界面在真实数据上跑起来了
+          python3 - <<'PY'
+          import json
+          d = json.load(open("simcheck/nv-selfcheck.json"))
+          zones = d.get("zones", [])
+          total = sum(z.get("items", 0) for z in zones)
+          print("专区条目合计:", total)
+          if total <= 0:
+              raise SystemExit("FAILED: 所有专区都是 0 条，界面没吃到片库")
+          stalls = d.get("stalls", [])
+          worst = max([s["ms"] for s in stalls], default=0)
+          print("主线程最大卡顿:", worst, "ms · 次数", len(stalls))
+          PY
           xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "NightVault"' > simcheck/app.log 2>&1 || true
           grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
           xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
