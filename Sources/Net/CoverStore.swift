@@ -182,6 +182,18 @@ final class CoverStore: ObservableObject {
         return r
     }
 
+    /// 作废一份存下来的封面：删文件、从索引里摘掉，再让 claim 按新规矩重抓。
+    private func forget(_ name: String, key: String) {
+        let u = dir.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: u)
+        ready.remove(name)
+        shapeCache.removeValue(forKey: name)
+        hits.removeValue(forKey: key)
+        soft.removeValue(forKey: key)
+        ImageStore.shared.forget(u)
+        saveHits()
+    }
+
     /// 这条的封面（本地文件）。没有就返回 nil，界面显示占位、由 claim 去补。
     func cover(for item: VideoItem) -> URL? {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
@@ -195,15 +207,24 @@ final class CoverStore: ObservableObject {
             if !reshapeDone.contains(key), let r = shapeRatio(of: name),
                abs(r - target) / target > 0.10 {
                 reshapeDone.insert(key)
-                let u = dir.appendingPathComponent(name)
-                try? FileManager.default.removeItem(at: u)
-                ready.remove(name)
-                shapeCache.removeValue(forKey: name)
-                hits.removeValue(forKey: key)
-                ImageStore.shared.forget(u)
-                saveHits()
+                forget(name, key: key)
                 claim(item, force: true)
                 return nil
+            }
+            // 4.345：入库不再留「模糊铺底 + 居中」那种图，一律裁满。老版本存下来的
+            // 那批铺底图比例是对的（本来就是照框做的大小），上面那道比例检查拦不住，
+            // 只能按文件时间认：这份图比本版发布早，就当作废、按新规矩重抓一次。
+            // 只动竖框区（日本那几格）；欧美区一直是 2:3 贴合的，不用重刷。
+            // 判据用文件修改时间，所以只会重刷一遍，不会来回折腾。
+            if target < 1 {
+                let u = dir.appendingPathComponent(name)
+                let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
+                let mtime = attrs?[.modificationDate] as? Date ?? .distantPast
+                if mtime < CoverStore.posterCutoff {
+                    forget(name, key: key)
+                    claim(item, force: true)
+                    return nil
+                }
             }
             return dir.appendingPathComponent(name)
         }
@@ -661,6 +682,11 @@ final class CoverStore: ObservableObject {
     /// 左半边是封底/内页,横着摆进竖卡框必然「只占一半」。
     /// 日本区卡片框就按这个比例走:把右半正面裁出来,整张铺满,横竖都不变形。
     static let officialPosterAspect: CGFloat = 147.0 / 200.0
+
+    /// 封面入库改成「一律裁满、不留模糊边」的那一版的时间点。
+    /// 比这个早存下来的封面是按老规矩做的（上下糊边 + 中间一条真图），
+    /// 滚到眼前时当场作废重抓一次；新存下来的图时间晚于它，不会再动。
+    static let posterCutoff = Date(timeIntervalSince1970: 1795651200) // 2026-11-26
 
     /// 这张图是不是 FANZA 那种「左封底 + 右封面」的横版拼图。
     ///
@@ -1517,40 +1543,18 @@ private enum CoverNet {
     ///   `.fit` 缩成中间一小块（大小不一）。这就是用户看到的那两条。
     ///   现在入库就按「这条片会显示在哪个区的框」处理，卡片那头永远是 1:1 贴合。
     ///
-    /// 比例差得少（≤12%）→ 居中裁，基本无损（海报上下多是边框）；
-    /// 差得多（横图进竖框 / 竖图进横框）→ 同图模糊铺底 + 原图整张居中，
-    /// 不裁掉画面、也不留黑边。
+    /// 不管差多少，一律**居中裁满**：宁可裁掉边上一点，也不能留模糊边。
+    ///
+    /// 以前这里分两档：差 ≤12% 居中裁，差得多就「同图模糊铺底 + 原图整张居中」。
+    /// 那条路本意是"别裁掉画面"，实际出来的是一整屏大小参差的卡：
+    /// 站上那批日本片封面是 360×197 / 360×254 的小横图，进 147:200 的竖框，
+    /// 中间一条真图 + 上下两大块糊边，跟旁边整张铺满的卡摆一起，
+    /// 一眼就是"大小不一样、还有的显示得不对"。整张铺满不裁不留边才是要的效果，
+    /// 这条铺底路彻底删掉。
     static func poster(_ img: UIImage, target: CGFloat = 2.0 / 3.0) -> UIImage {
         let w = img.size.width, h = img.size.height
         guard w > 0, h > 0, target > 0 else { return img }
         let ratio = w / h
-
-        if abs(ratio - target) / target > 0.12 {
-            var size = img.size
-            if ratio > target {
-                size = CGSize(width: w, height: (w / target).rounded())
-            } else {
-                size = CGSize(width: (h * target).rounded(), height: h)
-            }
-            let fg = CGRect(x: ((size.width - w) / 2).rounded(),
-                            y: ((size.height - h) / 2).rounded(),
-                            width: w, height: h)
-            let fmt = UIGraphicsImageRendererFormat.default()
-            fmt.scale = 1
-            fmt.opaque = true
-            let bg = blurredBackground(img, size: size)
-            return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
-                if let bg {
-                    bg.draw(in: CGRect(origin: .zero, size: size))
-                } else {
-                    UIColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1).setFill()
-                    ctx.fill(CGRect(origin: .zero, size: size))
-                }
-                UIColor.black.withAlphaComponent(0.34).setFill()
-                ctx.fill(CGRect(origin: .zero, size: size))
-                img.draw(in: fg)
-            }
-        }
 
         var box = CGRect(origin: .zero, size: img.size)
         if ratio > target {
