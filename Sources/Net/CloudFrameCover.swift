@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import AVFoundation
 import CoreGraphics
+import CoreImage
 
 /// 115 条目的「视频画面封面」。
 ///
@@ -23,7 +24,16 @@ enum CloudFrameCover {
         guard let c = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let d = c.appendingPathComponent("nv-cloud-frames", isDirectory: true)
+        // ⚠️ 2026-11-28 第二版：目录名带 v2。
+        //
+        // 上一版（402）只在「文件小于 22KB」时才把旧帧作废 —— 判据错了。
+        // 用户截图里那两张卡（暗房间、黑底日文片名）都在 60~120KB，
+        // 全部躲过体检，留在缓存里继续显示：这就是他装上 402 之后
+        // 「跟原来一样」的唯一原因 —— 图根本没重截过。
+        //
+        // 换目录是最干脆的作废：升级后第一次进主屏，所有旧帧一律看不见，
+        // 卡片重新排队去截。不需要用户清缓存，也不用他去点任何东西。
+        let d = c.appendingPathComponent("nv-cloud-frames-v2", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
@@ -61,6 +71,18 @@ enum CloudFrameCover {
         return r
     }
 
+    /// 把本地存下的所有抽帧删干净（设置页那颗「全部重截」用）。
+    /// 只删缓存里的封面帧，不碰片单、不碰收藏、不碰 115。
+    static func clearAll() {
+        if let d = dir {
+            try? FileManager.default.removeItem(at: d)
+            _ = dir   // 目录没了再建回来
+        }
+        lock.lock()
+        memo.removeAll()
+        lock.unlock()
+    }
+
     /// 截到新图 / 删掉旧图之后调一下，让 `existing` 立刻看到新状态。
     static func invalidate(_ pickcode: String) {
         lock.lock()
@@ -83,17 +105,23 @@ enum CloudFrameCover {
         return f
     }
 
-    /// 一帧的最低可用分。低于它就算「这不是封面」。
-    private static let minScore = 20.0
+    /// 一帧的最低可用分。低于它就算「这不是封面」，宁可留占位卡也不存。
+    /// 上一版是 20（几乎不拦），按新打分尺度抬到 52。
+    private static let minScore = 52.0
+
+    /// 够好的分：到这个数就不再多拉码流了。
+    private static let strongScore = 100.0
 
     /// 低于这个字节数的旧帧一律当黑帧。720×720 的正常画面再怎么压也不会这么小。
     private static let minBytes = 22_000
 
     /// 从 115 那条流里截一帧。
     ///
-    /// 先截 20% 那一枪：截到好画面就直接用，不再多花流量。
-    /// 截到黑场 / 字幕卡（这种情况在老片源和欧美破解片上很常见），
-    /// 再从 12% 到 75% 补几个点，挑分最高的那帧。
+    /// 从 115 那条流里截一帧，多点取最优。
+    ///
+    /// 老版本只截一个时间点（时长不明时还是盲截 90 秒），截到片头厂标、
+    /// 黑场、标题卡、叠化帧都照样存 —— 存下来就再也不会重截。
+    /// 这一版：多点候选取分数最高的一帧，过不了最低分就不存（宁可留占位卡）。
     static func grab(_ pickcode: String) async -> URL? {
         guard let dest = file(for: pickcode) else { return nil }
 
@@ -114,49 +142,48 @@ enum CloudFrameCover {
         let asset = AVURLAsset(url: url)
         let dur = (try? await asset.load(.duration))?.seconds ?? 0
 
-        // 第一枪。时长读不出来时不要盲截 90 秒 —— 那正好落在片商 logo / 水印幕上，
-        // 用户截图里那几张「满屏水印的封面」就是这么来的。时长不明就直接进补点。
-        if let t = primaryTime(duration: dur),
-           let cg = await shot(asset: asset, at: t),
-           frameScore(cg) >= minScore {
-            return save(cg, to: dest, pickcode: pickcode)
-        }
-
-        // 第一枪不行：补点重截，挑最好的那一帧
+        // ⚠️ 上一版是「第一枪过关就用」。问题在于第一枪永远在同一个位置，
+        // 那一秒要是暗场/标题卡/叠化，整条片子就只剩这一张 —— 用户一屏看下去
+        // 全是暗卡就是这么来的。这一版不留「第一枪」，一律跑多点取最优，
+        // 但分够高就提前收手（strongScore），不多拉码流。
         var best: (cg: CGImage, score: Double)? = nil
-        for t in fallbackTimes(duration: dur) {
+        for t in candidateTimes(duration: dur) {
             guard let cg = await shot(asset: asset, at: t) else { continue }
             let s = frameScore(cg)
             if best == nil || s > best!.score { best = (cg, s) }
-            // 够好就收手，别为了零点几分的差距再拉几段码流
-            if s >= minScore * 2.5 { break }
+            if s >= strongScore { break }
         }
         guard let pick = best, pick.score >= minScore else { return nil }
-        return save(pick.cg, to: dest, pickcode: pickcode)
+        return save(presentable(pick.cg), to: dest, pickcode: pickcode)
     }
 
-    /// 片头常常是 logo / 黑场 / 水印幕，往 20% 或 90 秒那儿截；短片段取中间偏后。
-    /// 时长读不出来（115 直链刚生成、moov 还没解析完）就返回 nil，别猜时间点。
-    private static func primaryTime(duration: Double) -> Double? {
-        guard duration.isFinite, duration > 6 else { return nil }
-        if duration < 90 { return duration * 0.45 }
-        return min(300.0, max(75.0, duration * 0.2))
-    }
-
-    /// 第一枪没截到能看的画面时的补点。避开片头 logo 与片尾字幕。
-    /// 时长不明就用绝对时间点：这类合集里多是成品长片，三分钟往后基本都进正片了。
-    private static func fallbackTimes(duration: Double) -> [Double] {
-        guard duration.isFinite, duration > 8 else { return [240, 600, 900, 1500] }
-        let tail = max(2.0, duration - 2)
-        return [0.12, 0.3, 0.45, 0.6, 0.75].map { min(max(2.0, duration * $0), tail) }
+    /// 取哪几个时间点。
+    ///
+    /// 顺序就是试的顺序：先 20%（大多已经进正片了，也躲开放片头的片商 logo），
+    /// 再 35% / 50% / 65%，最后才回头试 12% 和 80%。
+    /// 时长读不出来（115 直链刚生成、moov 还没解析完）就走绝对时间点：
+    /// 这类合集里多是成品长片，五分钟往后基本都在正片里。
+    private static func candidateTimes(duration: Double) -> [Double] {
+        guard duration.isFinite, duration > 12 else {
+            return [300, 600, 900, 1200, 420, 1800]
+        }
+        let tail = max(2.0, duration - 3)
+        let ratio: [Double] = [0.20, 0.35, 0.50, 0.65, 0.12, 0.80, 0.28, 0.44]
+        return ratio.map { min(max(2.0, duration * $0), tail) }
     }
 
     private static func shot(asset: AVAsset, at seconds: Double) async -> CGImage? {
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 720, height: 720)
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        // ⚠️ 2026-11-28：容差原来是 ±2 秒。
+        //
+        // 系统允许在这个窗口里挑**任意一帧**交货，实际挑到的常常是转场/叠化那一帧 ——
+        // 用户截图里左边那两张「重影、糊成一团」的卡就是这么来的：
+        // 不是片子暗，是抽到了两镜之间的叠化帧。
+        // 改成精确帧（容差 0）：解码会慢一点点，但拿到的是我们要的那一秒。
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
         let at = CMTime(seconds: max(0.5, seconds), preferredTimescale: 600)
         // forTimes 只传了一个时间点，回调只会来一次
         return await withCheckedContinuation { cont in
@@ -164,6 +191,28 @@ enum CloudFrameCover {
                 cont.resume(returning: img)
             }
         }
+    }
+
+    /// 过关但偏暗的帧，存之前提一点亮度和对比。
+    ///
+    /// 为什么需要这一步：4K 那批多是 HDR 转出来的（bt2020 / HLG），
+    /// 系统截帧不解 HDR，拿到手就是灰蒙蒙一片 —— 用户截图里那两张
+    /// 「暗得像没开灯」的卡，一部分就是这个原因，不是片子本身黑。
+    /// 只有在亮度确实偏低（< 78）时才动，正常帧一个像素都不改。
+    private static func presentable(_ cg: CGImage) -> CGImage {
+        guard let s = stats(cg), s.mean < 78 else { return cg }
+        let ci = CIImage(cgImage: cg)
+        guard let f = CIFilter(name: "CIColorControls") else { return cg }
+        f.setValue(ci, forKey: kCIInputImageKey)
+        f.setValue(1.12, forKey: kCIInputContrastKey)
+        f.setValue(0.06, forKey: kCIInputBrightnessKey)
+        f.setValue(1.08, forKey: kCIInputSaturationKey)
+        guard let out = f.outputImage,
+              let ctx = CIContext(options: nil),
+              let outCG = ctx.createCGImage(out, from: ci.extent) else { return cg }
+        // 提亮以后要是反而把暗部拉花了，就退回原帧
+        guard let after = stats(outCG), after.darkRatio < s.darkRatio + 0.05 else { return cg }
+        return outCG
     }
 
     private static func save(_ cg: CGImage, to dest: URL, pickcode: String) -> URL? {
@@ -178,17 +227,18 @@ enum CloudFrameCover {
         }
     }
 
-    /// 这一帧能不能当封面。
-    ///
-    /// 做法：缩到 32×32 读像素，看三件事 ——
-    ///   · 平均亮度：太黑（黑场）太白（白场）都不算；
-    ///   · 暗像素占比：黑底+一行白字的字幕卡，平均值勉强及格，但八成以上是黑的；
-    ///   · 亮度标准差：一片纯色（没画面的转场帧）标准差接近 0。
-    /// 剩下的按「色彩饱和度 + 层次感」打分，越有画面分越高。
-    ///
-    /// 只用来在**同一条片子的几帧之间挑**，不是拿绝对好坏去卡片源，
-    /// 所以阈值压得很低 —— 宁可用一帧偏暗的正片，也不要把整格空着。
-    static func frameScore(_ cg: CGImage) -> Double {
+    /// 一帧画面的体检结果。
+    struct FrameStats {
+        var mean: Double = 0        // 平均亮度 0~255
+        var sd: Double = 0          // 亮度标准差（层次）
+        var sat: Double = 0         // 平均饱和度
+        var darkRatio: Double = 0   // 近黑像素占比
+        var brightRatio: Double = 0 // 近白像素占比
+        var edge: Double = 0        // 相邻像素亮度差（糊不糊）
+    }
+
+    /// 一帧的体检。缩到 32×32 读像素，只算几个便宜的数。
+    static func stats(_ cg: CGImage) -> FrameStats? {
         let w = 32, h = 32
         var buf = [UInt8](repeating: 0, count: w * h * 4)
         let drew: Bool = buf.withUnsafeMutableBytes { raw -> Bool in
@@ -202,37 +252,81 @@ enum CloudFrameCover {
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        guard drew else { return 0 }
+        guard drew else { return nil }
 
+        var luma = [Double](repeating: 0, count: w * h)
         var lumaSum = 0.0
         var lumaSqSum = 0.0
         var satSum = 0.0
         var dark = 0.0
+        var bright = 0.0
         let n = Double(w * h)
         for i in 0..<(w * h) {
             let r = Double(buf[i * 4])
             let g = Double(buf[i * 4 + 1])
             let b = Double(buf[i * 4 + 2])
             let l = 0.299 * r + 0.587 * g + 0.114 * b
+            luma[i] = l
             lumaSum += l
             lumaSqSum += l * l
             let mx = max(r, max(g, b))
             let mn = min(r, min(g, b))
             satSum += mx > 1 ? (mx - mn) / mx : 0
-            if l < 26 { dark += 1 }
+            if l < 30 { dark += 1 }
+            if l > 205 { bright += 1 }
         }
+
+        // 糊不糊：横竖两个方向相邻像素的亮度差。转场叠化、镜头虚焦、压缩糊掉的帧
+        // 这个数会很低；正常有景深的画面明显更高。这一项是这一版新加的，
+        // 上一版光看亮度和标准差，糊成一团的帧照样能过。
+        var edgeSum = 0.0
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                if x + 1 < w { edgeSum += abs(luma[i] - luma[i + 1]) }
+                if y + 1 < h { edgeSum += abs(luma[i] - luma[i + w]) }
+            }
+        }
+
         let mean = lumaSum / n
         let variance = max(0, lumaSqSum / n - mean * mean)
-        let sd = variance.squareRoot()
-        let sat = satSum / n
-        let darkRatio = dark / n
+        var s = FrameStats()
+        s.mean = mean
+        s.sd = variance.squareRoot()
+        s.sat = satSum / n
+        s.darkRatio = dark / n
+        s.brightRatio = bright / n
+        s.edge = edgeSum / n
+        return s
+    }
 
-        if mean < 30 || mean > 226 { return 0 }   // 黑场 / 白场
-        if darkRatio > 0.80 { return 0 }          // 黑底一行字：八成以上是黑的
-        if sd < 6 { return 0 }                    // 纯色转场帧
-        var score = sat * 90 + min(sd, 50)
-        if mean > 55 && mean < 195 { score += 15 }
-        return score
+    /// 这一帧能不能当封面。
+    ///
+    /// 上一版（402）的线太松：平均亮度 > 30 就算过、暗像素占比放到 80%、
+    /// 也完全不看糊不糊。结果「暗房间」「黑底日文片名」「叠化重影」三类全过关，
+    /// 存下来就是用户截图里那几张卡 —— 所以那一版在他机器上等于没改。
+    ///
+    /// 这一版按他截图里的三张坏卡反推门槛：
+    ///   · 平均亮度 < 44 或 > 230        → 黑场 / 白场 / 暗得看不见，直接 0
+    ///   · 暗像素占比 > 58%              → 黑底字幕卡、夜戏空镜，直接 0
+    ///   · 亮像素占比 > 40%              → 白墙 / 雪景 / 过曝，直接 0
+    ///   · 标准差 < 11                   → 一片平，没画面
+    ///   · 邻像素差 < 3.2                → 糊掉 / 叠化 / 虚焦
+    /// 过线的再按「饱和度 + 层次 + 细节 + 亮度居中」打分，分越高越像一张能看的封面。
+    static func frameScore(_ cg: CGImage) -> Double {
+        guard let s = stats(cg) else { return 0 }
+        return score(s)
+    }
+
+    static func score(_ s: FrameStats) -> Double {
+        if s.mean < 44 || s.mean > 230 { return 0 }
+        if s.darkRatio > 0.58 { return 0 }
+        if s.brightRatio > 0.40 { return 0 }
+        if s.sd < 11 { return 0 }
+        if s.edge < 3.2 { return 0 }
+        var v = s.sat * 55 + min(s.sd, 55) * 1.1 + s.edge * 3.0
+        if s.mean > 62 && s.mean < 190 { v += 12 }
+        return v
     }
 }
 
@@ -265,6 +359,16 @@ final class CloudFrameQueue: ObservableObject {
 
     var statsLine: String {
         "截帧：已存 \(done.count) · 排队 \(pending.count) · 进行中 \(active) · 失败 \(failCount)"
+    }
+
+    /// 设置页那颗「115 封面全部重截」用：清掉已存/失败记录，卡片会重新排队。
+    func resetAll() {
+        done.removeAll()
+        failed.removeAll()
+        pending.removeAll()
+        okCount = 0
+        failCount = 0
+        rev &+= 1
     }
 
     func request(_ pickcode: String) {

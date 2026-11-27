@@ -897,6 +897,22 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.plain)
 
+                                // 115 那批（欧美TVB 合集 / 卡卡 / LTXDA 合集）的封面是从片子里截的，
+                                // 以前截到暗场、标题卡、叠化帧也照样存下来。升级到 4.353 后
+                                // 旧帧已经自动作废了，这颗键是给「想立刻全部重来一遍」用的。
+                                Button {
+                                    CloudFrameCover.clearAll()
+                                    CloudFrameQueue.shared.resetAll()
+                                } label: {
+                                    Text("115 封面全部重截")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(Theme.gold)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 10)
+                                        .overlay(Capsule().stroke(Theme.gold.opacity(0.45), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+
                                 if coverSnap.hitCount > 0 {
                                     Text("这一轮补了 \(coverSnap.hitCount) 张")
                                         .font(.system(size: 13))
