@@ -92,6 +92,8 @@ final class CoverStore: ObservableObject {
         let pickcode: String
         /// 先去片商官网 / 公开站拿官方大图，拿不到再退回自家站那批
         let vendorFirst: Bool
+        /// 这条片在界面上用的卡片框比例（入库就按它裁好，卡片不用再硬塞）
+        let aspect: CGFloat
     }
 
     private var jobs: [Job] = []
@@ -167,12 +169,42 @@ final class CoverStore: ObservableObject {
 
     // MARK: - 对外
 
+    /// 本机这张图存的比例（读一次文件头就记住；卡片一屏几十张，开销可以忽略）
+    private var shapeCache: [String: CGFloat] = [:]
+    /// 已经因为「比例不对」重抓过一遍的，别反复删
+    private var reshapeDone: Set<String> = []
+
+    private func shapeRatio(of name: String) -> CGFloat? {
+        if let r = shapeCache[name] { return r }
+        guard let sz = pixelSize(of: name), sz.height > 1, sz.width > 1 else { return nil }
+        let r = sz.width / sz.height
+        shapeCache[name] = r
+        return r
+    }
+
     /// 这条的封面（本地文件）。没有就返回 nil，界面显示占位、由 claim 去补。
     func cover(for item: VideoItem) -> URL? {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty else { return nil }
         // 真封面优先；没有再退回上次画的那张占位卡（有它至少不是一块黑）
         if let name = hits[key], ready.contains(name) {
+            // 老版本一律按 2:3 存的图：遇上横框（欧美 1.78）或日本区的 147:200 框，
+            // 比例差得多，摆上去一定小一截。这里当场作废重抓，滚到哪修到哪，
+            // 不用等「下次整库重刷」，也不会一次性把几千张全删掉。
+            let target = CoverStore.targetAspect(for: item)
+            if !reshapeDone.contains(key), let r = shapeRatio(of: name),
+               abs(r - target) / target > 0.10 {
+                reshapeDone.insert(key)
+                let u = dir.appendingPathComponent(name)
+                try? FileManager.default.removeItem(at: u)
+                ready.remove(name)
+                shapeCache.removeValue(forKey: name)
+                hits.removeValue(forKey: key)
+                ImageStore.shared.forget(u)
+                saveHits()
+                claim(item, force: true)
+                return nil
+            }
             return dir.appendingPathComponent(name)
         }
         if let name = soft[key], ready.contains(name) {
@@ -213,7 +245,8 @@ final class CoverStore: ObservableObject {
                             code: item.code.trimmingCharacters(in: .whitespacesAndNewlines),
                             title: item.displayTitle),
                         pickcode: pc,
-                        vendorFirst: CoverStore.prefersVendorPoster(item)), at: 0)
+                        vendorFirst: CoverStore.prefersVendorPoster(item),
+                        aspect: CoverStore.targetAspect(for: item)), at: 0)
         pump()
     }
 
@@ -239,17 +272,7 @@ final class CoverStore: ObservableObject {
     /// 而卡片上根本看不出这个差别。
     static func siteCoverURLs(for item: VideoItem) -> [String] {
         var out: [String] = []
-        // 磁力站详情页上那张封面：抓片时就一起取回来了，最贴这部片，先试它。
-        // （欧美这批片商官网常常认不出片名、站上图库里也没有，这张往往就是唯一能用的封面。）
-        let ext = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let extLow = ext.lowercased()
-        if extLow.hasPrefix("http://") || extLow.hasPrefix("https://") { out.append(ext) }
 
-        let pc = item.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // pickcode 是 17 位左右的字母数字，站上其它专区（javdb 那批六位 id）不会误撞
-        guard pc.count >= 15, pc.count <= 24,
-              pc.allSatisfy({ ($0.isLetter && $0.isASCII) || ($0.isNumber && $0.isASCII) })
-        else { return out }
         let base = Defaults.siteBase.hasSuffix("/") ? String(Defaults.siteBase.dropLast())
                                                     : Defaults.siteBase
         // 图在两个域名上各放一份，内容不全一致：先问主站（片单就是从它拉的，肯定通），
@@ -260,7 +283,13 @@ final class CoverStore: ObservableObject {
         // 所以统一带上封面版本，补过图就换一个值。
         let v = "?v=\(Defaults.coverRev)"
 
-        // 片单里写明了封面路径的，这个最准，别再去各专区猜目录
+        // 片单里写明了封面路径的，这个最准，别再去各专区猜目录。
+        //
+        // ⚠️ 这一步必须放在「pickcode 至少 15 位」那道检查**前面**：
+        // 日本区（msv / jdb / jdbm）的条目 id 是站内的短 id（6~9 位，如 822W69），
+        // 以前先过 pickcode 检查就直接 return 了，相对路径这条永远走不到 ——
+        // 图上明明就在站上（实测 60 张全 200），客户端却一条都没去请求，
+        // 用户看到的就是「日本区有的封面不显示」。
         let cp = item.coverPath
         if cp.hasPrefix("/"), cp.lowercased().hasSuffix(".jpg") {
             let thumb = String(cp.dropLast(4)) + "_s.jpg"
@@ -269,6 +298,19 @@ final class CoverStore: ObservableObject {
                 out.append("\(b)\(cp)\(v)")
             }
         }
+
+        // 磁力站详情页上那张封面：抓片时就一起取回来了，最贴这部片，先试它。
+        // （欧美这批片商官网常常认不出片名、站上图库里也没有，这张往往就是唯一能用的封面。）
+        let ext = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extLow = ext.lowercased()
+        if extLow.hasPrefix("http://") || extLow.hasPrefix("https://") { out.insert(ext, at: 0) }
+
+        let pc = item.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // pickcode 是 17 位左右的字母数字，站上其它专区（javdb 那批六位 id）不会误撞。
+        // 撞不上就到此为止：上面的相对路径已经是最准的那一条了。
+        guard pc.count >= 15, pc.count <= 24,
+              pc.allSatisfy({ ($0.isLetter && $0.isASCII) || ($0.isNumber && $0.isASCII) })
+        else { return out }
 
         // 猜目录：欧美那批在 eu，日本在 cv / jp，Milfy 单独一格。
         // 认得出是欧美厂牌的，就别先去日系目录白问两轮——一张卡少四次无效请求。
@@ -446,6 +488,9 @@ final class CoverStore: ObservableObject {
             var map: [String: VideoItem] = [:]
             var doneUpdate: [String: Double] = [:]
             for it in scanned {
+                // 这一队只管日系那几格（卡片框 147:200）。欧美是横框，把它也扫进来
+                // 会被判成「不是竖版 → 不合格」，然后一直重取、一直不合格，白烧流量。
+                guard CoverStore.isJapanPoster(it) else { continue }
                 let k = CoverStore.key(code: it.code, title: it.displayTitle)
                 guard !k.isEmpty, !queuedSnap.contains(k) else { continue }
                 if let t = doneSnap[k], now - t < 14 * 24 * 3600 { continue }
@@ -524,7 +569,12 @@ final class CoverStore: ObservableObject {
         for k in keys {
             var ok = false
             if let name = hits[k], ready.contains(name), let sz = pixelSize(of: name) {
-                ok = sz.height >= sz.width && sz.width >= 600
+                // 判「比例跟框对不对」而不是「是不是竖的」：日本区的框是 147:200，
+                // 2:3 的竖图也不算合格；反过来欧美区那条路根本不进这个队列。
+                let target = repairMap[k].map { CoverStore.targetAspect(for: $0) }
+                    ?? CoverStore.officialPosterAspect
+                let r = sz.width / max(sz.height, 1)
+                ok = abs(r - target) / target <= 0.10 && sz.width >= 500
             }
             if ok {
                 repairDone[k] = Date().timeIntervalSince1970
@@ -611,6 +661,50 @@ final class CoverStore: ObservableObject {
     /// 左半边是封底/内页,横着摆进竖卡框必然「只占一半」。
     /// 日本区卡片框就按这个比例走:把右半正面裁出来,整张铺满,横竖都不变形。
     static let officialPosterAspect: CGFloat = 147.0 / 200.0
+
+    /// 这张图是不是 FANZA 那种「左封底 + 右封面」的横版拼图。
+    ///
+    /// 只按尺寸认，而且要把范围收窄：拼图的宽高比在 1.48 上下（800×538 / 480×323 / 840×568）。
+    /// 以前的条件是「只要是横图就裁右半」，结果把 16:9 的剧照（960×540）也当成拼图，
+    /// 一刀切掉左边那块 —— 日本区那几张「歪的」就是这么来的。
+    static func looksLikeJacketPair(_ img: UIImage) -> Bool {
+        let w = img.size.width, h = max(img.size.height, 1)
+        let r = w / h
+        return r > 1.34 && r < 1.62 && w >= 440
+    }
+
+    /// 这条片在界面上会用多大的卡片框（宽/高）。
+    /// 必须和界面那套判定一致 —— 入库时按这个比例把图做好，卡片那头才是 1:1 贴合；
+    /// 对不上的话，`.fill` 会裁掉大半（看着歪）、`.fit` 会缩成一小块（大小不一）。
+    static func targetAspect(for item: VideoItem) -> CGFloat {
+        if isJapanPoster(item) { return officialPosterAspect }
+        // 欧美和其它区一样走 2:3：实测站上欧美封面 100% 是 2:3 竖版海报，
+        // 按官网横图 1.78 摆框只有 14% 的条目填得满，其余一屏里一张满一张缩。
+        // 官网那张横图仍原样存着，详情页照看。
+        return 2.0 / 3.0
+    }
+
+    /// 日系那几格：卡片框按 FANZA 正面 147:200 摆
+    static func isJapanPoster(_ item: VideoItem) -> Bool {
+        if item.coverPath.hasPrefix("/msv/")
+            || item.coverPath.hasPrefix("/jdb/")
+            || item.coverPath.hasPrefix("/jdbm/") { return true }
+        if item.source == "115" { return true }   // 115 合集区也是这套竖框
+        if item.label.contains("无码破解") { return true }
+        return item.tags.contains { tag in
+            tag.contains("Jasna") || tag.contains("LTX")
+                || tag.contains("MissAV") || tag.contains("无码破解")
+        }
+    }
+
+    /// 欧美那几格：卡片框按官网横图 1256×704 摆
+    static func isWestern(_ item: VideoItem) -> Bool {
+        if item.coverPath.hasPrefix("/eu/") || item.coverPath.hasPrefix("/milfy/") { return true }
+        if item.vixenScene != nil { return true }
+        if item.tags.contains(where: { $0.contains("欧美") }) { return true }
+        if item.label.contains("欧美") { return true }
+        return !item.studio.isEmpty
+    }
 
     /// 这一条存的是不是官网那张横版原图。
     /// 界面拿它决定卡片框按哪个比例摆：官网的按 800×538 原样摆（不裁），
@@ -767,10 +861,14 @@ final class CoverStore: ObservableObject {
     /// 115 库整批 + 欧美片（封面在 /eu/、挂着欧美标签）。
     /// 日本那批本来走的就是 javdb/DMM 官方图，不动。
     static func wantsOfficialPoster(_ it: VideoItem) -> Bool {
-        if it.source == "115" { return true }
-        if it.coverPath.hasPrefix("/eu/") { return true }
-        if it.label.contains("欧美") || it.coverPath.contains("/eu/") { return true }
-        return it.tags.contains { $0.contains("欧美") }
+        // 欧美这批**不再**换成官网那张横图：卡片现在是 2:3 竖框，
+        // 横的 backdrop 进去只能缩成中间一条（暗底 + 小图），比站上那张竖版海报差。
+        // 官网横图仍保留在详情页用。
+        if it.isWesternContent { return false }
+        if it.coverPath.hasPrefix("/eu/") || it.coverPath.hasPrefix("/milfy/") { return false }
+        if it.label.contains("欧美") { return false }
+        if it.tags.contains(where: { $0.contains("欧美") }) { return false }
+        return it.source == "115"
     }
 
     /// 一次性把老封面换掉。只在世代号变了的那一次动手，之后不再重来。
@@ -835,7 +933,8 @@ final class CoverStore: ObservableObject {
                                                      dir: self?.dir,
                                                      codeSites: job.codeSites,
                                                      pickcode: job.pickcode,
-                                                     vendorFirst: job.vendorFirst)
+                                                     vendorFirst: job.vendorFirst,
+                                                     aspect: job.aspect)
                 let saved = outcome.0
                 let how = outcome.1
 
@@ -1207,7 +1306,8 @@ private enum CoverNet {
     /// 返回 (文件名, 来自哪一级)；第二个值也当失败原因用，界面直接照抄。
     static func install(key: String, code: String, title: String,
                         sites: [String], dir: URL?, codeSites: [String] = [],
-                        pickcode: String = "", vendorFirst: Bool = false) async -> (String?, String) {
+                        pickcode: String = "", vendorFirst: Bool = false,
+                        aspect: CGFloat = 2.0 / 3.0) async -> (String?, String) {
         guard let dir else { return (nil, "存储目录不可用") }
 
         // 第 0 优先（只有日本带番号的条目走这条）：片商官网 / DMM 的大图。
@@ -1228,18 +1328,18 @@ private enum CoverNet {
                 // 日本区卡片框是 147:200 的竖框，所以两种都**统一成竖版**再存：
                 // 横图裁右半，竖图直接用。存的是「大图」，卡片铺满不糊、也不裁。
                 let landscape = img.size.width > img.size.height * 1.15
-                if bigEnough, landscape {
+                if bigEnough, landscape, aspect < 1.1, CoverStore.looksLikeJacketPair(img) {
                     if let face = CoverNet.portraitFace(img),
-                       let name = save(face, key: key, dir: dir, keepOriginal: true) {
+                       let name = save(face, key: key, dir: dir, keepOriginal: true, aspect: aspect) {
                         got = name
                     }
                 } else if bigEnough, img.size.width >= 600 {
-                    if let name = save(img, key: key, dir: dir, keepOriginal: true) {
+                    if let name = save(img, key: key, dir: dir, keepOriginal: true, aspect: aspect) {
                         got = name
                     }
                 } else if bigEnough {
                     wide = img.size.width > img.size.height * 1.15 && img.size.width >= 700
-                    if let name = save(img, key: key, dir: dir, keepOriginal: wide) {
+                    if let name = save(img, key: key, dir: dir, keepOriginal: wide, aspect: aspect) {
                         got = name
                     }
                 }
@@ -1276,13 +1376,15 @@ private enum CoverNet {
                 // 日本那几格（vendorFirst）站上给的是「封面+封底」横版拼图。
                 // 以前这里直接交给 poster() 按 2:3 居中裁 —— 横图中间那一条，
                 // 一张一屏看着就是「歪的 / 只剩半张」。先把右半正面裁出来再存。
-                if vendorFirst, img.size.width > img.size.height * 1.15,
+                // 拼图必须裁右半，否则卡片上就是「封底+封面」整张糊在一块。
+                // 但只在竖框（日本区 147:200）裁：欧美横框拿到拼图时裁了反而错。
+                if aspect < 1.1, CoverStore.looksLikeJacketPair(img),
                    let face = portraitFace(img) {
-                    if let name = save(face, key: key, dir: dir, keepOriginal: true) {
+                    if let name = save(face, key: key, dir: dir, keepOriginal: true, aspect: aspect) {
                         return (name, "站点·正面")
                     }
                 }
-                if let name = save(img, key: key, dir: dir) {
+                if let name = save(img, key: key, dir: dir, aspect: aspect) {
                     return (name, "站点")
                 }
             }
@@ -1296,7 +1398,7 @@ private enum CoverNet {
            let url = URL(string: remote),
            let data = await download(url), let img = UIImage(data: data),
            img.size.width >= 300, img.size.height >= 300, !isBlank(img),
-           let name = save(img, key: key, dir: dir) {
+           let name = save(img, key: key, dir: dir, aspect: aspect) {
             return (name, "公开站")
         }
 
@@ -1313,7 +1415,7 @@ private enum CoverNet {
         // 不碰 115、不解码，画一张同风格的卡（片商 + 片名 + 日期），整齐也能认出是哪部片。
         if !pickcode.isEmpty {
             let img = CoverPlaceholder.card(title: title)
-            if let name = save(img, key: key, dir: dir) {
+            if let name = save(img, key: key, dir: dir, aspect: aspect) {
                 return (name, "占位卡")
             }
         }
@@ -1368,12 +1470,24 @@ private enum CoverNet {
     ///   不裁 2:3、不缩成 600。用户要的是「封面和官网一致，规格也一致」——
     ///   以前所有图都过 `poster()` 裁成 2:3，官网横图左右各砍一截，
     ///   卡片上看到的和官网上的根本不是同一张构图。这一档只给官网原图走。
-    static func save(_ img: UIImage, key: String, dir: URL, keepOriginal: Bool = false) -> String? {
+    /// - Parameter aspect: 卡片框的宽高比。入库就按它做好，卡片那头 1:1 贴合。
+    static func save(_ img: UIImage, key: String, dir: URL, keepOriginal: Bool = false,
+                     aspect: CGFloat = 2.0 / 3.0) -> String? {
         // 480 → 600：iPad 上卡片能到 330pt，@2x 就是 660px，480 宽看着是糊的。
         // 2:3 存成 600×900，一张约 90KB，一千多部也就百来兆，值。
         // 官网原图给到 800 宽（官网本来就 800，等于不缩），jpeg 质量也高一点。
-        let resized = keepOriginal ? shrink(img, maxWidth: 800)
-                                   : shrink(poster(img), maxWidth: 600)
+        var base = img
+        if keepOriginal {
+            // 原图档也要对一下框的比例：本来就接近（≤8%）的原样留，细节最全；
+            // 差得远的（比如日本区拿到一张竖版官图、框却是 147:200）还是得按框做，
+            // 不然「官网原图进了框照样歪」。
+            let r = img.size.width / max(img.size.height, 1)
+            if abs(r - aspect) / aspect > 0.08 { base = poster(img, target: aspect) }
+        } else {
+            base = poster(img, target: aspect)
+        }
+        let resized = keepOriginal ? shrink(base, maxWidth: 800)
+                                   : shrink(base, maxWidth: 600)
         guard let jpeg = resized.jpegData(compressionQuality: keepOriginal ? 0.92 : 0.8) else { return nil }
         let name = fileName(for: key)
         let dest = dir.appendingPathComponent(name)
@@ -1391,21 +1505,32 @@ private enum CoverNet {
         return String(hex.prefix(32)) + ".jpg"
     }
 
-    /// 统一裁成 2:3 竖版（卡片比例）。横图左右各切一点，竖图上下切、重心偏上留脸。
-    /// 太小的图直接缩一圈补上，不给卡片喂 90×122 那种糊图。
-    static func poster(_ img: UIImage) -> UIImage {
+    /// 把图裁/铺成「卡片框的那个比例」。
+    ///
+    /// - Parameter target: 目标宽高比。以前这里写死 2:3，可卡片框并不都是 2:3：
+    ///   欧美区按官网横图 1256×704（1.784）、日本三区按 FANPA 正面 147:200（0.735）。
+    ///   存的是 2:3、框是 1.784，竖图塞进横框只有两条路——`.fill` 砍掉上下大半（歪）、
+    ///   `.fit` 缩成中间一小块（大小不一）。这就是用户看到的那两条。
+    ///   现在入库就按「这条片会显示在哪个区的框」处理，卡片那头永远是 1:1 贴合。
+    ///
+    /// 比例差得少（≤12%）→ 居中裁，基本无损（海报上下多是边框）；
+    /// 差得多（横图进竖框 / 竖图进横框）→ 同图模糊铺底 + 原图整张居中，
+    /// 不裁掉画面、也不留黑边。
+    static func poster(_ img: UIImage, target: CGFloat = 2.0 / 3.0) -> UIImage {
         let w = img.size.width, h = img.size.height
-        guard w > 0, h > 0 else { return img }
-        let target: CGFloat = 2.0 / 3.0
+        guard w > 0, h > 0, target > 0 else { return img }
+        let ratio = w / h
 
-        // 横图：以前是「黑底压暗 + 中间一条横图」，一屏里混着真竖版海报，
-        // 黑框横条特别扎眼——这就是「封面参差不齐」最直接的来源。
-        // 现在拿同一张图裁成 2:3 糊成底、压暗一点，再把原图整张摆中间：
-        // 还是完整的画面（人不会被裁掉），但跟竖版海报摆一起是齐的。
-        if w / h > target + 0.06 {
-            let outH = (w / target).rounded()
-            let size = CGSize(width: w, height: outH)
-            let fg = CGRect(x: 0, y: ((outH - h) / 2).rounded(), width: w, height: h)
+        if abs(ratio - target) / target > 0.12 {
+            var size = img.size
+            if ratio > target {
+                size = CGSize(width: w, height: (w / target).rounded())
+            } else {
+                size = CGSize(width: (h * target).rounded(), height: h)
+            }
+            let fg = CGRect(x: ((size.width - w) / 2).rounded(),
+                            y: ((size.height - h) / 2).rounded(),
+                            width: w, height: h)
             let fmt = UIGraphicsImageRendererFormat.default()
             fmt.scale = 1
             fmt.opaque = true
@@ -1424,10 +1549,10 @@ private enum CoverNet {
         }
 
         var box = CGRect(origin: .zero, size: img.size)
-        if w / h > target {
+        if ratio > target {
             let nw = (h * target).rounded()
             box = CGRect(x: ((w - nw) / 2).rounded(), y: 0, width: nw, height: h)
-        } else if w / h < target {
+        } else if ratio < target {
             let nh = (w / target).rounded()
             box = CGRect(x: 0, y: ((h - nh) * 0.28).rounded(), width: w, height: nh)
         }

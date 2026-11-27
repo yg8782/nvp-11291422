@@ -2414,8 +2414,59 @@ struct PlayerScreen: View {
         if isMissAV { Task { await refreshMissAV(force: true) } }
     }
 
-    /// 站上那条直链的分片签名过十几小时就失效，所以先现换一条新的再开播
+    /// 夜匣专线：喂给内核的地址。
+    ///
+    /// 原源（115 / missav / 免登录站 / 直链）先算出来，再交给专线包一层：
+    /// 内核从起播到退出始终只认 127.0.0.1 这一条，中途换源发生在专线里面，
+    /// 播放页不重建、进度不丢、也不会黑一下再转圈。
     private var resolvedURL: URL? {
+        guard let base = rawResolvedURL else { return nil }
+        guard NVPlayLine.enabled, !isLocalItem, !NVPlayLine.isLineURL(base) else { return base }
+        guard HLSRelay.shared.readyPort != nil else { return base }
+        return NVPlayLine.shared.entry(primary: base,
+                                       alternates: lineAlternates,
+                                       title: item.code.isEmpty ? item.title : item.code)
+            ?? base
+    }
+
+    /// 同一部片的其它候选上游：专线在分片取不到时按这个顺序顶替。
+    /// missav 专区只补它自己那几条（用户的口径是这一区只走 missav 的源），
+    /// 其余分区把 115、免登录站、原站直连都放进池子里。
+    private var lineAlternates: [NVPlayLine.Candidate] {
+        var out: [NVPlayLine.Candidate] = []
+        var seen = Set<String>()
+        func add(_ u: URL?) {
+            guard let u, let scheme = u.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return }
+            let real: URL
+            if u.host == "127.0.0.1" {
+                guard let up = HLSRelay.upstreamOf(u) else { return }
+                real = up
+            } else {
+                real = u
+            }
+            guard seen.insert(real.absoluteString).inserted else { return }
+            let kind: NVPlayLine.Kind =
+                real.absoluteString.lowercased().contains(".m3u8") ? .hls : .file
+            out.append(.init(url: real, headers: nil,
+                             label: NVPlayLine.label(for: real), kind: kind))
+        }
+        if isMissAV {
+            add(liveURL)
+            add(playURL)
+        } else {
+            add(cloudURL)
+            add(liveURL)
+            add(freeURL)
+            add(embedResolved)
+            add(playURL)
+            add(chainURL)
+        }
+        return out
+    }
+
+    /// 专线包之前那条原源（各专区的取流优先级都在这，一行没动）
+    private var rawResolvedURL: URL? {
         // 欧美区：只认 115 直链。片单里那些外站地址（色花堂 / 全网站抓来的）
         // 一律不喂内核，免得把刚取到的 115 直链顶掉。
         if westDirectOnly {
@@ -3792,6 +3843,8 @@ struct PlayerScreen: View {
             // 进了播放页就先立旗：下次启动判定「上次是不是死在起播这一段」看它，
             // 不再指望最后一行里刚好有个 player-* 的字样。
             PlayGuard.enterPlayer()
+            // 专线端口先起：起播时 resolvedURL 要同步拿到地址，不能等到取流那一刻
+            if NVPlayLine.enabled { HLSRelay.shared.warmUp() }
             // 转场落定再把整棵播放页建起来：这一帧只背一个黑底，
             // 别让第一帧同时去建控制条、面板、手势层和封面。
             // 省内存档（上次死在起播 / 起播前就占得满）再往后多让一拍。
@@ -4116,6 +4169,8 @@ struct PlayerScreen: View {
         lines.append("构建：\(vShort) (\(vBuild))")
         lines.append("片名：\(item.displayTitle)")
         lines.append("来源：\(item.sourceValue) · 番号 \(item.code.isEmpty ? "—" : item.code)")
+        lines.append("专线：\(NVPlayLine.shared.statusLine)")
+        for l in NVPlayLine.shared.detailLines { lines.append("  " + l) }
         if subBusy {
             lines.append("字幕：正在匹配…")
         } else if subConf > 0, remoteSub != nil {

@@ -73,6 +73,8 @@ struct SettingsView: View {
     @State private var kernelSubFont = KernelSettings.subFontSize
     @State private var kernelScaler = KernelSettings.scaler
     @State private var kernelBackend = KernelSettings.renderBackend
+    /// 夜匣专线（所有专区的片统一走一条本机线路）
+    @State private var lineOn = NVPlayLine.enabled
     /// 进度条粗细
     @State private var barSize = KernelSettings.barSize
     /// 主屏封面大小（小／中／大）
@@ -562,10 +564,32 @@ struct SettingsView: View {
                                 .padding(.top, 2)
                         }
                         section("播放内核") {
-                            Text("这五项直接改 libmpv 内核，不用再动代码。字幕字号、缩放算法当场生效；硬解、缓存、渲染后端属于内核创建时的参数，要等下一次起播（内核重建）才吃到——正在播的那部片关掉重开一次就成。")
+                            Text("这几项直接改 libmpv 内核，不用再动代码。字幕字号、缩放算法当场生效；硬解、缓存、渲染后端属于内核创建时的参数，要等下一次起播（内核重建）才吃到——正在播的那部片关掉重开一次就成。")
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.dim.opacity(0.8))
                                 .fixedSize(horizontal: false, vertical: true)
+
+                            Toggle(isOn: Binding(
+                                get: { lineOn },
+                                set: { v in
+                                    lineOn = v
+                                    NVPlayLine.enabled = v
+                                    if v { HLSRelay.shared.warmUp() }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("夜匣专线")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(Theme.text)
+                                    Text("默认开。所有专区的片都先收进一条本机线路（127.0.0.1）再交给内核：开播前先把这部片的几条源各探一遍、选最快的锁定；播放中途某条源断了，就在同一个分片位置换下一条接着取，地址不变，所以不会黑屏、不会退回换源提示、进度也不丢。关掉就回到以前各路各走。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Theme.dim.opacity(0.75))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(Theme.gold)
+
+                            Divider().overlay(Theme.cardHi)
 
                             Toggle(isOn: Binding(
                                 get: { kernelHW },

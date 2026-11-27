@@ -79,11 +79,19 @@ struct CoverImage: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
 
                 if let image {
-                    // 日系三格：横版拼图（左封底 + 右正面）在竖框里只画右边那一条。
-                    // 比例正好是 147:200，铺满整格、不裁不变形，一屏也不会一高一矮。
-                    if autoJacket && !fitWhole && isWide(image) {
-                        // 拼图按「框高」整张铺开（宽度照原比例），然后用一个
-                        // 只有 147:200 宽的窗口从**右边**看过去 —— 露出来的就是封面正面。
+                    // 框的比例、这张图自己的比例：差多少就决定怎么摆。
+                    //
+                    // 以前是靠参数猜（「这条标着有官网横图」就当横图、"日本区"就当拼图），
+                    // 可实际入库的图未必是那张 —— 官网镜像没取到就退回了站上那张竖版，
+                    // 结果判定和真图对不上：竖图在横框里 `.fit` 缩成一小块（大小不一），
+                    // 在竖框里 `.fill` 又砍掉大半（歪）。现在只看这张图本身。
+                    let frameRatio = geo.size.width / max(geo.size.height, 1)
+                    let imgRatio = image.size.width / max(image.size.height, 1)
+                    let drift = abs(imgRatio - frameRatio) / max(frameRatio, 0.001)
+
+                    if autoJacket && CoverStore.looksLikeJacketPair(image) {
+                        // 拼图（左封底 + 右封面）：按「框高」整张铺开（宽度照原比例），
+                        // 再用一个只有 147:200 宽的窗口从**右边**看过去 —— 露出来的就是封面正面。
                         // 不这么摆的话，`.fill` 会把溢出的部分左右各切一半，
                         // 正好切到封底和正面的交界上，看着还是「歪的」。
                         let h = geo.size.height
@@ -96,7 +104,18 @@ struct CoverImage: View {
                             .clipped()
                             .frame(width: geo.size.width, height: h)
                             .opacity(appeared ? 1 : 0)
-                    } else if tallFit && !fitWhole && !isWide(image) {
+                    } else if drift <= 0.08 {
+                        // 比例跟框对得上（差不到 8%）：铺满，跟框 1:1 贴合，
+                        // 一屏里张张一样大，也几乎没有裁切。
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                            .opacity(appeared ? 1 : 0)
+                    } else {
+                        // 比例差得多（竖版海报进横框、横版剧照/截帧进竖框）：
+                        // 底层拿同一张图铺满再压暗，上层整张居中。
+                        // 画面一个像素都不裁，四周也不是死黑 —— 一屏摆着大小一样。
                         Image(uiImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
@@ -108,12 +127,6 @@ struct CoverImage: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .opacity(appeared ? 1 : 0)
-                    } else {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: fitWhole ? .fit : .fill)
-                        .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-                        .opacity(appeared ? 1 : 0)
                     }
                 } else if failed {
                     // 封面没取到：以前这里会甩一个巨大的首字母（b、B、0…），

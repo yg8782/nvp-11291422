@@ -1158,9 +1158,7 @@ struct RootView: View {
                     || store.category == .western || store.category == .eu4k
                     || store.category == .kakaSub)
             // 这四个欧美区（欧美TVB / 欧美4K / 欧美大厂 / 卡卡中字 + 中文合集）：
-            // 卡片框一律按 Vixen Group 官网那张横版原图的比例摆（1256×704）。
-            // 用户要的是「封面和官网一致、规格也一致、都是横版」，而且一屏里不能有高有矮。
-            let westernWideZone = euZone
+            // 卡框不再按官网横图摆 —— 见下面 zoneAspect 那段（86% 的条目只有竖版海报）。
             // 日系三个破解区（Jasna / LTX / LTX&LADA 合集）：按 FANZA 官网 package 图
             // 的原始规格 800×538 摆框，官图整张铺进去，不裁不变形。
             let japanWideZone = store.section == .home
@@ -1174,11 +1172,17 @@ struct RootView: View {
             // 合集区（LTXDA 合集）卡片上只写完整番号 —— 那一格片名拖得又长又乱，
             // 用户要的是「一眼看到番号」。番号认不出来的卡自己退回片名。
             let codeOnlyZone = store.section == .home && store.category == .ltxLadaPack
-            let zoneAspect: CGFloat? = westernWideZone ? VGScene.wideAspect
-                                    : (japanWideZone ? CoverStore.officialPosterAspect : nil)
-            // 欧美区走宽列宽（横版卡本来就该更宽）；日本区仍用竖版那一档。
-            // 同一档「中」在两区出来的卡大小一致，横屏切过去不再像换了个 App。
-            let columnWidth = westernWideZone ? cover.wideColumnWidth : cover.columnWidth
+            // 卡框比例：日系那几格按 FANZA 正面 147:200；**欧美也回到 2:3 竖框**。
+            //
+            // 以前欧美按官网那张横图 1256×704 摆框，是想「跟官网一致」。可实测下来，
+            // 能对上官网总账的只有 14%（3910 个场景 vs 1530 条欧美片，按标题比），
+            // 其余 86% 手上只有站上那张 2:3 竖版海报。竖图塞进 1.78 的横框：
+            // 铺满就把上下砍掉大半（歪），整张显示就缩成中间一小块（大小不一）——
+            // 用户说的就是这两条。现在一屏全按图片自己的 2:3 走，张张铺满、一样大；
+            // 官网那张横版 backdrop 仍原样存着，留给详情页看。
+            let zoneAspect: CGFloat? = japanWideZone ? CoverStore.officialPosterAspect : nil
+            // 列宽也回到统一那一档：横版宽列宽配竖版海报，卡片会被拉得又扁又大。
+            let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
             // 一张卡在屏幕上实际多宽，换算成像素：小图档够不够大就照这个判。
             // 站上那档小图只有 360px 宽、官图小档 628px，可 12.9 寸横屏一排四张时

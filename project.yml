@@ -63,6 +63,7 @@ targets:
       - path: Sources/Net/FreeWestSource.swift
       - path: Sources/Net/HLSLadder.swift
       - path: Sources/Net/HLSRelay.swift
+      - path: Sources/Net/NVPlayLine.swift
       - path: Sources/Net/ImageStore.swift
       - path: Sources/Net/JavSubtitleSource.swift
       - path: Sources/Net/JavZimaSubtitle.swift
@@ -172,8 +173,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.342.0"
-        CURRENT_PROJECT_VERSION: "392"
+        MARKETING_VERSION: "4.343.0"
+        CURRENT_PROJECT_VERSION: "393"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

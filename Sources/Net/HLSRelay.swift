@@ -414,6 +414,37 @@ final class HLSRelay: @unchecked Sendable {
         return note
     }
 
+    // MARK: - 夜匣专线（NVPlayLine 在这层的落地）
+
+    /// 专线要用到的端口：起播前预热一次，播放页里就能同步拿到地址
+    var readyPort: UInt16? { currentPort() }
+
+    func warmUp() {
+        if currentPort() != nil { return }
+        Task { _ = await ensurePort() }
+    }
+
+    /// 专线会话里某一层清单的条目（pathKey 见 lineKey）
+    private static func lineKey(_ index: Int, _ path: [Int]) -> String {
+        if path.isEmpty { return "\(index)#r" }
+        return "\(index)#" + path.map(String.init).joined(separator: ".")
+    }
+
+    private let lineLock = NSLock()
+    private var lineLayers: [String: [String]] = [:]   // "sid|索引#路径" → 内部地址列表
+
+    private func lineStore(_ sid: String, _ index: Int, _ path: [Int], _ items: [String]) {
+        lineLock.lock()
+        lineLayers["\(sid)|" + HLSRelay.lineKey(index, path)] = items
+        if lineLayers.count > 400 { lineLayers.removeAll() }
+        lineLock.unlock()
+    }
+
+    private func lineLoad(_ sid: String, _ index: Int, _ path: [Int]) -> [String]? {
+        lineLock.lock(); defer { lineLock.unlock() }
+        return lineLayers["\(sid)|" + HLSRelay.lineKey(index, path)]
+    }
+
     // MARK: - 起服务
 
     private func currentPort() -> UInt16? {
@@ -556,6 +587,11 @@ final class HLSRelay: @unchecked Sendable {
             return
         }
         let path = comps.path
+        if path.hasPrefix("/vl/") {
+            routeLine(path: path, headers: headers, conn: conn,
+                      headOnly: method == "HEAD", range: headers["range"])
+            return
+        }
         let raw = (comps.queryItems ?? []).first(where: { $0.name == "u" })?.value
         guard let raw, let up = HLSRelay.decode(raw) else {
             reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: false, range: nil)
@@ -596,6 +632,345 @@ final class HLSRelay: @unchecked Sendable {
             return p.rawValue
         }
         return nil
+    }
+
+    // MARK: - 夜匣专线：内核只跟这里说话
+
+    private func routeLine(path: String, headers: [String: String], conn: NWConnection,
+                           headOnly: Bool, range: String?) {
+        let parts = path.split(separator: "/").map(String.init)   // ["vl", "s0001", ...]
+        guard parts.count >= 3, parts[0] == "vl" else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        let sid = parts[1]
+        let tail = Array(parts.dropFirst(2))
+        let port = HLSRelay.port(of: conn) ?? currentPort() ?? 0
+        guard NVPlayLine.shared.session(id: sid) != nil else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        if tail == ["m.m3u8"] {
+            Task { [weak self] in
+                await self?.serveLineMaster(sid: sid, conn: conn, port: port,
+                                            headOnly: headOnly)
+            }
+            return
+        }
+        if tail == ["f"] {
+            Task { [weak self] in
+                await self?.serveLineFile(sid: sid, conn: conn, headOnly: headOnly, range: range)
+            }
+            return
+        }
+        guard let kind = tail.first, kind == "h" || kind == "p" else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        let nums = tail.dropFirst().compactMap { Int($0) }
+        guard !nums.isEmpty, nums.count == tail.count - 1 else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        Task { [weak self] in
+            await self?.serveLineItem(sid: sid, path: nums, headers: headers, conn: conn,
+                                      port: port, headOnly: headOnly, range: range)
+        }
+    }
+
+    /// 主清单。第一次来先探路：几条上游各取一次清单，能出数据、回得快的排前面锁定。
+    /// 探路这一步就是「一次选对」的来源 —— 选对了后面根本不用切。
+    private func serveLineMaster(sid: String, conn: NWConnection, port: UInt16,
+                                 headOnly: Bool) async {
+        guard let sess0 = NVPlayLine.shared.session(id: sid) else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        if !sess0.probed { await probeLine(sid: sid) }
+
+        let total = NVPlayLine.shared.session(id: sid)?.candidates.count ?? 1
+        for attempt in 0..<max(total, 1) {
+            guard let s = NVPlayLine.shared.session(id: sid),
+                  let c = s.active else { break }
+            let idx = s.activeIndex
+            if let got = await fetchLinePlaylist(candidate: c) {
+                lineStore(sid, idx, [], got.items)
+                markUpstreamOK()
+                let out = rewriteLine(text: got.text, base: c.url, port: port, sid: sid, path: [])
+                reply(conn, status: 200, type: "application/vnd.apple.mpegurl",
+                      body: Data(out.utf8), headOnly: headOnly, range: nil)
+                return
+            }
+            NVPlayLine.shared.markDead(id: sid, index: idx)
+            guard attempt + 1 < total,
+                  NVPlayLine.shared.nextAlive(id: sid, after: idx) != nil else { break }
+        }
+        reply(conn, status: 502, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+        NVPlayLine.shared.markSessionFailed(id: sid)
+    }
+
+    /// 探路：几条候选上游各拉一次清单，按「能不能出数据 + 快慢」排队。
+    /// 只探前四条 —— 再多也没意义，真正的差别都在前两三条里。
+    private func probeLine(sid: String) async {
+        guard let sess = NVPlayLine.shared.session(id: sid) else { return }
+        let cands = sess.candidates
+        if cands.count <= 1 {
+            NVPlayLine.shared.applyProbe(id: sid, order: [0], note: "单源 · 没得选")
+            return
+        }
+        let probeCount = min(cands.count, 4)
+        let hits = await withTaskGroup(of: (Int, Int)?.self) { group -> [(Int, Int)] in
+            for i in 0..<probeCount {
+                let c = cands[i]
+                group.addTask { [weak self] in
+                    guard let self else { return nil }
+                    let t0 = Date()
+                    guard await self.fetchLinePlaylist(candidate: c) != nil else { return nil }
+                    return Optional((i, Int(Date().timeIntervalSince(t0) * 1000)))
+                }
+            }
+            var out: [(Int, Int)] = []
+            for await h in group { if let h { out.append(h) } }
+            return out
+        }
+        let order = hits.sorted { $0.1 < $1.1 }.map { $0.0 }
+        if order.isEmpty {
+            // 探过就不再探，免得每次开播都白等一轮
+            if let s = NVPlayLine.shared.session(id: sid) {
+                s.probed = true
+                s.probeNote = "探路 \(probeCount) 条都没出清单"
+            }
+            return
+        }
+        let best = hits.min { $0.1 < $1.1 }?.1 ?? 0
+        let note = "已选最快的那条 · \(best)ms（\(cands[order[0]].label)）"
+        NVPlayLine.shared.applyProbe(id: sid, order: order, note: note)
+    }
+
+    /// 分片 / 子清单 / 密钥：先按当前上游取；取不到就**在同一位置**换下一条上游再取，
+    /// 交给内核的地址始终不变 —— 这就是「换源不黑屏」的关键。
+    private func serveLineItem(sid: String, path: [Int], headers: [String: String],
+                               conn: NWConnection, port: UInt16,
+                               headOnly: Bool, range: String?) async {
+        guard let sess0 = NVPlayLine.shared.session(id: sid) else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        let total = sess0.candidates.count
+        var lastCode = 0
+        /// 第一次取到的那份清单有多少条：换上游时对一下，差太多说明两条源不是同一份剪辑，
+        /// 换过去画面会跳到别处，宁可弃掉这条也不要乱跳
+        var baseline: Int? = nil
+        for attempt in 0..<max(total, 1) {
+            guard let s = NVPlayLine.shared.session(id: sid),
+                  let c = s.active else { break }
+            let idx = s.activeIndex
+            guard let urlString = await lineEntryURL(sid: sid, index: idx, path: path),
+                  let abs = URL(string: urlString) else {
+                // 这条上游这一层取不出来：换下一条，位置不变
+                lastCode = 502
+                if attempt + 1 < total,
+                   NVPlayLine.shared.failover(id: sid, from: idx, why: "这一层取不到") != nil { continue }
+                break
+            }
+            let (code, data, mime, _) = await lineFetch(abs, headers: c.headers, range: range)
+            if code == 200 || code == 206 {
+                markUpstreamOK()
+                // 分片这一段先对一下切片数：换过上游就靠它防止「播到别处去」
+                if code == 206 || data.count > 2048 {
+                    let parent = Array(path.dropLast())
+                    if let list = lineLoad(sid, idx, parent) {
+                        if let b = baseline {
+                            if abs(b - list.count) > max(3, b / 20) {
+                                NVPlayLine.shared.markDead(id: sid, index: idx)
+                                lastCode = 502
+                                if attempt + 1 < total,
+                                   NVPlayLine.shared.failover(id: sid, from: idx,
+                                                              why: "切片数对不上") != nil { continue }
+                                break
+                            }
+                        } else {
+                            baseline = list.count
+                        }
+                    }
+                }
+                if data.range(of: Data("#EXTM3U".utf8)) != nil, data.count < 900_000 {
+                    let text = String(decoding: data, as: UTF8.self)
+                    lineStore(sid, idx, path, HLSRelay.lineItems(text: text, base: abs))
+                    let out = rewriteLine(text: text, base: abs, port: port, sid: sid, path: path)
+                    reply(conn, status: 200, type: "application/vnd.apple.mpegurl",
+                          body: Data(out.utf8), headOnly: headOnly, range: nil)
+                } else {
+                    reply(conn, status: 200, type: mime.isEmpty ? "application/octet-stream" : mime,
+                          body: data, headOnly: headOnly, range: range)
+                }
+                return
+            }
+            lastCode = code
+            // 4xx 多半是签名过期 / 被拦，留在这条上游上再试也一样；直接换
+            guard attempt + 1 < total else { break }
+            guard NVPlayLine.shared.failover(id: sid, from: idx,
+                                             why: code < 0 ? "连不上" : "HTTP \(code)") != nil else { break }
+        }
+        reply(conn, status: lastCode > 0 ? lastCode : 502, type: "text/plain",
+              body: Data(), headOnly: headOnly, range: nil)
+    }
+
+    /// 原档 mp4：先挑一条真能出数据的，再交给流式转发（Range 原样透传，拖进度不受影响）
+    private func serveLineFile(sid: String, conn: NWConnection,
+                               headOnly: Bool, range: String?) async {
+        guard let sess = NVPlayLine.shared.session(id: sid) else {
+            reply(conn, status: 404, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        var pick: NVPlayLine.Candidate?
+        for _ in 0..<max(sess.candidates.count, 1) {
+            guard let s = NVPlayLine.shared.session(id: sid), let c = s.active else { break }
+            let idx = s.activeIndex
+            let (code, _, _, _) = await lineFetch(c.url, headers: c.headers, range: "bytes=0-2047")
+            if code == 200 || code == 206 {
+                pick = c
+                break
+            }
+            NVPlayLine.shared.markDead(id: sid, index: idx)
+            if NVPlayLine.shared.nextAlive(id: sid, after: idx) == nil { break }
+        }
+        guard let up = pick else {
+            reply(conn, status: 502, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
+            return
+        }
+        let fwd = Forwarder(conn: conn, headers: upstreamHeaderSet(for: up.url, custom: up.headers),
+                            range: range, headOnly: headOnly)
+        hold(fwd)
+        fwd.start(upstream: up.url) { [weak self, weak fwd] in
+            guard let self, let fwd else { return }
+            self.release(fwd)
+        }
+    }
+
+    /// 按「第几条上游的第几层第几条」把内部地址取出来
+    private func lineEntryURL(sid: String, index: Int, path: [Int]) async -> String? {
+        guard let last = path.last else { return nil }
+        let parent = Array(path.dropLast())
+        if let list = lineLoad(sid, index, parent), last < list.count { return list[last] }
+        guard let base = await lineLayerBase(sid: sid, index: index, path: parent) else { return nil }
+        let headers = NVPlayLine.shared.session(id: sid)?.candidates[index].headers
+        let (code, data, _, _) = await lineFetch(base, headers: headers)
+        guard code == 200 || code == 206 else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("#EXTM3U") else { return nil }
+        let items = HLSRelay.lineItems(text: text, base: base)
+        lineStore(sid, index, parent, items)
+        guard last < items.count else { return nil }
+        return items[last]
+    }
+
+    private func lineLayerBase(sid: String, index: Int, path: [Int]) async -> URL? {
+        if path.isEmpty { return NVPlayLine.shared.session(id: sid)?.candidates[index].url }
+        guard let s = await lineEntryURL(sid: sid, index: index, path: path) else { return nil }
+        return URL(string: s)
+    }
+
+    private func fetchLinePlaylist(candidate c: NVPlayLine.Candidate)
+        async -> (text: String, items: [String])? {
+        let (code, data, _, _) = await lineFetch(c.url, headers: c.headers)
+        guard code == 200 || code == 206, !data.isEmpty else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("#EXTM3U") else { return nil }
+        return (text, HLSRelay.lineItems(text: text, base: c.url))
+    }
+
+    private func lineFetch(_ url: URL, headers custom: [String: String]?,
+                           range: String? = nil) async -> (Int, Data, String, String) {
+        var req = URLRequest(url: url)
+        for (k, v) in upstreamHeaderSet(for: url, custom: custom) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if let range { req.setValue(range, forHTTPHeaderField: "Range") }
+        req.timeoutInterval = 20
+        do {
+            let (d, r) = try await upstream.data(for: req)
+            let http = r as? HTTPURLResponse
+            return (http?.statusCode ?? -1, d, http?.mimeType ?? "",
+                    http?.value(forHTTPHeaderField: "Content-Range") ?? "")
+        } catch {
+            return (-1, Data(), "", "")
+        }
+    }
+
+    /// 清单里所有「要取的东西」按出现顺序排成一张表（子清单 / 分片 / 密钥 / init 段）。
+    /// 序号必须和 rewriteLine 编出来的号完全一致，两边对不上就会取错段。
+    static func lineItems(text: String, base: URL) -> [String] {
+        var out: [String] = []
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-KEY") || line.hasPrefix("#EXT-X-MAP") || line.hasPrefix("#EXT-X-MEDIA") {
+                if let u = uriValue(line, base: base) { out.append(u.absoluteString) }
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            if let abs = HLSLadder.resolve(line, base: base) { out.append(abs.absoluteString) }
+        }
+        return out
+    }
+
+    private static func uriValue(_ line: String, base: URL) -> URL? {
+        guard let key = line.range(of: "URI=\"") else { return nil }
+        let after = line[key.upperBound...]
+        guard let close = after.firstIndex(of: "\"") else { return nil }
+        return HLSLadder.resolve(String(after[..<close]), base: base)
+    }
+
+    /// 把清单里每条地址换成专线自己的地址：/vl/<会话>/<h|p>/<路径...>
+    /// 路径是「第几层清单的第几条」，层数不定（115 有子清单，外站一般是平的）。
+    private func rewriteLine(text: String, base: URL, port: UInt16,
+                             sid: String, path: [Int]) -> String {
+        var out: [String] = []
+        out.reserveCapacity(160)
+        var idx = 0
+        var hasEnd = false
+        var isMaster = false
+        var segments = 0
+        let prefix = "http://127.0.0.1:\(port)/vl/\(sid)"
+
+        func local(_ sub: Int, _ isPlaylist: Bool) -> String {
+            let tail = (path + [sub]).map(String.init).joined(separator: "/")
+            return "\(prefix)/\(isPlaylist ? "h" : "p")/\(tail)"
+        }
+
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-STREAM-INF") { isMaster = true }
+            if line.hasPrefix("#EXT-X-ENDLIST") { hasEnd = true }
+            if line.hasPrefix("#EXT-X-KEY") || line.hasPrefix("#EXT-X-MAP") || line.hasPrefix("#EXT-X-MEDIA") {
+                guard let key = line.range(of: "URI=\""),
+                      let close = line[key.upperBound...].firstIndex(of: "\"") else {
+                    out.append(line)
+                    continue
+                }
+                let target = local(idx, true)
+                out.append(line.replacingCharacters(in: key.upperBound..<close, with: target))
+                idx += 1
+                continue
+            }
+            if line.hasPrefix("#") { out.append(line); continue }
+            guard let abs = HLSLadder.resolve(line, base: base) else { out.append(line); continue }
+            let isPlaylist = abs.absoluteString.lowercased().contains(".m3u8")
+            out.append(local(idx, isPlaylist))
+            idx += 1
+            segments += 1
+        }
+        // 115 / 外站清单常常不给收尾标记：内核会当成直播流，直播流不许拖进度。
+        // 这里按点播补齐，拖进度条才有意义。
+        if !isMaster, segments > 0, !hasEnd {
+            if !text.contains("#EXT-X-PLAYLIST-TYPE") {
+                out.insert("#EXT-X-PLAYLIST-TYPE:VOD", at: min(1, out.count))
+            }
+            out.append("#EXT-X-ENDLIST")
+        }
+        return out.joined(separator: "\n")
     }
 
     // MARK: - 取上游、回给内核
