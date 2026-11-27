@@ -790,6 +790,13 @@ final class AppStore: ObservableObject {
             guard !sameContent else { NVTrace.step(""); return }
             NVTrace.step("整库批活·占位图清理")
             CoverStore.shared.purgeBlanksIfNeeded()
+        case 7:
+            // 日系三格（Jasna / LTX / MissAV）那批封面：站上给的是「封面+封底」横版拼图，
+            // 尺寸还从 330 到 800 混着来。这里挑出「还不是竖版大图」的，
+            // 一张张换成官网 720×980 的正面图（队列落盘、可续跑，一次 6 张）。
+            // 跟 other 一样跟片单变没变无关：换了版本、队列还留着，就该接着换。
+            NVTrace.step("整库批活·官图竖版修复")
+            CoverStore.shared.repairPortraitsIfNeeded(merged)
         default:
             NVTrace.step("")
             return

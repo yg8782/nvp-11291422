@@ -356,6 +356,209 @@ final class CoverStore: ObservableObject {
         }
     }
 
+    // MARK: - 官图竖版修复（Jasna / LTX / MissAV 那三格）
+
+    /// 用户报的是这三件事：封面歪、大小不一致、不是官方原图。
+    ///
+    /// 三个其实是同一件事的三个症状：
+    /// · 站上给的那份是 FANZA 的「封面+封底」横版拼图（800×538 / 480×323 / 330×222 混着来），
+    ///   塞进 147:200 的竖卡框就成了「歪的」（渲染那边已经改成只取右半正面）；
+    /// · 尺寸从 330 到 800 不等，卡片一屏里看着大小不一、还有的发虚；
+    /// · 官网那张 720×980 的正面大图（自家镜像里就有）只有一部分条目换上了。
+    ///
+    /// 这条队列就是干第三件事：**只挑「现在那张不是竖版大图」的条目**，
+    /// 一张一张换成官网 720×980 的正面图。换过的不再排队（记 14 天），
+    /// 队列落盘、可续跑，一次 6 张、间隔 2 秒，不抢主线程也不刷人家站点。
+    private let repairKey = "nv.cover.portraitRepair.v1"
+    private let repairDoneKey = "nv.cover.portraitRepairDone.v1"
+    private let repairTriesKey = "nv.cover.portraitRepairTries.v1"
+    private var repairQueue: [String] = []
+    private var repairMap: [String: VideoItem] = [:]
+    private var repairDone: [String: Double] = [:]
+    /// 每条试过几次（换不上就再来，三次算这条没有官图）
+    private var repairTries: [String: Int] = [:]
+    /// 本次启动已经修了几张（上限 200，剩下的下次启动接着来）
+    private var repairSessionCount = 0
+    private var repairLoaded = false
+    private var repairPumping = false
+    private var repairScanning = false
+
+    private func loadRepair() {
+        guard !repairLoaded else { return }
+        repairLoaded = true
+        if let d = UserDefaults.standard.data(forKey: repairKey),
+           let a = try? JSONDecoder().decode([String].self, from: d) {
+            repairQueue = a
+        }
+        if let d = UserDefaults.standard.data(forKey: repairDoneKey),
+           let m = try? JSONDecoder().decode([String: Double].self, from: d) {
+            repairDone = m
+        }
+        if let d = UserDefaults.standard.data(forKey: repairTriesKey),
+           let m = try? JSONDecoder().decode([String: Int].self, from: d) {
+            repairTries = m
+        }
+    }
+
+    private func saveRepair() {
+        if let d = try? JSONEncoder().encode(repairQueue) {
+            UserDefaults.standard.set(d, forKey: repairKey)
+        }
+        if let d = try? JSONEncoder().encode(repairDone) {
+            UserDefaults.standard.set(d, forKey: repairDoneKey)
+        }
+        if let d = try? JSONEncoder().encode(repairTries) {
+            UserDefaults.standard.set(d, forKey: repairTriesKey)
+        }
+    }
+
+    /// 本地这张封面的像素尺寸（只读文件头，不解整张图）
+    private func pixelSize(of name: String) -> CGSize? {
+        let u = dir.appendingPathComponent(name)
+        guard let src = CGImageSourceCreateWithURL(u as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Double,
+              let h = props[kCGImagePropertyPixelHeight] as? Double,
+              w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
+    /// 片单到了之后调一次：把「还不是竖版大图」的那批排进修复队列。
+    ///
+    /// 只认日本带番号的那批（prefersVendorPoster 就是这个意思），欧美那张走官网横版，
+    /// 不掺和。队列空着才扫，扫一次大概几百毫秒（读两千张图的文件头），放后台。
+    func repairPortraitsIfNeeded(_ list: [VideoItem]) {
+        guard !list.isEmpty else { return }
+        loadRepair()
+        if !repairQueue.isEmpty { pumpRepair(); return }
+        guard !repairScanning else { return }
+        repairScanning = true
+        let now = Date().timeIntervalSince1970
+        // 这几个字典在别的线程上读不安全：先在主线程拍一份快照，后台只读快照
+        let hitsSnap = hits
+        let readySnap = ready
+        let doneSnap = repairDone
+        let queuedSnap = Set(repairQueue)
+        let scanned = list.filter { CoverStore.prefersVendorPoster($0) }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            var need: [String] = []
+            var map: [String: VideoItem] = [:]
+            var doneUpdate: [String: Double] = [:]
+            for it in scanned {
+                let k = CoverStore.key(code: it.code, title: it.displayTitle)
+                guard !k.isEmpty, !queuedSnap.contains(k) else { continue }
+                if let t = doneSnap[k], now - t < 14 * 24 * 3600 { continue }
+                var bad = true
+                if let name = hitsSnap[k], readySnap.contains(name),
+                   let sz = self.pixelSize(of: name) {
+                    // 竖的、而且够大：已经是官图那一版，不用动
+                    let portrait = sz.height >= sz.width
+                    bad = !portrait || sz.width < 600
+                }
+                if bad {
+                    need.append(k)
+                    map[k] = it
+                } else {
+                    doneUpdate[k] = now
+                }
+            }
+            await MainActor.run {
+                self.repairScanning = false
+                for (k, t) in doneUpdate { self.repairDone[k] = t }
+                if !need.isEmpty {
+                    self.repairQueue.append(contentsOf: need)
+                    for (k, v) in map { self.repairMap[k] = v }
+                    self.saveRepair()
+                    NVTrace.note("封面修复 · 排入 \(need.count) 张（竖版官图）")
+                    self.pumpRepair()
+                } else {
+                    self.saveRepair()
+                }
+            }
+        }
+    }
+
+    /// 一次装 6 张，20 秒后回来量一遍尺寸：真换成竖版大图了才算做完。
+    ///
+    /// 为什么非量一遍不可：官网镜像里并不是每一部都有（新片还没搬过去），
+    /// 这时候 claim 会退回站上那张横版拼图 —— 直接标成「已修复」的话，
+    /// 这张就再也不会重试了，用户看到的就是「说是修了，还是那张歪的」。
+    private func pumpRepair() {
+        guard !repairPumping, !repairQueue.isEmpty else { return }
+        // 每次启动最多修 200 张：一张 150KB 上下，再多就是几百兆流量，
+        // 没必要一口气跑完；队列落盘了，下次启动接着来。
+        guard repairSessionCount < 200 else {
+            repairPumping = false
+            NVTrace.note("封面修复 · 本轮到 200 张，剩下的下次启动继续（还排着 \(repairQueue.count) 张）")
+            return
+        }
+        repairPumping = true
+        let batch = Array(repairQueue.prefix(6))
+        repairQueue.removeFirst(min(6, repairQueue.count))
+        saveRepair()
+        var requeue: [String] = []
+        var watching: [String] = []
+        for k in batch {
+            guard let it = repairMap[k] else {
+                // 条目这次不在片单里（切过区 / 片单重建）：不判死，放回队尾
+                requeue.append(k)
+                continue
+            }
+            // force：本地已经有图也要重取，取到的同名覆盖，界面不闪
+            claim(it, force: true)
+            watching.append(k)
+            repairSessionCount += 1
+        }
+        if !requeue.isEmpty { repairQueue.append(contentsOf: requeue) }
+        saveRepair()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
+            guard let self else { return }
+            self.verifyRepair(watching)
+        }
+    }
+
+    /// 装完 20 秒量一次：竖的、够大 → 收工；否则放回队里（最多试 3 次）
+    private func verifyRepair(_ keys: [String]) {
+        var requeue: [String] = []
+        for k in keys {
+            var ok = false
+            if let name = hits[k], ready.contains(name), let sz = pixelSize(of: name) {
+                ok = sz.height >= sz.width && sz.width >= 600
+            }
+            if ok {
+                repairDone[k] = Date().timeIntervalSince1970
+                repairTries.removeValue(forKey: k)
+                repairMap.removeValue(forKey: k)
+            } else {
+                let n = (repairTries[k] ?? 0) + 1
+                repairTries[k] = n
+                if n >= 3 {
+                    // 三次都换不上（官网镜像里真没有这部）：14 天后再来，别每轮都撞
+                    repairDone[k] = Date().timeIntervalSince1970
+                    repairTries.removeValue(forKey: k)
+                } else if let it = repairMap[k] {
+                    requeue.append(k)
+                    repairMap[k] = it
+                }
+            }
+        }
+        if !requeue.isEmpty { repairQueue.append(contentsOf: requeue) }
+        saveRepair()
+        repairPumping = false
+        if !repairQueue.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.pumpRepair()
+            }
+        }
+    }
+
+    /// 还有多少张排着（设置页 / 自检里看得见，别让用户对着「怎么还没换好」干等）
+    var portraitRepairPending: Int {
+        loadRepair()
+        return repairQueue.count
+    }
+
     /// 官方海报批次。站点把欧美片封面全换成片商官网竖版原图之后，
     /// 客户端里那些「抽帧 / 占位卡」来的老图不会自己更新 —— 本地有图就不再问站点。
     /// 抬一版这个数字，启动时把网盘条目 / 欧美条目的本地图作废，
@@ -1070,6 +1273,15 @@ private enum CoverNet {
                 // 站上给缺封面的片发的是整张纯色的占位图（实测 360×540、1.4KB、只有一种颜色），
                 // 尺寸合格、也是正经 JPEG，卡片上就是一块黑。这种必须当"没有"。
                 guard !isBlank(img) else { continue }
+                // 日本那几格（vendorFirst）站上给的是「封面+封底」横版拼图。
+                // 以前这里直接交给 poster() 按 2:3 居中裁 —— 横图中间那一条，
+                // 一张一屏看着就是「歪的 / 只剩半张」。先把右半正面裁出来再存。
+                if vendorFirst, img.size.width > img.size.height * 1.15,
+                   let face = portraitFace(img) {
+                    if let name = save(face, key: key, dir: dir, keepOriginal: true) {
+                        return (name, "站点·正面")
+                    }
+                }
                 if let name = save(img, key: key, dir: dir) {
                     return (name, "站点")
                 }

@@ -1778,7 +1778,11 @@ struct PlayerScreen: View {
         // 就先去 115 里对一部：对上了直接用 115 那套播放器，别再等站上黑屏。
         let jp = item.tags.contains("Jasna无码破解") || item.tags.contains("LTX无码破解")
             || item.tags.contains { $0.contains("无码破解") }
-            || item.source == "missav" || item.tags.contains("MissAV")
+        // ⚠️ MissAV 专区**不算**在这一条里：用户的口径是「这一区播放线路只走 missav
+        // 网站的线路，不能播就自动切它网站上另一条能播的」。以前这里把 missav 也
+        // 一并丢给 115，点开一部 missav 的片先去网盘里找、找不找得到都先等一轮；
+        // 现在 missav 只走它自己的源（见 runMissAVOnlyChain）。
+        if item.source == "missav" || item.tags.contains("MissAV") { return false }
         return jp && chainKind == .none
     }
 
@@ -8355,9 +8359,56 @@ struct PlayerScreen: View {
         }
         // 兜最后一手：原地址这个域名还没换过，就再试一遍（只试一次，别来回折腾）
         if let cur = current, !tried.contains(hostKey(cur)) {
-            return await firstWorkingMissAVAlternate(cur)
+            if let alt = await firstWorkingMissAVAlternate(cur) { return alt }
         }
+        // 最后：回片源页把**整页所有清单**收回来，一条条试通。
+        // 同一条片通常有 1080/720/480 好几条、还有几个 CDN 前缀，
+        // 挑中的那条挂了不代表这部没得看 —— 用户要的就是「不能播就自动换一条能播的」。
+        if let u = await firstWorkingMissAVPageStream() { return u }
         return nil
+    }
+
+    /// 片源页上的全部线路挨个探，谁能取到第一段分片就用谁。
+    /// 只用 missav 站自己的清单（这一区的铁律：不掺别家源）。
+    private func firstWorkingMissAVPageStream() async -> URL? {
+        let pages = MissAVSource.shared.pageCandidates(item)
+        guard !pages.isEmpty else { return nil }
+        var candidates: [URL] = []
+        for p in pages {
+            let list = await MissAVSource.directCaptureAll(p)
+            for s in list {
+                guard let u = URL(string: s) else { continue }
+                if !candidates.contains(u) { candidates.append(u) }
+                if candidates.count >= 8 { break }
+            }
+            if !candidates.isEmpty { break }
+        }
+        guard !candidates.isEmpty else { return nil }
+        // 每条再配一两个备用 CDN 前缀：同一份签名换个域名往往就通了
+        var all: [URL] = []
+        for c in candidates.prefix(4) {
+            if !all.contains(c) { all.append(c) }
+            for a in MissAVSource.alternateHosts(for: c).prefix(2) where !all.contains(a) {
+                all.append(a)
+            }
+        }
+        let probe = Array(all.prefix(8))
+        let headers = StreamProbe.headers(fromMpvField: MissAVSource.shared.mpvHeaders)
+        let hit = await withTaskGroup(of: (Int, Bool, Bool).self) { group -> Int? in
+            for (i, u) in probe.enumerated() {
+                group.addTask {
+                    let out = await StreamProbe.run(url: u, headers: headers, timeout: 6)
+                    return (i, out.reachable == true, out.transportBlocked)
+                }
+            }
+            for await (i, ok, blocked) in group {
+                if ok { group.cancelAll(); return i }
+                if blocked { BlockedCDNMemo.shared.mark(probe[i].host) }
+            }
+            return nil
+        }
+        guard let hit, hit < probe.count else { return nil }
+        return probe[hit]
     }
 
     /// 挨个试 CDN 的备用域名，谁的第一段分片真能取到就用谁。

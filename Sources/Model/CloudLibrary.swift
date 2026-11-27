@@ -651,11 +651,19 @@ final class CloudLibrary {
     /// 落地目录，里面 LTX / Lada 两个来源的片子混着放。
     nonisolated static func isLtxLadaPack(_ name: String) -> Bool {
         let s = name.lowercased().replacingOccurrences(of: " ", with: "")
-        let hasLTX = s.contains("ltx")
-        let hasLada = s.contains("lada") || s.contains("jasna")
+        // 只留字母数字：「LTX & LADA 合集」「LTX-LADA」这些写法都归一成 ltxlada
+        let flat = s.filter { $0.isLetter || $0.isNumber }
+        let hasLTX = flat.contains("ltx")
+        // ⚠️ 用户网盘里那一格叫「LTXDA 合集」——LTX + LADA 的缩写。
+        // 以前这里只认 lada / jasna 两个全称，于是 "ltxda" 一条都对不上：
+        // 合集目录认不出来 → 里面的片被当成普通 LTX 归进「LTX 无码破解」，
+        // 「LTXDA 合集」那一格永远是空的（用户报的就是这个）。
+        let hasLada = flat.contains("lada") || flat.contains("jasna") || flat.contains("ltxda")
         guard hasLTX && hasLada else { return false }
         return s.contains("合集") || s.contains("破解") || s.contains("无码")
-            || s.contains("pack")
+            || s.contains("pack") || s.contains("集")
+            // 光叫「LTXDA」也是那一格（缩写本身就是「LTX+LADA 合集」的意思）
+            || flat.contains("ltxda")
     }
 
     /// 115 里「历年欧美TVB 4K 中文合集」这类目录：整块镜像成一格。
@@ -1252,6 +1260,19 @@ final class CloudLibrary {
                     }
                 }
             }
+
+            // 「LTXDA 合集 / LTX&LADA 合集」那个文件夹：同理，根目录里有就必须扫。
+            // 以前只在「挂了目录」的时候才碰得到它；一个目录都没挂时会走
+            // `sourceOf(名字)` 那一条，而 "LTXDA" 会被认成 LTX —— 目录扫进来了，
+            // 片却全归到「LTX 无码破解」，「LTXDA 合集」那一格一直是空的。
+            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
+                for f in rootList.folders where CloudLibrary.isLtxLadaPack(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name,
+                                        CloudLibrary.sourceOf(f.name) ?? "LTX"))
+                    }
+                }
+            }
             // 根目录没有再往下找一层：有人会把它收在「欧美系列4K…」这类大类里。
             // 只翻已经要扫的那几个目录，不整盘乱翻（115 会限流）。
             if !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) }) {
@@ -1279,7 +1300,8 @@ final class CloudLibrary {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
                     // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层
                     let depth = (CloudLibrary.isKakaSeries(t.name)
-                                 || CloudLibrary.isEutvbPack(t.name)) ? 3 : 1
+                                 || CloudLibrary.isEutvbPack(t.name)
+                                 || CloudLibrary.isLtxLadaPack(t.name)) ? 3 : 1
                     files = try await walk(cid: t.cid, depth: depth, label: t.name)
                 } catch {
                     // 一个目录列不出来不影响别的目录，接着扫下一个。
@@ -1719,6 +1741,12 @@ final class CloudLibrary {
                n.cat == CloudLibrary.eutvbPackCat || CloudLibrary.isEutvbPack(n.folder) {
                 tags.append(VideoItem.eutvbPackTag)
                 if !tags.contains("欧美") { tags.append("欧美") }
+            }
+            // 合集那一格：老库里这批是按 LTX / Lada 分开归过的（扫的时候还不认 "LTXDA"），
+            // 按所在目录名补上合集标 —— 不用重新扫一遍网盘，「LTXDA 合集」当场就有片。
+            if !tags.contains(VideoItem.packTag),
+               n.cat == CloudLibrary.packCat || CloudLibrary.isLtxLadaPack(n.folder) {
+                tags.append(VideoItem.packTag)
             }
             if !n.res.isEmpty { tags.append(n.res) }
             if n.is4K && !tags.contains("4K") { tags.append("4K") }

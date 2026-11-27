@@ -172,15 +172,24 @@ final class XxxClub: ObservableObject {
     /// 这一区默认只收 4K（用户的口径：只要 4K，别的不要）
     static var only4K: Bool {
         get {
-            // 默认关：8 大厂那条路自己就只留 4K；其他厂要看得到 1080，
-            // 同片多版本由 collapse 取最清晰的那一版。
-            if UserDefaults.standard.object(forKey: Key.only4K) == nil { return false }
+            // 默认开。用户点名的口径是「画质只要 4K，别的厂商片子一律过滤」——
+            // 以前默认关着，1080 的杂牌卡就会铺满墙，看起来像「8 系列的新片没进来」。
+            if UserDefaults.standard.object(forKey: Key.only4K) == nil { return true }
             return UserDefaults.standard.bool(forKey: Key.only4K)
         }
         set {
             UserDefaults.standard.set(newValue, forKey: Key.only4K)
             XxxClub.shared.rebuildCards()
         }
+    }
+
+    /// 老版本把这个开关关过的人，装上新版也按新口径走一次（只走一次，之后随你改）
+    static func migrateFiltersOnce() {
+        let key = "nv.xc.filters.v2"
+        guard UserDefaults.standard.string(forKey: key) != "1" else { return }
+        UserDefaults.standard.set(true, forKey: Key.only4K)
+        UserDefaults.standard.set(true, forKey: Key.onlyStudios)
+        UserDefaults.standard.set("1", forKey: key)
     }
 
     /// 这一区默认只看这 8 家（用户的口径：欧美区只收 8 大厂 4K）。
@@ -277,6 +286,9 @@ final class XxxClub: ObservableObject {
         // 全在这一次 init 里、全在主线程。留两笔痕，卡住时一眼看出是「没进来」
         // 还是「进来了出不去」。
         NVTrace.mark("boot-xxxclub-init-start")
+        // 用户口径：这一区只更新 8 大系列、只要 4K、别的厂商一律过滤。
+        // 老版本这两个开关是关着的，装上新版先把口径对齐一次。
+        Self.migrateFiltersOnce()
         let raw = Self.load()
         let collapsed = Self.collapse(raw)
         records = collapsed.kept.sorted(by: Self.newer)
@@ -2526,15 +2538,48 @@ final class XxxClub: ObservableObject {
     var overview: String {
         if !phase.isEmpty { return phase }
         if feedLoading { return "取片单索引…" }
-        if !feedNote.isEmpty {
-            return feedNote + " · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+        // 「8 系列最新的那片到哪天」——这一区到底有没有新片，看这一个日期最直接。
+        // 以前只有「索引 N 部」，用户看不出「是站上没新片」还是「App 没更新」。
+        var tail = " · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+        if !eightSeriesNewestDay.isEmpty {
+            tail += " · 8 系列最新 \(eightSeriesNewestDay)"
+            if recentEightCount > 0 { tail += "（近三天 \(recentEightCount) 部）" }
         }
+        if !feedNote.isEmpty { return feedNote + tail }
         let last = Self.lastFeed
         guard last > 0 else { return "还没抓过片单" }
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm"
         let when = f.string(from: Date(timeIntervalSince1970: last))
-        return "上次更新 \(when) · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+        return "上次更新 \(when)" + tail
+    }
+
+    /// 近三天上墙的 8 系列 4K 有几部。
+    /// 用户问「新片到底进没进来」，看这个数最直接：0 就是真没进来，非 0 就是进来了。
+    var recentEightCount: Int {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        guard let edge = Calendar.current.date(byAdding: .day, value: -3, to: Date()) else { return 0 }
+        let from = f.string(from: edge)
+        var n = 0
+        for r in records {
+            guard let st = r.series, Self.bigStudios.contains(st), Self.is4K(r) else { continue }
+            let d = r.date.isEmpty ? (r.addedAt ?? "") : r.date
+            if d >= from { n += 1 }
+        }
+        return n
+    }
+
+    /// 片墙上 8 大系列里最新的发行日期（yyyy-MM-dd）。空 = 墙上还没有这一批。
+    var eightSeriesNewestDay: String {
+        var newest = ""
+        for r in records {
+            guard let s = r.series, Self.bigStudios.contains(s) else { continue }
+            let d = r.date.isEmpty ? (r.addedAt ?? "") : r.date
+            if d > newest { newest = d }
+        }
+        return newest
     }
 
     /// 抓片单。`more = true` 时往后翻一页（「再抓一批」）。

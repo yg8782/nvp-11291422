@@ -35,6 +35,15 @@ struct CoverImage: View {
     /// 用户要的是封面和官网一模一样，铺满模式哪怕比例只差一点也会切边。
     /// 别处仍走铺满，免得整面墙大小参差。
     var fitWhole: Bool = false
+    /// 日系那三格（Jasna / LTX / MissAV）：手上这张要是横版拼图（封面+封底），
+    /// **只画右半正面**。
+    ///
+    /// 为什么还要在渲染这一层兜一道：解码那一层的 jacketCrop 已经会裁，
+    /// 但内存缓存里可能还躺着上一次按「不裁」解出来的位图（同一张图两个 key），
+    /// 而且站上三种尺寸（800/480/330）混着来。只要拿到手的这张是横的，
+    /// 就在这儿按框高把右边 147:200 那一条摆进去 —— 保证任何一条路都不会
+    /// 再把整张拼图塞进竖框、只露中间一条。
+    var autoJacket: Bool = false
 
     @ObservedObject private var security = VaultSecurity.shared
     @State private var image: UIImage?
@@ -70,12 +79,24 @@ struct CoverImage: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
 
                 if let image {
-                    // 横框 + 竖版海报（欧美区那批 480×720 的站上图）：
-                    // 以前按框「铺满」，竖图在 16:9 的框里只能露出中间一条，
-                    // 用户说的「封面只露一半 / 图小一圈」就是这个。
-                    // 现在：背后垫一张同一张图的暗底（铺满、压暗，不模糊——模糊太吃 GPU），
-                    // 前面把整张海报完整居中摆出来。看上去是横版大图，构图一点没裁。
-                    if tallFit && !fitWhole && !isWide(image) {
+                    // 日系三格：横版拼图（左封底 + 右正面）在竖框里只画右边那一条。
+                    // 比例正好是 147:200，铺满整格、不裁不变形，一屏也不会一高一矮。
+                    if autoJacket && !fitWhole && isWide(image) {
+                        // 拼图按「框高」整张铺开（宽度照原比例），然后用一个
+                        // 只有 147:200 宽的窗口从**右边**看过去 —— 露出来的就是封面正面。
+                        // 不这么摆的话，`.fill` 会把溢出的部分左右各切一半，
+                        // 正好切到封底和正面的交界上，看着还是「歪的」。
+                        let h = geo.size.height
+                        let wholeW = h * (image.size.width / max(image.size.height, 1))
+                        let panelW = min(h * (147.0 / 200.0), geo.size.width)
+                        Image(uiImage: image)
+                            .resizable()
+                            .frame(width: wholeW, height: h)
+                            .frame(width: panelW, height: h, alignment: .trailing)
+                            .clipped()
+                            .frame(width: geo.size.width, height: h)
+                            .opacity(appeared ? 1 : 0)
+                    } else if tallFit && !fitWhole && !isWide(image) {
                         Image(uiImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)

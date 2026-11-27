@@ -1589,6 +1589,10 @@ struct VideoCard: View {
     /// 没有（站上那张竖版海报 / 抽帧）→ 居中裁，框的尺寸不变，一屏还是齐的。
     private var coverFitWhole: Bool {
         if let zoneAspect {
+            // 日系那几格一律「铺满」：取图那一步已经把横版拼图裁成右半正面（147:200），
+            // 跟框一模一样，铺满就是整张显示。以前这里还会因为「这条标过官网横图」
+            // 走 `.fit`，竖图在竖框里留出上下黑边 —— 一屏里就那一张矮一截。
+            if zoneJacketCrop { return false }
             if let s = item.vixenScene, !s.displayCover.isEmpty { return true }
             if CoverStore.shared.hasOfficialWideCover(for: item) { return true }
             return false
@@ -1601,7 +1605,14 @@ struct VideoCard: View {
     /// 不然一张竖图被当成横图去裁右半，就只剩个边角了。
     private var jacketFace: Bool {
         guard zoneJacketCrop else { return false }
-        return CoverStore.shared.hasOfficialWideCover(for: item) && (zoneAspect ?? 1) < 1
+        // 以前这里还要再问一句「这条是不是拿到过官网横图」（hasOfficialWideCover）——
+        // 站上自己那份封面**本来就是** FANZA 的「封面+封底」拼图（实测 800×538 /
+        // 480×323 / 330×222，全都是 1.49 的横版），只是没被标成「官网横图」而已。
+        // 于是这些卡不走裁右半，整张横图 `.fill` 进 147:200 的竖框里，只露出中间窄窄一条
+        // —— 用户说的「封面都是歪的」就是这一条。
+        // 现在只要在这一区、框是竖的，就按「右半正面」取图；图本身是竖的，
+        // 裁剪那一步会自己跳过（见 ImageStore.jacketFace 的 width > height 判断）。
+        return (zoneAspect ?? 1) < 1
     }
 
     /// 封面下面那一行：日本片是「番号 + 片名」，没番号的（欧美 / 素人）只给片名。
@@ -1931,7 +1942,8 @@ struct CardCover: View {
                        },
                        maxPixel: maxPixel,
                        tallFit: wideFrame,
-                       fitWhole: fitWhole)
+                       fitWhole: fitWhole,
+                       autoJacket: jacketCrop)
                 .onAppear { pickVendor() }
                 .onReceive(CoverStore.shared.$rev) { _ in pickVendor() }
         } else {

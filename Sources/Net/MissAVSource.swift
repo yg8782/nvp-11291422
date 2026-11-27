@@ -396,8 +396,47 @@ extension MissAVSource {
         return urls.max { rank($0) < rank($1) }
     }
 
-    /// 同一条清单换个 CDN 域名再试。
-    /// missav 的片源 CDN 是「母域名 + 各种前缀」轮着给的，母域名被线路掐住、
+    /// 片源页上**所有**能播的清单地址（不是一个最优）。
+    ///
+    /// MissAV 专区的要求是「只走 missav 网站的线路，这条不能播就换它网站上另一条」。
+    /// 一条播不动往往是那一个清晰度 / 那一个 CDN 的问题，同一页面上还有别的能播，
+    /// 但以前 `directCapture` 只挑一条回来 —— 挑中的那条挂了，就只能退到网页播放器。
+    /// 这里把整页的清单都收回来，按清晰度排好，让播放器一条条往下试。
+    static func directCaptureAll(_ page: String) async -> [String] {
+        guard let u = URL(string: page) else { return [] }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 10
+        req.setValue(webUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return [] }
+        let html = String(data: data.prefix(600_000), encoding: .utf8) ?? ""
+        guard !html.isEmpty else { return [] }
+        for bad in ["Just a moment", "Attention Required", "captcha"] {
+            if html.contains(bad) { return [] }
+        }
+        let pattern = #"https?:[^"'\s<>]+?\.m3u8[^"'\s<>]*"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = html as NSString
+        var urls: [String] = []
+        for m in re.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length)) {
+            let s = ns.substring(with: m.range).replacingOccurrences(of: "\\/", with: "/")
+            if !urls.contains(s) { urls.append(s) }
+        }
+        func rank(_ s: String) -> Int {
+            let l = s.lowercased()
+            if l.contains("/2160p/") || l.contains("/4k/") { return 5 }
+            if l.contains("/1080p/") { return 4 }
+            if l.contains("/720p/") { return 3 }
+            if l.contains("playlist.m3u8") || l.contains("master") { return 2 }
+            if l.contains("/480p/") || l.contains("/360p/") { return 1 }
+            return 0
+        }
+        return urls.sorted { rank($0) > rank($1) }
+    }
+
+    /// 同一条清单换个 CDN 域名再试。    /// missav 的片源 CDN 是「母域名 + 各种前缀」轮着给的，母域名被线路掐住、
     /// 别的前缀未必；签名是同一份，域名换对了照样能取。真能不能用由探针说了算，
     /// 这里只负责把候选列出来，不猜。
     static func alternateHosts(for url: URL) -> [URL] {

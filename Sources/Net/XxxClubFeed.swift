@@ -89,11 +89,24 @@ enum XxxClubFeed {
 
     /// 取索引。返回 (条目, 说明)；网络不通但本地有缓存时也给缓存 + 一句实话。
     static func load(force: Bool = false) async -> (items: [XxxClubFeedItem], note: String) {
-        guard let u = url else { return (await cachedOffMain(), "没配索引地址，先用上次那份") }
+        guard var u = url else { return (await cachedOffMain(), "没配索引地址，先用上次那份") }
+        // 用户点「更新片单」时再挂一个时间戳：这台站前面有一层 CDN，
+        // 光靠请求头有时候还是拿到同一份（返回 304/命中边缘节点）。
+        // 静态文件带个没用到的查询串照样是那份文件，但缓存键换了，一定回源。
+        if force {
+            let t = Int(Date().timeIntervalSince1970)
+            let sep = (u.query?.isEmpty == false) ? "&" : "?"
+            if let v = URL(string: u.absoluteString + sep + "t=\(t)") { u = v }
+        }
 
         var req = URLRequest(url: u, timeoutInterval: 30)
         req.cachePolicy = force ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        // 这份索引服务器每天重写一次，但前面还挂着一层 CDN：只按协议缓存策略问，
+        // 很可能拿回昨天那份（用户看到的「8 系列新片一直不进来」有一半是这个）。
+        // 明确要求中间缓存回源校验，语义上等于「给我最新的」，没更新的才用缓存。
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
