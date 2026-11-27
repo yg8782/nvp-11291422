@@ -1920,3 +1920,35 @@ Documents 里那份靠「活满 20 秒」或「卡满 1.5 秒」才镜像 ——
 
 ## 自检
 `check.swift.py Sources`：117 个文件 · 语法问题 0 · 扩展存储属性 0 · 缺 shared 0
+
+## 388 崩溃的真凶（从 388 自己的 simcheck 里挖出来的）
+388 那轮模拟器自检其实是 **failure**，而且日志里有完整崩溃栈 —— 我上轮没盯这一条就交付了，这轮补上：
+
+```
+boot-ui-up → boot-first-frame → boot-refresh-start → 上次崩溃调用栈：
+=== crash stack · 后台线程 ===
+2  libsystem_platform  _sigtramp
+3  WebKit              runInitializationCode
+4  libc++              __call_once
+5  WebKit              InitializeWebKit2
+6  WebKit              WebsiteDataStore::defaultDataStore
+7  WebKit              +[WKWebsiteDataStore defaultDataStore]
+8  NightVault          RetiredSourcePurge.run() + 4064     ← 就在这一行
+...
+11-27 06:47:55.523  boot-gate-flush · 界面已挂上 +0.9s · 3 件
+crash-signal 5 · 最后一步 boot-gate-flush
+```
+
+**根因**：387 为了不卡主线程，把 `RetiredSourcePurge.run()` 整个丢进 `DispatchQueue.global()`。
+它在后台线程里第一次调 `WKWebsiteDataStore.allWebsiteDataTypes()` —— 这是 WebKit2 的
+`__call_once` + 主线程断言，从后台线程首次初始化必 trap。
+表现就是「点开、界面刚出来、回桌面」。387 / 388 都是这个。
+
+### 389 的修法
+- `run()` 只保留 UserDefaults 清理（后台安全）；
+- cookie + WebKit 那一半全部回主线程、延后 6 秒、整机只跑一次（`nv.retired.purge.v2`）；
+- `purgeWebKit()` 自己再加一道 `Thread.isMainThread` 自保，谁在后台调都会自动跳回主线程。
+
+### 自检补强
+- 普通启动那一步加硬断言：只要留痕里出现 `crash-signal` / `crash-exception` 就 FAILED。
+  （388 就是漏了这条，才让「装上就崩」的包照常发出去。）

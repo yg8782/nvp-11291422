@@ -29,7 +29,21 @@ enum RetiredSourcePurge {
 
     // MARK: - 入口
 
-    /// 冷启动时调一次。主线程调也行（WebKit 那部分本身是异步的）。
+    /// 冷启动时调一次。
+    ///
+    /// 4.339/389：**WebKit 那一半绝对不能在后台线程碰。**
+    ///
+    /// 387 为了不卡主线程，把整个 run() 丢进了 `DispatchQueue.global()`。
+    /// 结果它在后台线程里第一次调 `WKWebsiteDataStore.allWebsiteDataTypes()`，
+    /// 触发 WebKit2 的 `runInitializationCode`（`__call_once` + 主线程断言）——
+    /// 直接 SIGTRAP，进程当场没。用户的感受就是「点开、界面刚出来、回桌面」。
+    ///
+    /// 386/387/388 那几次真机闪退的栈里写得很清楚：
+    ///   _sigtramp → runInitializationCode → __call_once → InitializeWebKit2
+    ///   → +[WKWebsiteDataStore defaultDataStore] → RetiredSourcePurge.run
+    ///
+    /// 现在拆成两段：UserDefaults 那点活后台随便跑；cookie + WebKit 一律回到主线程，
+    /// 而且延后 6 秒、整台设备只跑一次（清完就没必要再来）。
     static func run() {
         let d = UserDefaults.standard
         var removed = 0
@@ -42,16 +56,26 @@ enum RetiredSourcePurge {
         removed += stripShieldStates()
         removed += stripShieldEvents()
 
-        // 公共 cookie 仓里那份（登录过后就有）。
+        if removed > 0 { d.synchronize() }
+
+        // 下面这一半必须在主线程，而且不能跟启动抢
+        let onceKey = "nv.retired.purge.v2"
+        guard !d.bool(forKey: onceKey) else { return }
+        d.set(true, forKey: onceKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            cleanCookiesAndWebKit()
+        }
+    }
+
+    /// 主线程执行：公共 cookie 仓 + WebKit 那份（站内会话 / localStorage / 索引库）。
+    private static func cleanCookiesAndWebKit() {
+        var removed = 0
         for c in HTTPCookieStorage.shared.cookies ?? [] where isRetiredHost(c.domain) {
             HTTPCookieStorage.shared.deleteCookie(c)
             removed += 1
         }
-
-        // WebKit 自己那份：站内会话、localStorage、索引库都在里面，不抹会一直留着。
         purgeWebKit()
-
-        if removed > 0 { d.synchronize() }
+        if removed > 0 { NVTrace.note("retired-purge · 清了 \(removed) 条旧站 cookie") }
     }
 
     // MARK: - 判定
@@ -107,6 +131,12 @@ enum RetiredSourcePurge {
     // MARK: - WebKit
 
     private static func purgeWebKit() {
+        // 自保：不管谁调、在哪个线程调，这一句之前必须先回到主线程。
+        // 后台线程第一次拉 WebKit2 = SIGTRAP（386-388 那几次闪退都是它）。
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { purgeWebKit() }
+            return
+        }
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         for store in [WKWebsiteDataStore.default(), WKWebsiteDataStore.nonPersistent()] {
             store.fetchDataRecords(ofTypes: types) { records in

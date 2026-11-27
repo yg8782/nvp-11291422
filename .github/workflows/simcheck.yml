@@ -203,6 +203,15 @@ jobs:
           xcrun simctl terminate "$UDID" com.nightvault.player 2>/dev/null || true
           cp "$HOME/Library/Logs/DiagnosticReports"/*NightVault*.ips simcheck/ 2>/dev/null || true
           ls -la simcheck/ || true
+          # 4.339/389：**「装上就崩」必须由自检自己喊出来。**
+          # 388 那轮就是这样：模拟器里第一次普通启动崩了（crash-signal 5），
+          # 自检只把它当证据收着，没断言，结果照着「编译通过」把包发了出去。
+          # 现在只要这一轮留下 crash-signal / crash-exception，就直接判失败。
+          if grep -qE "crash-signal|crash-exception" simcheck/plain-launch-trace.log 2>/dev/null; then
+            echo "FAILED: 普通启动就崩了 —— 下面这几行就是现场"
+            grep -E "crash-signal|crash-exception|last step|最后一步" simcheck/plain-launch-trace.log || true
+            exit 1
+          fi
 
       - name: 装上并启动（带上自检参数）
         id: run
