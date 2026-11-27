@@ -2202,3 +2202,54 @@ crash-signal 5 · 最后一步 boot-gate-flush
 - 396:上面 ①-④ 的代码修复(构建日志 0 error)
 - 397:加 XXXClub 镜像映射(客户端走自家镜像)
 本机无 iOS SDK,真机效果仍需上手验;构建由仓库内 GitHub Actions 出无签名包。
+
+## 4.348.0 / 398 —— 从真机崩溃报告倒查，修「全黑 + 封面不出 + 日期不动」的共同根因
+
+### 前几版为什么白改
+393~397 一直在改表层（封面裁切、镜像、兜底计时器），**没有去看用户传上来的两份真机 .ips**。
+这两份报告指向同一处，而且能一次解释用户报的全部四条：
+
+```
+EXC_BREAKPOINT / FRONTBOARD watchdog
+failed to terminate gracefully after 5.0s
+主线程:
+  NightVault VixenGroupCatalog.compute
+  NightVault VixenGroupCatalog.match(title:)
+  NightVault VideoItem.vixenScene.getter
+  NightVault VideoItem.computeStudio
+  NightVault XxxClub.refreshLocalDone()
+```
+
+另一份是 scene-update watchdog 10 秒超时，同一条链，CPU 12 秒。
+
+### 根因
+`finishLocalDone` 在主线程对**全部记录**逐条 `matchLocal → studioName → vixenScene → VixenGroupCatalog.match`
+（纯正则 + 切词 + 日期解析 + 加锁）。代码注释里写的是「片墙记录只有几百条，很快」，
+**实机上是 14416 条**（诊断日志 `boot-first-apply · 14416 条`）。A10X 上就是几秒到十几秒。
+
+连带的四件事：
+1. **所有片黑屏**：主线程不回来 → 播放页建不起来、内核初始化排不上；
+   连「20 秒没画面就自救」的看门狗也是主线程 Timer，同样不跑，所以永远不会亮失败卡。
+2. **封面不显示/大小不齐**：图片解码与上屏排队等主线程。
+3. **新片日期永远 11-24**：启动刷片单跑到 `boot-refresh-start` 就被 HeavyGuard 判「卡住界面 2 秒」拉闸，
+   而且把 `lightMode=true` **永久落盘**，之后每次启动都「轻量：一条批活都不跑」，片单再也没刷新过。
+4. **越用越糟**：lightMode 只在用户手动点顶栏时才恢复，等于永久。
+
+### 改法
+- `finishLocalDone`：逐条匹配 + 排序 + 状态汇总整段挪后台队列，主线程只装结果（带 generation 防串）。
+- `rebuildCards`：逐条 makeCard + 分桶同样挪后台，主线程只赋值（cardGen 防串）。
+- `HeavyGuard.settleOnLaunch`：加版本迁移，**换 build 号就作废一次旧 lightMode**
+  —— 不这么做，升级上来的机器仍然是轻量模式，用户看到的就是「装了新版，毛病一模一样」。
+- `NVPlayLine.enabled` 键名 v2 → v3：专线 393 默认开时被写进去的 `true` 一并作废，
+  强制回到默认关（老机器上开着专线 = 所有片喂给一条本机死地址 = 全黑）。
+
+### 验证
+- 云端 Build：success（0 error）
+- 云端 Sim Check：success · 启动 1046ms · 主线程卡顿 1 次 368ms（Jasna 切区）· 14 专区 2879 条
+- 包内核对：4.348.0 / 398 · 最低系统 16.0 · 37MB · 新逻辑字符串（heavy-light-reset / enabled.v3 / lightmode.ver）都在二进制里
+- 服务端抽查：片墙分块索引 `nvxc/` 线上 200 且是真 JSON（4732 条 / 最新 2026-11-27）；
+  随机抽 25 张封面，25 张都能取到图（19 张 image/*，6 张 octet-stream 也是真图）
+
+### 仍未验证（诚实）
+真机播放没有跑过。模拟器只能验启动、切区、建卡，验不了解码器和取流。
+如果还黑，播放页诊断里会有「本地对齐 N 条 · Xms」这行，能确认后台化是否生效。
