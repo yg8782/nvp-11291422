@@ -712,6 +712,14 @@ final class CloudLibrary {
     /// 主屏卡卡区实际铺出来的张数（进过一次这一格才写得进来）
     static let kakaShownKey = "nv.115.kakaShown"
 
+    /// 「LTX&LADA 合集」这一格上一轮扫盘的自查记录
+    /// （目录里列出多少条视频 / 入库多少条 / 片库多少部），对不上时一眼看出卡在哪
+    static let packNoteKey = "nv.115.packNote"
+
+    var packScanNote: String {
+        UserDefaults.standard.string(forKey: CloudLibrary.packNoteKey) ?? ""
+    }
+
     /// 分区部数和网盘对不上时，界面上直接把这一行打出来：
     /// 「列出 44 条 · 片库 14 部」就能一眼分清是没扫到还是被合并掉。
     var kakaScanNote: String {
@@ -873,9 +881,16 @@ final class CloudLibrary {
     /// 以前网盘里同一部片存了原版和中字版两份，代码是「留先来的那份」，
     /// 扫描顺序一变就可能挑到没中字的那份，中字版等于白存。
     nonisolated static func reconcile(_ list: [Node], preferCN: Bool) -> [Node] {
+        // 「LTX&LADA 合集」那一格是照网盘目录镜像来的：目录里有多少条视频，这一格就该有多少张卡。
+        // 可里面同一部片常存着好几个版本（4K / 1080P / 中字）和分段，交给下面的同番号合并
+        // 会被吃掉大半（387 条只剩 116 张就是这么少的），后面的 mergeWestern 还会再吃一遍。
+        // 所以这一格的条目一律不合并，有多少条留多少条。
+        let packZone = list.filter { $0.cat == CloudLibrary.packCat }
+        let body = list.filter { $0.cat != CloudLibrary.packCat }
+
         var order: [String] = []
         var groups: [String: [Node]] = [:]
-        for n in list {
+        for n in body {
             let raw = dupKey(n.title, code: n.code)
             let key = raw.isEmpty ? "pc:" + n.id : raw
             if groups[key] == nil { order.append(key) }
@@ -936,7 +951,7 @@ final class CloudLibrary {
         // 「同厂牌 + 同日期」把它们当成同一部片的多版本并掉。
         let pack = out.filter { $0.cat == CloudLibrary.kakaCat || $0.cat == CloudLibrary.eutvbPackCat }
         let rest = out.filter { $0.cat != CloudLibrary.kakaCat && $0.cat != CloudLibrary.eutvbPackCat }
-        return mergeWestern(rest) + pack
+        return mergeWestern(rest) + pack + packZone
     }
 
     /// 115 里那批欧美片没有番号，dupKey 对不上，同一部片的 4K / 1080P /
@@ -1425,9 +1440,13 @@ final class CloudLibrary {
                         // 720 以下不要——但「卡卡欧美中文字幕」那一格例外：
                         // 字幕组转的多半是 480/540 的压缩版，按 720 砍会把这一格砍掉一大半
                         // （44 部进去只剩十几部就是这么来的）。中字优先，画质次之。
+                        // 「合集」那一格同样例外：它是照网盘目录镜像的，
+                        // 探到低画质就删只会让这一格越扫越少（删了之后这一轮不再收，
+                        // 下一轮目录预算翻不到就直接没了）。低画质就低画质，留着。
                         if m.height > 0 && m.height < 700,
                            cur.cat != CloudLibrary.kakaCat,
-                           cur.cat != CloudLibrary.eutvbPackCat {
+                           cur.cat != CloudLibrary.eutvbPackCat,
+                           cur.cat != CloudLibrary.packCat {
                             collected.removeValue(forKey: id)
                             continue
                         }
@@ -1435,7 +1454,8 @@ final class CloudLibrary {
                         v.h = m.height
                         v.res = m.res
                         // 卡卡那一格按目录定，不跟着画质走，否则一探到 4K 就被改成「115·欧美」
-                        v.cat = (cur.cat == CloudLibrary.kakaCat || cur.cat == CloudLibrary.eutvbPackCat)
+                        v.cat = (cur.cat == CloudLibrary.kakaCat || cur.cat == CloudLibrary.eutvbPackCat
+                                 || cur.cat == CloudLibrary.packCat)
                             ? cur.cat
                             : CloudLibrary.zone(src: cur.src, h: m.height, res: m.res)
                         collected[id] = v
@@ -1465,6 +1485,21 @@ final class CloudLibrary {
             // 库里有这一格的片，这轮却连目录都没列到：多半是文件夹改名 / 挪了位置
             UserDefaults.standard.set("这轮没在 115 里找到「卡卡」那个文件夹（可能改名或挪了位置）",
                                       forKey: CloudLibrary.kakaNoteKey)
+        }
+
+        // 合集那一格的自查：目录里多少条视频、入库多少条、主屏多少张卡。
+        // 三个数应该一样（这一格不合并）；不一样就说明有环节在吃条目。
+        if scannedPack {
+            let before = collected.values.filter { $0.cat == CloudLibrary.packCat }.count
+            let after = nodes.filter { $0.cat == CloudLibrary.packCat }.count
+            let multi = nodes.filter { $0.cat == CloudLibrary.packCat && !($0.alts ?? []).isEmpty }.count
+            let note = "合集目录列出 \(packListedFiles) 条视频 · 入库 \(before) 条 · 片库 \(after) 部"
+                + (multi > 0 ? "（其中 \(multi) 部含多版本）" : "")
+                + (packShort ? " · 子文件夹太多，目录预算用完了，下一轮接着翻" : "")
+            UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
+        } else if nodes.contains(where: { $0.cat == CloudLibrary.packCat }) {
+            UserDefaults.standard.set("这轮没在 115 里找到「LTX与LADA无码破解合集」那个文件夹（可能改名或挪了位置）",
+                                      forKey: CloudLibrary.packNoteKey)
         }
 
         let k4 = nodes.filter { $0.is4K }.count
@@ -1591,6 +1626,8 @@ final class CloudLibrary {
     /// 深扫时的目录预算。串行扫描，用一个实例变量就够；
     /// 不用 inout 参数——async 函数带 inout 会过不了编译。
     private var walkBudget = 0
+    /// 这一轮列目录时预算用完了（还有子文件夹没翻到）
+    private var walkShort = false
 
     /// 递归列目录（深度有限，避免扫太狠被 115 限流）
     /// 返回的每一项都带上「这个文件在哪个目录」，找同目录字幕要用
@@ -1600,8 +1637,12 @@ final class CloudLibrary {
     /// 页面上显示的部数就比网盘里少一大截。现在按 depth 真递归，目录数给个预算。
     private func walk(cid: String, depth: Int, label: String = "") async throws -> [(CloudFile, String)] {
         var out: [(CloudFile, String)] = []
-        // 目录预算：深扫（卡卡那一格）给得多一点，浅扫照旧，别把 115 点狠了被限流
-        walkBudget = depth > 1 ? 260 : 520
+        // 目录预算：深扫给得多一点，浅扫照旧，别把 115 点狠了被限流。
+        // 深扫那几个「按目录镜像成一格」的目录（合集/卡卡/TVB）是「厂牌/年份/每部片一个文件夹」
+        // 三层结构，260 个目录根本不够：预算一用完，剩下的片子这一轮就当作不存在，
+        // 以后再被清理掉就等于从片库里消失了（387 条只剩 116 条的根子之一）。
+        walkBudget = depth > 1 ? 900 : 520
+        walkShort = false
         // 第一层列不出来要能上报，所以这里用 throws 版本
         let (folders, files) = try await Cloud115.shared.listFolder(cid: cid)
         for f in files where f.isVideo && !Cloud115.isFragmentName(f.name) {
@@ -1609,13 +1650,13 @@ final class CloudLibrary {
         }
         guard depth > 0 else { return out }
         for sub in folders {
-            guard walkBudget > 0 else { break }
+            guard walkBudget > 0 else { walkShort = true; break }
             walkBudget -= 1
             // 深扫要翻几十个目录，中途给个进度，别让界面看着像卡住
             if depth > 1, !out.isEmpty, walkBudget % 6 == 0 {
                 progressText = "正在扫「\(label)」…已找到 \(out.count) 条"
             }
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            try? await Task.sleep(nanoseconds: depth > 1 ? 50_000_000 : 90_000_000)
             out.append(contentsOf: await walkInto(cid: sub.pickcode,
                                                   depth: depth - 1,
                                                   label: sub.name))
@@ -1632,9 +1673,9 @@ final class CloudLibrary {
         }
         guard depth > 0 else { return out }
         for sub in listed.folders {
-            guard walkBudget > 0 else { break }
+            guard walkBudget > 0 else { walkShort = true; break }
             walkBudget -= 1
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            try? await Task.sleep(nanoseconds: depth > 0 ? 50_000_000 : 90_000_000)
             out.append(contentsOf: await walkInto(cid: sub.pickcode,
                                                   depth: depth - 1,
                                                   label: sub.name))

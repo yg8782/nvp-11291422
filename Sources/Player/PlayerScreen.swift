@@ -2088,33 +2088,10 @@ struct PlayerScreen: View {
     /// 115 浏览器播确实接不住（登录也没问题）：这一部交给 missav 网站，
     /// 由它自己的播放器接手，不再弹「去 115 App 里搜」让人自己折腾。
     private func proceed115WebFail(_ why: String) {
-        // 欧美区没有 missav 这一站，别往那儿送
-        if westZone {
-            westToThirdLevel(why)
-            return
-        }
-        // 这部手上既没有番号、也没有 missav 的片源页：那一站上不可能有它。
-        // 送过去只会拿回一张黑页，再补一句「missav 上也没摸到」——直接跳过这一级。
-        if !canHandoffMissAVWeb {
-            skipMissavLevel(why)
-            return
-        }
-        // 115 和 missav 已经互相踢过一轮了：别再折腾，直接把结论摆出来
-        if web115FailCount >= 2 {
-            chainDone = true
-            liveError = "\(why)。115 浏览器播和 missav 都接不住这部，换一部试试，或者过一会儿点「再找一次」。"
-            flash("115 和 missav 都接不住这部")
-            return
-        }
-        flash("\(why)，改由 missav 网站接着播…")
-        Task { @MainActor in
-            if await openMissavWebPlayer(note: "115 浏览器播没接住，已交给 missav 网站播") { return }
-            // missav 那边也没摸到这部：把 115 那页放回来，至少它自己会把情况写在屏幕上
-            web115Failed = true
-            show115Web = true
-            chainDone = true
-            flash("missav 上也没摸到这部，先回 115 那边再挑一部")
-        }
+        // 115 网盘的片只走 115 直链：不再往 missav 网站绕（绕一圈还是放不出来，
+        // 用户要的是「115 的片走 115 直链」）。就地重取一条直链接着播，
+        // 取不到就把原因摆出来。
+        westToThirdLevel(why)
     }
 
     /// missav 那几台域名都试过了、页里的播放器还是起不来：
@@ -6315,6 +6292,9 @@ struct PlayerScreen: View {
         }
         if isCloudItem { return "点下面自检修复，我重新取一次地址。" }
         if westDirectOnly { return "点下面「重新取 115 直链」：欧美区只走 115 直链这一条，重取一条新签发的就能接着播。" }
+        if isMissAV {
+            return "点下面「再找一次」：我在 missav 上重新取一遍线路，取到能用就直接在这个播放器里接着播。"
+        }
         if canHandoffMissAVWeb {
             return "点下面「再找一次」：115 里有这部就直接用 115 浏览器播，115 里没有就交给 missav。"
         }
@@ -6423,7 +6403,8 @@ struct PlayerScreen: View {
                 }
             }
 
-            if canHandoffMissAVWeb {
+            // missav 专区不在网页里看：这一区只走客户端播放器里的 missav 线路
+            if canHandoffMissAVWeb, !isMissAV {
                 Button {
                     Task { await openMissavWebPlayer() }
                 } label: {
@@ -7527,27 +7508,91 @@ struct PlayerScreen: View {
             flash("已换到能通的片源线路")
             return
         }
-        flash("正在从 missav 取新的播放地址…")
-        let (url, err) = await MissAVSource.shared.freshStream(for: item)
-        if let url {
-            setLive(url)
+        flash("正在从 missav 取一条能播的线路…")
+        // ① 把这一部在 missav 上的线路都摊开（片单里那条 / 片源页上各清晰度 / 备用 CDN 域名），
+        //    逐条探，第一条真能取到的才喂给内核。以前是「拿到第一条就播」，
+        //    播不动再靠兜底链一条条换，换到最后掉进网页播放器——用户要的是
+        //    「在客户端播放器里播，线路不通就在客户端里自动换线路」。
+        let pool = await missavLinePool()
+        if let u = await firstPlayableMissAVLine(in: pool) {
+            setLive(u)
             engine.streamIsFresh = true
             engine.forcePlay = false
             sessionID += 1
-            flash("已取到新流")
-        } else {
-            liveError = err
-            // missav 自己这条取不到：去 115 看看有没有同一部
-            if chainStep < FallbackChain.levels {
-                await runFallbackChain()
-            }
-            if chainURL == nil {
-                let tail = chainNote.isEmpty ? "" : "（\(chainNote)）"
-                liveError = "\(err ?? "missav 没给出地址")\(tail)，115 和全网免账号站里也没找到这部。点「重新找一遍」再试。"
-                engine.state.failed = nil
-                setLive(nil)
-            }
+            flash("已取到 missav 的线路")
+            return
         }
+        // ② 一条都不通：清掉抓取缓存回片源页现抓一次（有时只是抓早了、签名还没签下来）
+        if let u = await reacquireMissAV(), await missavLineUsable(u) {
+            setLive(u)
+            engine.streamIsFresh = true
+            engine.forcePlay = false
+            sessionID += 1
+            flash("已取到 missav 的新线路")
+            return
+        }
+        // ③ 还是不通：把话说清楚，留一个「再找一次」。
+        //    不跳网页、不去 115 找同一部——这一区只认 missav 自己的线路。
+        liveError = "missav 这边的线路这会儿都取不到（试了 \(max(pool.count, 1)) 条）。点下面「再找一次」重新试。"
+        engine.state.failed = nil
+        setLive(nil)
+    }
+
+    /// 这一部在 missav 上能用的所有线路：片单里那条、片源页上各清晰度的清单，
+    /// 每条再配几个备用 CDN 域名（母域名被线路掐住时，换个前缀往往就通了）。
+    /// 全是 missav 自己的源，不掺别家站。
+    private func missavLinePool() async -> [URL] {
+        var out: [URL] = []
+        func add(_ u: URL?) {
+            guard let u, !out.contains(u) else { return }
+            out.append(u)
+        }
+        add(liveURL)
+        add(MissAVSource.shared.directURL(item))
+        for p in MissAVSource.shared.pageCandidates(item) {
+            for s in await MissAVSource.directCaptureAll(p) {
+                add(URL(string: s))
+                if out.count >= 12 { break }
+            }
+            if out.count >= 12 { break }
+        }
+        let base = out
+        for u in base.prefix(6) {
+            for a in MissAVSource.alternateHosts(for: u).prefix(2) { add(a) }
+        }
+        return out
+    }
+
+    /// 逐条探，返回第一条真能取的（探针用的就是内核将来那套请求头）
+    private func firstPlayableMissAVLine(in pool: [URL]) async -> URL? {
+        let probe = Array(pool.prefix(10))
+        guard !probe.isEmpty else { return nil }
+        let headers = StreamProbe.headers(fromMpvField: MissAVSource.shared.mpvHeaders)
+        let hit = await withTaskGroup(of: (Int, Bool, Bool).self) { group -> Int? in
+            for (i, u) in probe.enumerated() {
+                group.addTask {
+                    let o = await StreamProbe.run(url: u, headers: headers, timeout: 7)
+                    return (i, o.reachable == true, o.transportBlocked)
+                }
+            }
+            var blocked: [Int] = []
+            var found: Int?
+            for await (i, ok, b) in group {
+                if ok { found = i; group.cancelAll(); break }
+                if b { blocked.append(i) }
+            }
+            for i in blocked { BlockedCDNMemo.shared.mark(probe[i].host) }
+            return found
+        }
+        guard let hit else { return nil }
+        return probe[hit]
+    }
+
+    /// 单条线路验一下：清单第一段要到、首个分片也能取，才算真能用
+    private func missavLineUsable(_ u: URL) async -> Bool {
+        let headers = StreamProbe.headers(fromMpvField: MissAVSource.shared.mpvHeaders)
+        let o = await StreamProbe.run(url: u, headers: headers, timeout: 8)
+        return o.reachable == true
     }
 
     /// 免登录这条流播不动：回片源页重新抓一条；抓不到、又登着 115，就退回 115 原档
@@ -8109,18 +8154,25 @@ struct PlayerScreen: View {
         chainNote = "正在 missav 站内换一条能播的源…"
         flash("这条 missav 源播不了，回 missav 换一条…")
 
-        // ① 片源页重抓 / 同清单换 CDN 前缀
-        if let u = await reacquireMissAV() {
-            applyChain(.missav, url: u, pick: nil)
-            flash("已换到 missav 的另一条源")
+        // ① 重新摊一遍线路池，逐条探，验过的直接喂给客户端播放器
+        liveTried = false
+        await refreshMissAV(force: true)
+        if liveURL != nil {
+            chainDone = false
+            chainNote = ""
             return
         }
-        // ② missav 站内播放器：还是这一站的源，只是让它自己的页面来放
-        if await openMissavWebPlayer(note: "改用 missav 站内播放器接着播") { return }
+        // ② 片源签名可能过期了：回片源页现抓一条，验过再用
+        if let u = await reacquireMissAV(), await missavLineUsable(u) {
+            applyChain(.missav, url: u, pick: nil)
+            flash("已换到 missav 的另一条线路")
+            return
+        }
 
+        // ③ 全都不通：不跳网页播放器（用户要的是客户端里播），把结论摆出来
         chainDone = true
-        liveError = "missav 站上这部暂时没给出能播的源。过一两分钟点「再找一次」，或者先看别的片。"
-        flash("missav 这边暂时没源")
+        liveError = "missav 站上这部暂时没给出能播的线路（换了几条都不通）。过一两分钟点「再找一次」，或者先看别的片。"
+        flash("missav 这边暂时没线路")
     }
 
     private func runFallbackChain(force: Bool = false) async {

@@ -1326,6 +1326,12 @@ struct Cloud115LibraryView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                if !libraryBusy, !CloudLibrary.shared.packScanNote.isEmpty {
+                    Text(CloudLibrary.shared.packScanNote)
+                        .font(.system(size: 10))
+                        .foregroundColor(Theme.gold.opacity(0.85))
+                        .lineLimit(2)
+                }
                 if !libraryBusy, !freeText.isEmpty {
                     Text(freeText)
                         .font(.system(size: 10))
