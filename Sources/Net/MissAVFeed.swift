@@ -286,7 +286,10 @@ enum MissAVFeed {
             "id": "msv-" + code,
             "title": title,
             "code": code,
-            "cover": "https://fourhoi.com/\(slug)/cover-t.jpg",
+            // 用 cover-n（800×538 的官方原图），不用 cover-t（330×222 的缩略图）：
+            // 这两个都是「封面+封底」拼一张，卡片要取右半正面（395×538），
+            // 330 那张裁完只剩 163 宽，铺到卡片上就是糊的 —— 用户说的「大小不一致」。
+            "cover": "https://fourhoi.com/\(slug)/cover-n.jpg",
             "date": rawDate.trimmingCharacters(in: .whitespacesAndNewlines),
             "tags": ["MissAV", "MissAV破解", "无码破解"],
             "res": "",
