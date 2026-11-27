@@ -423,6 +423,12 @@ final class CloudLibrary {
         if !nodes.isEmpty && Date().timeIntervalSince1970 - catalogStamp < 6 * 3600 { return }
         progressText = "正在载入片单…"
         _ = await mergeCatalog()
+        // 包里已经不带 115 清单了：装好第一次打开，115 那几个区要先扫一次网盘才会出。
+        if nodes.isEmpty {
+            progressText = "还没有片单 · 到「115 库」登录后扫一次网盘"
+        } else {
+            progressText = "片单 \(count) 部（本机缓存，扫网盘后以你的网盘为准）"
+        }
     }
 
     /// 片单里一共有多少部（给界面显示用，跟登录无关）
@@ -1104,16 +1110,17 @@ final class CloudLibrary {
         return out
     }
 
-    // MARK: - 包内分辨率缓存
+    // MARK: - 包内分辨率缓存（已取消）
 
-    /// 包里带的那份清单只当「分辨率缓存」用：逐部探过真实宽高，
-    /// 让你第一次扫网盘时不用一部一部去问 115（问多了会被限流）。
-    /// **不再从服务器拉任何 115 数据** —— 115 这块只在客户端跑。
-    private func mergeCatalog() async -> Bool {
-        guard let bund = Bundle.main.url(forResource: "115-jp", withExtension: "json"),
-              let data = try? Data(contentsOf: bund) else { return false }
-        return applyCatalog(data)
-    }
+    /// 以前这里读的是包内那份 `115-jp.json`：1461 条，带文件名、大小、画质，
+    /// 还有 115 的挑码和所在目录 —— 等于把用户盘里有什么直接打进安装包。
+    /// 谁拿到这个 ipa 解开就能看见（这不是账号泄露，是「盘里有什么」泄露）。
+    ///
+    /// 现在包里没有这份数据。片库靠两条路来：
+    ///   1. 本机扫一遍 115（`scan`），扫到的节点带分辨率存本机，重装前一直在；
+    ///   2. 之后每次扫盘只补新片，旧条目的画质从本机已存的节点里取，不重复问 115。
+    /// 代价说清楚：新装第一次要先扫一次网盘才会出 115 那几个区。
+    private func mergeCatalog() async -> Bool { false }
 
     @discardableResult
     private func applyCatalog(_ data: Data) -> Bool {
@@ -2071,6 +2078,35 @@ extension CloudLibrary {
                                    alts: nil,
                                    cid: nil))
                 _ = i
+            }
+        }
+
+        // 包里已经没有真实 115 清单了（那是用户的私库目录）。
+        // 自检要的只是「量级像真库、分类齐全」的样本，所以这里现造一批，
+        // 番号/目录/画质按真实形态拼，验的分类逻辑和真库是同一套。
+        if seeded.isEmpty {
+            let cats: [(String, String, Int)] = [
+                ("115·LTX", "LTX-", 1010),
+                ("115·无码破解", "ADN-", 101),
+                ("115·4K无码", "MIAA-", 501),
+                ("115·欧美", "BLK-", 201),
+                ("115·有码", "SSIS-", 301),
+            ]
+            for (ci, c) in cats.enumerated() {
+                for i in 0..<16 {
+                    let code = "\(c.1)\(c.2 + i)"
+                    seeded.append(Node(id: "simbase\(ci)\(i)",
+                                       title: "\(code) 自检样本 \(i + 1)",
+                                       code: code,
+                                       cat: c.0,
+                                       res: c.0 == "115·4K无码" ? "4K" : (i % 3 == 0 ? "1080P" : "720P"),
+                                       size: Int64(1_200_000_000 + i * 90_000_000),
+                                       date: "",
+                                       folder: c.0.replacingOccurrences(of: "115·", with: ""),
+                                       h: c.0 == "115·4K无码" ? 2160 : 1080,
+                                       src: c.0 == "115·LTX" ? "LTX" : "",
+                                       alts: nil, cid: nil))
+                }
             }
         }
 

@@ -137,7 +137,8 @@ targets:
       - path: Sources/UI/NVSelfCheckView.swift
       - path: Sources/UI/SophiaSpecialView.swift
       - path: Resources/Assets.xcassets
-      - path: Resources/115-jp.json
+      # 注意：Resources/115-jp.json（用户 115 盘里的文件名 / 大小 / 挑码）**不再打进包**。
+      # 那是「用户盘里有什么」，随包发出去等于把私库目录公开。现在改成装好后自己扫网盘生成。
       - path: Resources/free-115.json
       - path: Resources/vixen-group.json
       - path: Resources/fonts
@@ -173,8 +174,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.349.0"
-        CURRENT_PROJECT_VERSION: "399"
+        MARKETING_VERSION: "4.350.0"
+        CURRENT_PROJECT_VERSION: "400"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

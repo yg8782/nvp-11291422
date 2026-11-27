@@ -5,3 +5,8 @@ Payload/
 *.xcuserstate
 .DS_Store
 *.ipa
+
+# 本机诊断产物 / 用户私库清单：不进仓库、不进安装包
+diag/
+*.ips
+Resources/115-jp.json

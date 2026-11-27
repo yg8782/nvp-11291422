@@ -21,7 +21,8 @@ enum XxxClubIngest {
     }
 
     /// 写入用的钥匙（读不用它 —— 读是公开的）。
-    private static var key: String { SiteConfig.base("xxxclub.ingestkey") }
+    /// 不再随包内置：只在本机钥匙串里，设置 →「站点配置」贴一次就够，装包解开也看不到。
+    private static var key: String { SiteConfig.secret("xxxclub.ingestkey") }
 
     /// 这一趟上传的结论，给状态行 / 自检用。
     private(set) static var lastNote = ""
@@ -56,6 +57,10 @@ enum XxxClubIngest {
     @discardableResult
     static func push(_ hits: [MagnetHit], day: String = todayText) async -> String {
         guard let base = url else { lastNote = "没配中转地址，跳过"; return lastNote }
+        guard !key.isEmpty else {
+            lastNote = "没配中转钥匙，这趟不送（设置 → 站点配置里贴一次，存本机钥匙串）"
+            return lastNote
+        }
         let rows = hits.compactMap { dict(from: $0) }
         guard !rows.isEmpty else { lastNote = "这趟没有能送出去的条目"; return lastNote }
 

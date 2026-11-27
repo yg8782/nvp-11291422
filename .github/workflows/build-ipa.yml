@@ -138,9 +138,10 @@ jobs:
             build.log
           if-no-files-found: error
 
-      # 产物直接发成一个公开 Release：Actions 的 artifact 下载要登录，
-      # 这台机器上取不回来；Release 的资源谁都能下，取包这一步就不用再求人。
-      - name: 发到 Release（公开可下）
+      # 仓库已是私有：这里的 Release 只有仓库主人登录后能看到、能下，
+      # 不会出现在任何公开页面。**不要再把仓库或 Release 转公开**——
+      # 安装包里虽然没有钥匙没有账号，但「公开」这件事本身不该发生。
+      - name: 发到 Release（仅本人可见）
         if: success()
         continue-on-error: true
         env:
@@ -156,7 +157,7 @@ jobs:
           gh release create "$TAG" NightVault.ipa \
             --title "NightVault ${VER} (${BUILD})" \
             --notes "自动构建 ${GITHUB_SHA:0:7}" || true
-          echo "下载: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/NightVault.ipa"
+          echo "私有下载（需登录 ${GITHUB_REPOSITORY} 的账号）: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/NightVault.ipa"
 
       - name: 失败也留日志
         if: failure()

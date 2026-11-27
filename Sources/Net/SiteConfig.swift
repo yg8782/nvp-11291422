@@ -29,7 +29,7 @@ enum SiteConfig {
 
     /// 内置配置的版本。改这里任何一个默认值就加一档 ——
     /// 设置页「关于」那一行会跟着变，一眼看出手上这份是哪一代。
-    static let builtinVersion = "2026.11.27.1"
+    static let builtinVersion = "2026.11.27.2"
 
     static let catalog: [Item] = [
         Item(key: "xxxclub.hosts", title: "片墙 · XXXClub",
@@ -42,8 +42,8 @@ enum SiteConfig {
              note: "手机/iPad 用本机网络抓到的新片送到这里存着；读片单时自动把这里的增量并进片墙（留空 = 只用服务器那份）",
              values: ["https://nv-ingest-k7m3.web.zaka.live"]),
         Item(key: "xxxclub.ingestkey", title: "片墙 · 中转钥匙",
-             note: "往中转站写数据要带的钥匙；只用于发送，读不需要",
-             values: ["ebbe32a5244c4d1a404802cec0cf6f38"]),
+             note: "往中转站写数据要带的钥匙；只用于发送，读不需要。不再随包内置——在这一行整个贴上你自己的钥匙，只存本机钥匙串，装包解开也看不到",
+             values: []),
         Item(key: "vixen.catalog", title: "Vixen Group · 官方总账",
              note: "八个系列站抓下来的真实场景（系列 / 发片日期 / 官方封面）；片区只认这份里有的片子",
              values: ["https://magnet-vault.web.zaka.live/nv-vixengroup.json"]),
@@ -180,10 +180,42 @@ enum SiteConfig {
     /// 当前生效的那一行原始写法（覆盖 > 老设置 > 内置）
     static func raw(_ key: String) -> String {
         let k = canonical(key)
+        // 凭据类：优先本机钥匙串；本机没设过才回落内置（中转钥匙内置是空的）
+        if isSecret(k) {
+            let s = secret(k)
+            return s.isEmpty ? defaults(k).joined(separator: ", ") : s
+        }
         if let v = overrides[k], !v.isEmpty { return v }
         if let v = legacy(k), !v.isEmpty { return v }
         return defaults(k).joined(separator: ", ")
     }
+
+    // MARK: - 凭据（钥匙 / 口令）
+
+    /// 值是凭据的键：不进安装包、不落 UserDefaults、不写进导出的配置文本。
+    /// 只存本机钥匙串，卸载即失效，别人拿到 ipa 也解不出来。
+    static func isSecret(_ key: String) -> Bool {
+        let k = key.lowercased()
+        return k.hasSuffix("key") || k.contains("password") || k.contains("token") || k.hasSuffix("secret")
+    }
+
+    private static func secretAccount(_ key: String) -> String { "site." + canonical(key) }
+
+    /// 本机有没有配过（设置页只显示「已设置 / 没设置」，不显示原值）
+    static func hasSecret(_ key: String) -> Bool { !secret(key).isEmpty }
+
+    static func secret(_ key: String) -> String {
+        (CredentialVault.string(secretAccount(key)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func setSecret(_ key: String, _ value: String) {
+        let acc = secretAccount(canonical(key))
+        let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { CredentialVault.remove(acc) } else { CredentialVault.set(t, key: acc) }
+        NotificationCenter.default.post(name: .nvSiteConfigChanged, object: nil)
+    }
+
 
     /// 拆成一组值。地址类会补协议、去尾斜杠、丢掉解析不出域名的；
     /// 非地址类（分类名 / 站 id 顺序）原样保留。
@@ -214,8 +246,10 @@ enum SiteConfig {
     // MARK: - 写
 
     static func set(_ key: String, _ value: String) {
-        var m = overrides
         let k = canonical(key)
+        // 凭据不进偏好文件：直接进钥匙串
+        if isSecret(k) { setSecret(k, value); return }
+        var m = overrides
         let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { m.removeValue(forKey: k) } else { m[k] = t }
         overrides = m
@@ -358,6 +392,17 @@ enum SiteConfig {
                 report.unknown.append(key)
                 continue
             }
+            // 凭据：值原样进钥匙串，不做地址清洗、不写进覆盖表
+            if isSecret(it.key) {
+                if value.isEmpty {
+                    setSecret(it.key, "")
+                    report.cleared += 1
+                } else {
+                    setSecret(it.key, value)
+                    report.applied += 1
+                }
+                continue
+            }
             if value.isEmpty {
                 m.removeValue(forKey: it.key)
                 report.cleared += 1
@@ -390,6 +435,15 @@ enum SiteConfig {
         lines.append("# 想恢复某一项的内置值：把那行的值清空，或者删掉那一行。")
         lines.append("")
         for it in catalog {
+            // 凭据一律不导出原值：这份文本会被复制、粘贴、截图发出去
+            if isSecret(it.key) {
+                lines.append("# \(it.title) —— \(it.note)")
+                lines.append("# 本机：\(hasSecret(it.key) ? "已设置（原值不显示）" : "还没设置")")
+                lines.append("# 要换钥匙：删掉下面这行前面的 # ，把新钥匙贴在等号后面")
+                lines.append("# \(it.key) = ")
+                lines.append("")
+                continue
+            }
             let v = raw(it.key)
             lines.append("# \(it.title) —— \(it.note)")
             lines.append("\(it.key) = \(v)")

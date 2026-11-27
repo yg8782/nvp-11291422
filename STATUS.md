@@ -1174,7 +1174,7 @@ for f in list { f() }      // 同步调，全在主线程上
 3. **官网今天的新片不显示** —— 8 系列选单里的排序 `list[].date` 是收录日期，
    换成 `releaseDate()`（官网优先），新片不会再被埋；官网新片条（站上还没资源）原来只在片墙里，
    现在主屏欧美TVB 和 8 系列页都摆一条。
-4. **加密字幕包**（98t.la）：密码走配置 `subtitle.zipPassword`（默认 `www.98t.la@4YoZgmo79s`），
+4. **加密字幕包**（98t.la）：密码走配置 `subtitle.zipPassword`（默认口令走 `SiteConfig` 的 `subtitle.zipPassword`，本文件不再写明文），
    `SubtitleParsing` 加了 ZipCrypto 解密（flag bit0 / 12 字节头 / CRC 尾字节校验）。
 5. **密码自动推**：站上的规律是 `www.98t.la@` + 系列 + 六位年月日（用户给的
    `www.98t.la@Milfy251022` 对应 `milfy.25.10.22.…`），拿到包先按包里那个 srt 的名字自己推一遍密码，
