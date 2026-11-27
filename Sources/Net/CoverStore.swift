@@ -425,7 +425,7 @@ final class CoverStore: ObservableObject {
                   let size = attrs[.size] as? Int, size > 2000, size < 60000,
                   let d = try? Data(contentsOf: u),
                   let img = UIImage(data: d),
-                  CoverStore.isBlank(img) else { continue }
+                  CoverNet.isBlank(img) else { continue }
             forget(name, key: k)
             n += 1
             if n >= 300 { break }

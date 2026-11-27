@@ -2448,3 +2448,44 @@ libmpv（MoltenVK + VideoToolbox）一条画面都不出时，20 秒后自动叠
 
 未验证：真机。本机无 iOS SDK，只过了语法自检（119 文件 0 问题）+ 云端编译。
 抽帧打分效果必须装到 iPad 上看过才算数。
+
+### 4.355.0(405) 封面终于对路 —— 2026-11-28
+
+用户这轮只发了一张截图 + 一句「这封面还是这样」：LTXDA 合集里 DLDS-554 / MIAB-681 /
+STARS-979 / START-023 四张卡，还是视频画面里的水印帧和压制组信息卡（"St698bs Com@
+Dldss-554 [4K] Restored" 那种）、黑底白字卡。上一版（404）只做了"旧帧作废、门槛收紧"，
+方向错了：不是没重截，是**不该用抽帧压住官方大图**。
+
+**根因：`computeCoverURL` 里抽帧排在官图前面。**
+`CloudFrameCover.existing(item)` 一旦命中就直接 return，后面的 `officialCover`、
+`item.coverPath`、`VaultAPI.absolute` 全被跳过。镜像上 MIAB-681 其实已经存着
+190KB / 720×980 的真官图（实测拉得到），却被一张 20KB 的水印帧永久压着。
+
+**这版改了什么**
+1. `AppStore.computeCoverURL`：把抽帧从 `codeCover` 之后挪到整条链最末端——
+   `VaultAPI.absolute` 之后、`CoverStore.shared.cover(for:)` 之前，并且只在这两个条件
+   都成立时才走：`item.coverPath.isEmpty`（115 本地条目、盘上没封面）
+   且 `!CoverStore.prefersVendorPoster(item)`（认不出番号的条目）。
+   有番号的日本片宁可不抽帧。
+2. `RootView` 三处后台抽帧触发（`:1865 / :1959 / :1992`）同步加 `!prefersVendorPoster(item)`
+   守卫——不再给带番号的条目排队抽帧，省 115 码流也不再产新水印帧。
+   目录 `nv-cloud-frames-v2` 不动（换目录会让无番号区全部重抽，首屏空一片）。
+3. `CoverNet.isBlank`：除黑底判据外新增白底判据 `mean > 218 && brightRatio > 0.80`，
+   拦 DMM 的「NOW PRINTING」白板（实测 STARS-979 镜像上存的 21KB 就是这块白板）。
+4. `CoverStore.purgeWhitePosters(_:)`：daily sweep 在 `scanDisk()` 之后、`claimAll()`
+   之前跑一遍，只体检 `prefersVendorPoster` 条目、只读 2–60KB 的图，命中 `isBlank`
+   就 `forget`，上限 300 条；删了才 `bumpRev()`。老图不清，只清判废的。
+5. `vendorGen` 4 → 5：让之前问空 / 记进 miss 的带番号条目（含 MIAB-681）立刻重问
+   一遍官图，不等后台慢慢补；老图一张不删。
+
+**结果**：有番号且有官图的（MIAB-681 这类）显示官方竖版大图，整张铺满；
+真没有官图的（DLDS-554 / START-023，DMM 侧 302 无图）走整齐占位卡
+（片商 + 番号 + 片名 + 日期），不再出现水印帧/文字卡。旧帧不用手清。
+
+**出包**：私有仓库 Actions 额度仍为 0，照旧走一次性仓库（跑完已转回私有），
+两条流水线都绿。产物 NightVault_4.355.0_405.ipa · 37,149,922 字节 · arm64 ·
+minOS 16.0 · 解码框架齐全 · 包内无登录态/数据库/会话文件。
+
+**未验证**：真机。本机无 iOS SDK，只能过语法自检 + 云端编译 + 模拟器启动自检。
+若用户还觉得丑，下一步是给镜像补图（DLDS/START 等命中率低的番号），
+或把「有番号无官图」的占位卡做得更像卡片。
