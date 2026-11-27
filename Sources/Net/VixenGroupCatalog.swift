@@ -354,7 +354,7 @@ final class VixenGroupCatalog {
             }
             if let best = Self.best(cands, nt: nt, tt: tt, day: day),
                best.0 >= 6, best.1 >= 1 || best.0 >= 10 {
-                return best.1.scene
+                return best.2.scene
             }
         }
 
@@ -392,11 +392,13 @@ final class VixenGroupCatalog {
         return nil
     }
 
-    private static func best(_ cands: [Entry], nt: String, tt: Set<String>, day: String) -> (Int, Entry)? {
-        var best: (Int, Entry)?
+    /// (总分, 片名撞上的词数, 场景)。以前只回 (分, 场景)，调用处想按「撞了几个词」
+    /// 卡一道就没得用 —— 现在一并带回来。
+    private static func best(_ cands: [Entry], nt: String, tt: Set<String>, day: String) -> (Int, Int, Entry)? {
+        var best: (Int, Int, Entry)?
         for e in cands {
             let s = score(e, nt: nt, tt: tt, day: day)
-            if best == nil || s.0 > best!.0 { best = (s.0, e) }
+            if best == nil || s.0 > best!.0 { best = (s.0, s.1, e) }
         }
         return best
     }
