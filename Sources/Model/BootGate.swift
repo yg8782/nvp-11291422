@@ -27,6 +27,12 @@ final class BootGate {
     /// 重活放行过了（放行只放一次）
     private var flushed = false
     private var deferred: [() -> Void] = []
+    /// 4.339/389：安全模式期间把队列**扣住**，不放行。
+    ///
+    /// 388 的毛病：安全模式下各处直接 return，队列里一件都没有 —— 结果用户点
+    /// 「进正常界面」之后，主界面挂上了，片单却永远不会加载（因为压根没人排过队）。
+    /// 现在改成「照常排队、只是不放」，用户点一下进正常界面，队列原样放出去。
+    private var holding = false
     private let startedAt = Date()
 
     /// 安全模式：上一轮连着两次没走到首帧
@@ -43,12 +49,32 @@ final class BootGate {
     /// 现在只要上一轮没正常收尾（崩溃 / 被看门狗收掉 / 被杀都算），
     /// 这一轮直接安全模式：先保证 App 进得来，能进设置导日志。
     private let cleanKey = "nv.boot.cleaned.v1"
+    /// 4.339/389：上一次「强制安全首屏」是哪个构建号
+    private let forcedKey = "nv.boot.forcedBuild.v1"
 
     private init() {
         let d = UserDefaults.standard
         let attempts = d.integer(forKey: attemptKey)
         let cleaned = d.bool(forKey: cleanKey)
-        safeMode = (attempts >= 1 && !cleaned)
+        var sm = (attempts >= 1 && !cleaned)
+
+        // 4.339/389：**每个新版本第一次打开，强制先给安全首屏。**
+        //
+        // 383→388 连着几版都是「装上就打不开」，你每装一次其实是在赌。
+        // 这一版把这个赌局去掉：新版本第一次打开一定是一个极简页面
+        // （只画字，一个单例都不建），上面直接写着上一轮停在哪、日志去哪拿；
+        // 要进正常界面自己点那颗按钮。
+        // 就算正常界面还是崩，下次打开还是回到这个页面 —— 永远进得来、永远拿得到现场。
+        let cur = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        let forced = d.string(forKey: forcedKey) ?? ""
+        if !cur.isEmpty, cur != forced {
+            d.set(cur, forKey: forcedKey)
+            sm = true
+        }
+
+        safeMode = sm
+        // 4.339/389：安全模式这一轮把重活队列扣住（不是不排，是不放）
+        holding = sm
         d.set(attempts + 1, forKey: attemptKey)
         d.set(false, forKey: cleanKey)
     }
@@ -131,6 +157,8 @@ final class BootGate {
     private func flushIfNeeded(reason: String) {
         lock.lock()
         if flushed { lock.unlock(); return }
+        // 4.339/389：安全模式扣着不放。队列原样留着，用户点「进正常界面」时一起放。
+        if holding { lock.unlock(); return }
         guard released else { lock.unlock(); return }
         flushed = true
         if uiUpAt == nil { uiUpAt = Date() }
@@ -163,12 +191,21 @@ final class BootGate {
 
     /// 用户点「尝试正常启动」：把熔断计数清掉，下次按正常启动
     func leaveSafeMode() {
+        lock.lock()
         safeMode = false
+        holding = false          // 4.339/389：扣住的队列准备放
+        lock.unlock()
         let d = UserDefaults.standard
         d.set(0, forKey: attemptKey)
         // 用户明确要求恢复正常启动：下次别再一进来就安全模式
         d.set(true, forKey: cleanKey)
         d.set(false, forKey: okKey)
+        // 4.339/389：安全模式期间各处「照常排队、只是不放」，所以队列里是有东西的。
+        // 用户点了进正常界面，这里给真界面一点时间挂上（它挂上时会自己再放一次），
+        // 2 秒还没放出去就兜底放 —— 总比永远不放强。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.flushIfNeeded(reason: "用户点了进正常界面 · 兜底")
+        }
     }
 }
 

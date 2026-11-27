@@ -280,7 +280,56 @@ enum NVTrace {
         return a > 0 ? " · 余量 \(a)M" : ""
     }
 
+    /// 「文件」App → 我的 iPad → 夜匣 → 这个文件：**每一行都直接落到这儿**。
+    ///
+    /// 4.339/389 为什么要加它：
+    /// 388 真机上是「一点直接退」，而原来主日志在 Caches、崩溃栈也在 Caches ——
+    /// 这两处用户根本取不到；Documents 里那份要靠「活满 20 秒」或「卡满 1.5 秒」才镜像过去，
+    /// 一点就退的机器上永远不会触发。于是每崩一版，用户手上都是空的，我又只能猜。
+    ///
+    /// 现在改成：每次记一笔，先直接追加到这里（Documents 根目录，文件共享开着的），
+    /// 再走原来那套内部日志。App 崩在第几行，这文件就停在第几行 —— 用户不用等它跑起来。
+    static var bootTraceURL: URL? {
+        guard let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else { return nil }
+        return d.appendingPathComponent("夜匣-启动留痕.txt")
+    }
+
+    /// 崩溃那一下的调用栈，也直接落到 Documents（原来那份在 Caches，用户拿不到）。
+    static var crashStackURL: URL? {
+        guard let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else { return nil }
+        return d.appendingPathComponent("夜匣-崩溃栈.txt")
+    }
+
+    /// 裸 POSIX 追加写：不碰锁、不碰 Foundation，信号处理里也能用。
+    private static func appendLine(_ text: String, to url: URL, limit: Int = 2_000_000) {
+        let path = url.path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        if let size = attrs?[.size] as? Int, size > limit {
+            try? FileManager.default.removeItem(at: url)
+        }
+        var fd: Int32 = -1
+        path.withCString { p in
+            fd = Darwin.open(p, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        }
+        guard fd >= 0 else { return }
+        let s = text + "\n"
+        s.withCString { p in
+            _ = Darwin.write(fd, p, Darwin.strlen(p))
+        }
+        Darwin.close(fd)
+    }
+
+    private static func appendBootTrace(_ line: String) {
+        guard let url = bootTraceURL else { return }
+        appendLine(line, to: url)
+    }
+
     private static func write(_ line: String) {
+        // 4.339/389：先落一份到用户拿得到的地方（见 bootTraceURL 的注释），
+        // 再走内部日志。两份都失败，至少还有 Caches 那份。
+        appendBootTrace(line)
         fileQ.sync {
             guard let url = fileURL else { return }
             if handle == nil {
@@ -474,6 +523,11 @@ enum NVTrace {
         if !FileManager.default.fileExists(atPath: nvCrashPath) {
             FileManager.default.createFile(atPath: nvCrashPath, contents: nil)
         }
+        // 4.339/389：这里立刻落第一笔，而且落在「文件」App 看得见的 Documents。
+        // 以前第一笔要等 boot-app-init-done —— 万一崩在更早的地方（比如某个单例的
+        // 构造里），用户手上连「到底起没起来」都不知道。现在只要进到这一行，
+        // 夜匣-启动留痕.txt 里就一定有 boot-enter。
+        note("boot-enter · 进程起来 · \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") / \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
         NSSetUncaughtExceptionHandler { ex in
             nvCrashWrite("crash-exception \(ex.name.rawValue) · \(ex.reason ?? "")")
         }
@@ -654,4 +708,23 @@ private func nvCrashStackDump() {
     let n = backtrace(&frames, 48)
     if n > 0 { backtrace_symbols_fd(&frames, n, fd) }
     Darwin.close(fd)
+
+    // 4.339/389：同一份栈再写一遍到「文件」App 能看见的地方。
+    // 上面那份在 Caches，只有「下一次启动读到它」才可能搬进主日志 ——
+    // 而 388 是一点就退，下一次启动同样死得更早，永远搬不出来。
+    // 现在崩的那一刻就直接落到 Documents，用户重启一次手机就能取。
+    if let pub = NVTrace.crashStackURL {
+        var pfd: Int32 = -1
+        pub.path.withCString { p in
+            pfd = Darwin.open(p, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        }
+        if pfd >= 0 {
+            let mark = "=== \(Date()) · \(onMain ? "主线程" : "后台线程") · 最后一步 \(nvCrashLastStep) ===\n"
+            mark.withCString { _ = Darwin.write(pfd, $0, Darwin.strlen($0)) }
+            var f2 = [UnsafeMutableRawPointer?](repeating: nil, count: 48)
+            let n2 = backtrace(&f2, 48)
+            if n2 > 0 { backtrace_symbols_fd(&f2, n2, pfd) }
+            Darwin.close(pfd)
+        }
+    }
 }

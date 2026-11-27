@@ -312,24 +312,22 @@ final class XxxClub: ObservableObject {
         // 用 `XxxClub.shared` 而不是 `self`：BootGate 的回调永远排到主队列下一拍，
         // 那时单例已经建好，不会在 init 里回调到自己身上。
         //
-        // 4.336/386：安全模式下这一段整段跳过。
-        // 以前这里没看 safeMode —— 熔断说好「只画界面」，结果片墙照样建卡、
-        // 照样逐条对官网，该崩还是崩，用户永远进不来、永远导不出日志。
-        if !BootGate.shared.safeMode {
-            BootGate.shared.afterFirstFrame {
-                Task { @MainActor in
-                    // 4.336/386：先让壳换成真界面（那一帧比片墙建卡重要），
-                    // 再回来建卡。抢在一起就是「界面先卡一下再出来」。
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard !BootGate.shared.safeMode else { return }
-                    NVTrace.step("片墙·首帧后建卡")
-                    XxxClub.shared.rebuildCards()
-                    NVTrace.step("片墙·本地对齐")
-                    XxxClub.shared.refreshLocalDone()
-                    NVTrace.step("片墙·总账核对")
-                    XxxClub.shared.applyVixenGroupCatalog()
-                    NVTrace.step("")
-                }
+        // 4.339/389：**安全模式也照常排队**（BootGate 会把它扣住不放）。
+        // 388 的做法是安全模式直接跳过这一段，结果用户点「进正常界面」之后
+        // 主界面挂上了、片墙却永远不建卡 —— 看着就是「进去了，但什么都没有」。
+        // 现在扣的是「放行」这一步，不是「排队」这一步。
+        BootGate.shared.afterFirstFrame {
+            Task { @MainActor in
+                // 先让真界面那一帧提交出去，再回来建卡（抢在一起就是「界面先卡一下」）
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !BootGate.shared.safeMode else { return }
+                NVTrace.step("片墙·首帧后建卡")
+                XxxClub.shared.rebuildCards()
+                NVTrace.step("片墙·本地对齐")
+                XxxClub.shared.refreshLocalDone()
+                NVTrace.step("片墙·总账核对")
+                XxxClub.shared.applyVixenGroupCatalog()
+                NVTrace.step("")
             }
         }
         NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条 · 建卡等首帧")

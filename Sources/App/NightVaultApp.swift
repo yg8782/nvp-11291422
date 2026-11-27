@@ -11,6 +11,9 @@ struct NightVaultApp: App {
     /// 从「文件」App 或别的 App 点「用夜匣打开」进来的那部片。
     /// 有它就直接弹播放页，走 libmpv 内核。
     @State private var openedLocal: VideoItem?
+    /// 4.339/389：安全模式那颗「直接进正常界面」按钮按过了。
+    /// 只在本进程里有效；真崩了下一次还是回安全首屏。
+    @State private var enterNormal = false
     /// 外部文件的安全作用域：拿到之后整个 App 生命周期都别收回，
     /// 不然播到一半文件就读不到了（尤其是「文件」里那份在 iCloud 上的）。
     @State private var externalScope: URL?
@@ -92,10 +95,21 @@ struct NightVaultApp: App {
                 // 引进了一个更糟的问题：壳换真界面这一步在真机上没发生，
                 // 画面就永久停在「正在打开…」。宁可让第一帧轻一点，也不留这层翻不动的壳。
                 ZStack {
-                if security.unlocked {
-                    RootView()
-                } else {
+                // 4.339/389：**安全模式先过一道极简首屏，不再直接画主界面。**
+                //
+                // 388 真机上是一点就退，而这一轮之前「安全模式」还是照画 RootView ——
+                // 那一棵树上有十几个单例（片墙 / 磁力库 / 周更 / 115 / 封面）在属性里就建好了，
+                // 熔断说好「一个数据源都不碰」，其实一个都没少。崩在哪个单例的构造里，
+                // 用户就永远进不来、永远拿不到日志。
+                //
+                // 现在：安全模式只画这个屏（它只碰 BootGate 和 NVTrace 两个静态量），
+                // 进得去、看得到上次停在哪一行、能把日志复制出来；要进正常界面自己点。
+                if !security.unlocked {
                     LockScreenView()
+                } else if BootGate.shared.safeMode && !enterNormal {
+                    SafeBootScreen(enterNormal: $enterNormal)
+                } else {
+                    RootView()
                 }
 
                 // 切后台 / 录屏时盖住，任务切换器和录屏里都看不到内容
@@ -105,7 +119,10 @@ struct NightVaultApp: App {
                 }
 
                 // 115 静默自动登录：看不见的内嵌页，登录态缺了自己补
-                Cloud115AutoLoginHost()
+                // 4.339/389：安全模式不挂 —— 它是 WKWebView，启动期最不该碰的就是它。
+                if !BootGate.shared.safeMode || enterNormal {
+                    Cloud115AutoLoginHost()
+                }
 
                 // 上一轮没走到首帧（死在启动路上）：这一轮走安全模式，顶部说清楚
                 if BootGate.shared.safeMode {
@@ -287,6 +304,120 @@ struct NightVaultApp: App {
             return
         }
         openedLocal = item
+    }
+}
+
+/// 4.339/389：**安全模式的极简首屏**。
+///
+/// 它故意什么单例都不碰（只读 BootGate 的一个静态量 + 一个文本文件），
+/// 目的只有一个：上一轮崩了，这一轮无论如何要能进得来、能看到上次停在哪、
+/// 能把日志弄出去。要进正常界面，自己点那颗按钮。
+struct SafeBootScreen: View {
+    @Binding var enterNormal: Bool
+    @State private var copied = false
+    @State private var tail = ""
+    @State private var crashLine = ""
+
+    private var versionText: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) / \(b)"
+    }
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("夜匣 · 安全启动")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundColor(Theme.gold)
+                    Text("上一轮没走完，这一轮只画界面：片单、片墙、115、封面一个都没加载。\n所以它一定能开 —— 也所以它里面是空的。")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim)
+
+                    Text("版本 \(versionText)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.text)
+
+                    if !crashLine.isEmpty {
+                        Text("上一轮停在：\n\(crashLine)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Theme.gold.opacity(0.9))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
+                            .textSelection(.enabled)
+                    }
+
+                    Text("日志就在这儿，不用等 App 打开：\n「文件」App → 我的 iPad → 夜匣 → 夜匣-启动留痕.txt\n崩溃栈在同目录的「夜匣-崩溃栈.txt」。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.dim)
+
+                    if !tail.isEmpty {
+                        Text(tail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(Theme.dim)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.04)))
+                            .textSelection(.enabled)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = fullLog()
+                            copied = true
+                        } label: {
+                            Text(copied ? "已复制" : "复制日志")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(Theme.gold))
+                        }
+
+                        Button {
+                            // 先告诉熔断「这次按正常来」，再把主界面挂上去。
+                            // 崩了的话下一次启动照样回这个屏 —— 不会连累到进不来。
+                            BootGate.shared.leaveSafeMode()
+                            enterNormal = true
+                        } label: {
+                            Text("直接进正常界面")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Theme.gold)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .overlay(Capsule().stroke(Theme.gold.opacity(0.6), lineWidth: 1))
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(24)
+            }
+        }
+        .task { reload() }
+    }
+
+    private func reload() {
+        guard let u = NVTrace.bootTraceURL,
+              let text = try? String(contentsOf: u, encoding: .utf8) else { return }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        // 上一轮那几个「crash」「最后一步」单独挑出来摆在顶上，不用用户自己翻
+        crashLine = lines.last { $0.contains("crash-signal") || $0.contains("crash-exception") }
+            .map(String.init) ?? ""
+        tail = lines.suffix(26).joined(separator: "\n")
+    }
+
+    private func fullLog() -> String {
+        var out = "夜匣 安全启动日志 · \(versionText)\n\n"
+        if let u = NVTrace.bootTraceURL, let t = try? String(contentsOf: u, encoding: .utf8) {
+            out += t
+        }
+        if let u = NVTrace.crashStackURL, let t = try? String(contentsOf: u, encoding: .utf8) {
+            out += "\n\n=== 崩溃栈 ===\n" + t
+        }
+        return out
     }
 }
 
