@@ -1792,6 +1792,9 @@ final class Cloud115: @unchecked Sendable {
         // 这一页先试清单，清单不行就换这条，两条都由内核自己去取
         // （内核是浏览器的网络栈，115 的网关认它；App 自己的请求它回 403 空包）。
         let alt = altSrc.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 这一页先拿哪条起播：有原档直链就先用原档（同一个 115 文件的直链，
+        // 浏览器这条栈能取，起画面也快）；没有才用转码清单。
+        let primKind = alt.isEmpty ? "清单" : "原档"
         let altJS = alt
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -1829,7 +1832,7 @@ final class Cloud115: @unchecked Sendable {
         <!-- 这里故意不写 controls：iOS 上它会在画面底部拉出系统自己那条控件条，
              跟我们叠在上面的那条进度条是两层，拖起来点不准。控件全部由 App 那一条接管。 -->
         <video id="v" playsinline webkit-playsinline autoplay preload="auto"
-               src="\(src)"></video>
+               src="\(alt.isEmpty ? src : alt)"></video>
         <div id="sub"></div>
         <div id="suboff">字幕：无</div>
         <div id="tip">\(tipHTML)</div>
@@ -1861,8 +1864,12 @@ final class Cloud115: @unchecked Sendable {
           // 115 的边缘节点 / 风控偶发掐断一次：先别急着判死，加个时间戳绕缓存重拉一次，
           // 常常这一次就通了。真不通才往上汇报，交给下一级。
           var SRC = "\(src)", ALT = "\(altJS)", tries = 0, altTried = false;
+          // 这一页先拿哪条起播：有原档直链就先用原档。
+          // 转码清单要等 115 那边转完码，4K 新片常常是 403 空包；
+          // 原档是同一个文件的直链，浏览器这条栈能取，起来就是原画、还快。
+          var PRIM = "\(primKind)";
           // 现在这条地址是「转码清单」还是「原档 MP4」：诊断面板要能说清是哪条在放
-          var srcKind = '清单';
+          var srcKind = PRIM;
           window.__nvSrcKind = srcKind;
           // 这一页自己也能去 115 要一条原档地址。
           //
@@ -1927,6 +1934,14 @@ final class Cloud115: @unchecked Sendable {
           }
           // 换地址的顺序：115 的转码清单 -> 115 的原档 MP4（页内取到的优先）-> 清单带时间戳再拉一次。
           function retry(){
+            // 主用原档：先退到 115 的转码清单，再带时间戳重拉一次
+            if (PRIM === '原档') {
+              if (!altTried) { altTried = true; playSrc(SRC, '清单'); return true; }
+              if (tries >= 1) { return false; }
+              tries++;
+              playSrc(SRC + (SRC.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now(), '清单');
+              return true;
+            }
             if (!altTried && (ORIGIN || ALT)) { altTried = true; playSrc(ORIGIN || ALT, '原档'); return true; }
             if (tries >= 1) { return false; }
             tries++;

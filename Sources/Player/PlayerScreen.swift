@@ -1590,32 +1590,6 @@ struct PlayerScreen: View {
     /// 欧美区自动重取直链的次数：只在自动兜底时累加，防止网络反复抽时无限重取；
     /// 用户自己点「重新取 115 直链」会清零。
     @State private var westRefillCount = 0
-    /// 欧美区：这一部已经去色花堂问过同片中字版没有（一部只问一趟，别来回翻站）
-    @State private var shtFor = ""
-    /// 已经成功换成色花堂那条中字流了：换了之后就别再让 115 那几条路把它顶掉
-    @State private var shtApplied = false
-    /// 色花堂这一趟的结论（一句话），诊断面板里直接看
-    @State private var shtNote = ""
-    /// 本片在网盘里那个文件的真名。比对就是拿它去的，诊断面板里也列出来
-    @State private var shtFileName = ""
-    /// 内容比对正在跑（一部只跑一趟）
-    @State private var shtBusy = false
-    /// 比对出来的那一条（按钮要拿它去切）
-    @State private var shtOfferBest: SehuaContentMatch.Candidate?
-    @State private var shtOfferLink: SehuaPlaySource.Link?
-    @State private var shtOfferLeads: [String] = []
-    /// 顶部条这一行写什么 / 给哪颗按钮（switch / copy / revert / 空）
-    @State private var shtBarText = ""
-    @State private var shtBarKind = ""
-    /// 切到色花堂之前那条流，随时能切回来
-    @State private var shtRevertKind: FallbackKind = .none
-    @State private var shtRevertURL: URL?
-    @State private var shtRevertHeaders: String?
-    @State private var shtRevertPick: CloudLibrary.Node?
-    @State private var shtCanRevert = false
-    /// 原版片长：切过去之后用它核对「接上的是不是同一部」
-    @State private var shtExpectDuration: Double = 0
-
     // 断流自愈：播着不动就自己换一条新流，从当前位置接着播
     @State private var sessionID = 0
     @State private var resumeAt: Double = 0
@@ -1738,22 +1712,12 @@ struct PlayerScreen: View {
         if item.label.contains("欧美") { return true }
         return item.tags.contains { $0.contains("欧美") }
     }
-    /// 要不要去色花堂比同一部的中字版：欧美区都算；另外站上那批「纯英文名的 115 条目」
-    /// 也算——知名女优 / MELISSA / MILFY 那几类封面没落在 /eu/ 下、标签只有女优名，
-    /// 但片子本身就是欧美片。日系那批标题带假名汉字，不掺和。
-    private var compareZone: Bool {
-        if westZone { return true }
-        guard item.source == "115" else { return false }
-        if !item.studio.isEmpty { return true }
-        let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !SehuaContentMatch.containsCJK(t) else { return false }
-        return t.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).count >= 2
-    }
-
     /// 欧美区不走外部片源：直链优先（本机内核硬解），原生这条路被 115 网关按住时
     /// 改由「115 内核播」放同一部（见 westKernelPlay）。missav、全网欧美站、
     /// 色花堂换流一律不参与——那才是真的换源。
-    private var westDirectOnly: Bool { westZone }
+    /// 115 网盘里的片（欧美区 / 日本区 / 破解区 / 4K 区）一律直链优先：
+    /// 不进 115 网页播放器、不去 missav、不落全网抓源。这条是用户定的唯一口径。
+    private var westDirectOnly: Bool { directFirstZone }
 
     /// 播不动时还有救的路子（115 也能清缓存重取一条新流）。
     /// 「播不出来」这件事不分哪种源：站上直链、内嵌页、外站源一样会失效，
@@ -1810,11 +1774,11 @@ struct PlayerScreen: View {
                 flash("115 原档 · 已切到网盘源")
                 return
             }
-            // 直链没给（风控 / 还没转码）：直接交给 115 自己的播放器，
-            // 走 App 里那份登录，常常照样能看
-            if engine.probeReachable == false || chainKind == .none {
-                web115Pick = node.id
-                if open115WebPlayer("115 直链没给，改用 115 播放器播") { return }
+            // 直链没给（风控 / 签名过期）：就地清缓存重取一条，不再塞网页播
+            // ——115 的片只走直链这一条路，网页播那套在 iOS 16 上常常是一张黑页。
+            if let url = try? await cloudStream(pickcode: node.id, skipCache: true) {
+                applyChain(.cloud, url: url, pick: node)
+                flash("115 原档直链 · 重取到了")
             }
             return
         }
@@ -1825,17 +1789,13 @@ struct PlayerScreen: View {
         guard let pick = await findIn115Online() else { return }
         pending115Pick = pick
         flash("115 里搜到了这部，用 115 播放器开…")
-        // 已经转好码的直接开网页播（最稳），没转码才回头试直链
-        if await Cloud115.shared.hasPlayableHLS(pickcode: pick),
-           open115WebPlayer("115 里搜到这部，用 115 播放器播") {
-            return
-        }
+        // 115 的片只走原档直链：搜到了就直接取流，取不到就摆原因，不开网页播
         if let url = try? await cloudStream(pickcode: pick, skipCache: true) {
             applyChain(.cloud, url: url, pick: findIn115())
             flash("改走 115 原档直链，接着播")
             return
         }
-        _ = open115WebPlayer("115 里搜到这部，用 115 播放器播")
+        liveError = "115 里搜到这部了，但直链这次没取到。点下面「重新取 115 直链」再试一次。"
     }
 
     /// 扫过的库里没对上这部时，直接去 115 搜一次：没扫库、刚下完的新片也能落到浏览器播
@@ -2511,7 +2471,14 @@ struct PlayerScreen: View {
 
     /// 115 片库里的条目。欧美区一律算进来：它们本来就在 115 上，
     /// 走的就是「取 115 直链」这条路。
-    private var isCloudItem: Bool { (item.source == "115" || westZone) && playURL == nil }
+    /// 115 区出来的条目：一律按网盘文件处理，**不看它身上带没带地址**。
+    /// 以前这里挂了个 `playURL == nil`，片单里只要残留一条旧地址，
+    /// 这一部就绕开 115 直链、拿那条早过期的地址直接播，屏幕上就是黑屏——
+    /// 「115 里的片都放不出来」十次有八次是这么来的。
+    private var isCloudItem: Bool {
+        if item.source == "115" { return true }
+        return westZone && playURL == nil
+    }
 
     /// 现在喂给内核的这条，是不是 115 网盘直链。
     /// 起播那条直链是 resolveCloud 直接塞进 cloudURL 的，chainKind 还是 .none，
@@ -3496,7 +3463,7 @@ struct PlayerScreen: View {
         AnyView(EmptyStateView(icon: "exclamationmark.triangle",
                        title: "这部没有可播的源",
                        detail: liveError ?? (westDirectOnly
-                            ? "欧美区只走 115 直链，正在取这条片的直链…"
+                            ? "这部在 115 网盘里：只走 115 直链，正在取这条片的地址…"
                             : "站上没给它配直链，正在自动按 115 → missav → 全网 找。"),
                        secondaryTitle: fallbackActionTitle,
                        secondaryAction: { fallbackActionTap() })
@@ -3720,7 +3687,6 @@ struct PlayerScreen: View {
         if showAudioPanel { parts.append(AnyView(audioPanel)) }
         // 画质面板：115 给了几档就列几档，另加一条原档
         if showQualityPanel { parts.append(AnyView(qualityPanel)) }
-        if !shtBarText.isEmpty, !showSubPanel { parts.append(sehuaPanelBar()) }
         return AnyView(NVLayerStack(layers: parts).frame(maxWidth: .infinity, maxHeight: .infinity))
     }
 
@@ -3944,7 +3910,7 @@ struct PlayerScreen: View {
                 // 欧美区起播：先在 115 里对出真实文件（pickcode），直链优先。
                 // 直链没接住就清缓存重取一条新签名；原生这条路被 115 网关整条按住
                 // （403 空包）时，改由「115 内核播」放同一部——换的是谁发请求，不是片源。
-                // 不落全网欧美站；同片中字版另走内容比对那条旁路（见 startSehuaContentCompare）。
+                // 不落全网欧美站、也不去外站翻同片中字版：115 的片只走 115 直链这一条。
                 westDirectRetried = false
                 westWebTried = false
                 westRefillCount = 0
@@ -3957,61 +3923,23 @@ struct PlayerScreen: View {
                     await resolveCloud()
                     NVTrace.mark("west-cloud-done", cloudURL == nil ? "没取到直链" : "直链到手")
                 }
-                // 115 直链照旧先上（主路不动）。同时在后台去色花堂比一遍同一部：
-                // 比中了、日期和厂牌都对得上，就换成那份现成的中字版播。
-                // 11-24：这一路以前跟取流同一秒起跑，两条网络流 + 两次全库比对挤在起播
-                // 那一帧上；现在错开 1.2 秒，先让主路把直链取回来。
-                // 334：留痕证明死点是「播放页建出来之后 2～3 秒」——正好压在这条比对上，
-                // 再往后让开，省内存档让得更远。
-                let sehuaDelay: Double = PlayGuard.slim ? 4.6 : 2.6
-                DispatchQueue.main.asyncAfter(deadline: .now() + sehuaDelay) {
-                    Task { @MainActor in
-                        NVTrace.mark("sehua-start", "起播后 \(Int(sehuaDelay))s 才去比对")
-                        await startSehuaContentCompare()
-                    }
-                }
                 scheduleHide()
                 startWatchdog()
                 loadRemoteSubtitleIfNeeded()
                 scheduleFirstFrameCheck()
                 return
             }
-            // 纯英文名的 115 条目（知名女优 / MELISSA / MILFY 那几类）就是欧美片，
-            // 一样在后台比一遍同片中字版：比中了换，比不中当没发生，这条播放路不动。
-            if compareZone {
-                let d: Double = PlayGuard.slim ? 4.6 : 2.6
-                DispatchQueue.main.asyncAfter(deadline: .now() + d) {
-                    Task { @MainActor in
-                        NVTrace.mark("sehua-start", "起播后 \(Int(d))s 才去比对")
-                        await startSehuaContentCompare()
-                    }
-                }
-            }
-            // 115 库（日本区 / 破解区 / 4K 区这些非欧美条目）：按你的要求交给
-            // 115 自己的网页播放器播（浏览器播方式）。它接不住（还没转码 / 分片断 /
-            // 二十秒没画面）会自动回 115 原档直链，直链也不通才往下兜。
-            // 设置里「115 库里的片：用 115 浏览器播」关掉就还按直链 + 内核硬解优先。
-            if item.source == "115", !westZone, CloudLibrary.preferWeb115, !show115Web,
-               !item.id.isEmpty {
-                let pick = item.id
-                pending115Pick = pick
-                Task { @MainActor in
-                    // 115 的网页播放器只认它自己转好码的那份清单：刚离线完的 4K 原档
-                    // 常常还没转码，开进去就是一整张黑页干等二十秒。
-                    // 先问一句「这边转好码没有」，有清单才走浏览器播，没有直接上直链。
-                    let hlsOK = await Cloud115.shared.hasPlayableHLS(pickcode: pick)
-                    if hlsOK, open115WebPlayer("115 库里的片，用 115 浏览器播") {
-                        scheduleHide()
-                        startWatchdog()
-                        loadRemoteSubtitleIfNeeded()
-                        scheduleFirstFrameCheck()
-                        return
-                    }
-                    // 没转码 / 这一页开不起来：直接用 115 原档直链 + 内核硬解
-                    await resolveCloud()
-                    scheduleHide()
-                    startWatchdog()
-                }
+            // 115 网盘里的片（日本区 / 破解区 / 4K 区 / 欧美区，一条规矩）：
+            // 只走 115 原档直链，本机内核硬解。不进 115 网页播放器、不去外站找同一部、
+            // 不换别的源——那些路一半时间是黑页，反而把能播的拖没了。
+            // 这条不通就给失败卡（带可复制诊断），按诊断再修，不在起播时乱试。
+            if isCloudItem, !show115Web {
+                pending115Pick = item.id
+                Task { @MainActor in await resolveCloud() }
+                scheduleHide()
+                startWatchdog()
+                loadRemoteSubtitleIfNeeded()
+                scheduleFirstFrameCheck()
                 return
             }
             // 这部是免登录通道进来的（片单里已经填了公开源直链）：把索引那条挂上，
@@ -4065,10 +3993,6 @@ struct PlayerScreen: View {
             // 这里补亮一次，让人看到「进度有了」再按设置淡掉。
             guard d > 1, !controlsVisible, !show115Web else { return }
             showMiniBar()
-        }
-        .onChange(of: engine.state.duration) { d in
-            // 换成色花堂那条之后核对一次片长：对不上就是比错了片，自动退回
-            checkSehuaDuration(d)
         }
         .onChange(of: engine.state.duration) { d in
             // 时长读到了 = 内核这边视口算好了，这时再落一次字幕位置最稳
@@ -4296,15 +4220,6 @@ struct PlayerScreen: View {
         }
         if chainKind != .none {
             lines.append("播放来源：\(chainKind.badge)\(chainNote.isEmpty ? "" : "（" + chainNote + "）")")
-        }
-        if compareZone {
-            let note = shtNote.isEmpty ? SehuaPlaySource.lastNote : shtNote
-            lines.append("色花堂同片中字版：\(note.isEmpty ? "还没比" : note)")
-            if !shtFileName.isEmpty { lines.append("本片文件名：\(shtFileName)") }
-            if shtApplied { lines.append("色花堂：正在用它播（\(chainURL?.host ?? "—")）") }
-            if let b = shtOfferBest {
-                lines.append("比对依据：\(b.basis.isEmpty ? "—" : b.basis.joined(separator: "、"))（置信度 \(b.confidence)%）")
-            }
         }
         if item.source == "wumaweb" {
             if let u = embedResolved {
@@ -4567,8 +4482,6 @@ struct PlayerScreen: View {
     /// 面板里重新匹配一次（force = 忽略已挂的那条）
     @MainActor
     private func autoSubtitle(force: Bool = false) async {
-        // 中字版正在播：自动链别动字幕（force = 用户自己点的那次，照做）
-        if shtApplied, !force { return }
         // 上一次匹配卡住不动（网络半路断了）时，别让按钮看着像没反应：
         // 超过 70 秒就当它废了，直接重新来一次（一轮匹配本身 70 秒必收）
         if subBusy, let at = subBusyAt, Date().timeIntervalSince(at) < 70 { return }
@@ -5569,6 +5482,10 @@ struct PlayerScreen: View {
     /// 探针说流是通的 → 那问题在内核，换一种解码/渲染再试，最多三档
     private func scheduleFirstFrameCheck(delay: TimeInterval = 13) {
         frameCheck?.cancel()
+        // 115 的片（原生取流被 115 网关按住）：别按十三秒等满。
+        // 八秒没画面就交给浏览器内核播同一份文件，少让人对着黑屏干等。
+        var wait = delay
+        if wait >= 13, directFirstZone || isCloudItem { wait = 8 }
         let work = DispatchWorkItem {
             // 现在是网页播（115 自己的播放器 / missav）：画面在内嵌页里，原生内核本来就是 0 帧，
             // 这时候换解码、换源只会把正在放的页面踢掉
@@ -5608,7 +5525,7 @@ struct PlayerScreen: View {
             }
         }
         frameCheck = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     /// 十几秒没画面、探针又不通 / 解码全试完 → 这条原源真废了，直接换源。
@@ -6871,10 +6788,6 @@ struct PlayerScreen: View {
     /// 站上生成过中文的用站上的，没有就按番号去 JAV 字幕站 + 通用库找，
     /// 拿片库自带时长核时间轴，达标才挂。找不到就老实说没找到。
     private func loadRemoteSubtitleIfNeeded() {
-        // 已经切到色花堂那份中字版了：中文字是压进画面的（硬字幕），
-        // 内核看不到字幕轨，这一条链还会再挂一份中文上来——两层叠在画面上，
-        // 谁也不好看。所以这里直接收工；你手动点「重新自动匹配」照样能挂。
-        if shtApplied { return }
         // 本机的候选字幕先算一次，后面几处都要用（算一次就够，别来回翻目录）
         let localCand = SubtitleStore.cachedCandidates(for: item).first
         // 本地片没番号：网上也帮不上忙，只看本机这条 .srt 够不够用。
@@ -8213,7 +8126,8 @@ struct PlayerScreen: View {
             await runMissAVOnlyChain(force: force)
             return
         }
-        // 欧美区：只走 115 直链，兜底链整个不参与。
+        // 115 网盘里的片（欧美区 / 日本区 / 破解区 / 4K 区）：只走 115 直链，
+        // 兜底链整个不参与——不去 missav、不落全网抓源、不进 115 网页播。
         // 走到这儿说明直链那边有问题，就地重取一条；重取不到就把原因摆出来。
         if westDirectOnly {
             chainDone = false
@@ -8611,240 +8525,6 @@ struct PlayerScreen: View {
         scheduleFirstFrameCheck()
         startWatchdog()
         flash("已接上 · \(h.site) · \(h.res)")
-    }
-
-    // MARK: - 色花堂同片中字版（内容比对）
-
-    /// 欧美片起播后，在后台拿本片的厂牌 / 日期 / 演员 / 片名去色花堂比一遍：
-    /// 只认同一部、而且带中字的帖子。比中了：
-    ///   日期 + 厂牌都对上 → 自动切过去（片长还会事后核对一次）；
-    ///   只对上厂牌 / 片名 → 顶上出一条，给一颗「切过去看」的按钮，由你点。
-    /// 没比中就当没发生过：115 那条直链继续播，一个字都不改。
-    @MainActor
-    private func startSehuaContentCompare() async {
-        guard compareZone, SehuaPlaySource.enabled, !shtBusy, !shtApplied else { return }
-        guard shtFor != item.id else { return }
-        shtBusy = true
-        shtFor = item.id
-        defer { shtBusy = false }
-
-        // 比对只认「本片那个文件自己叫什么」。站上的片名是加工过的（有的小写、
-        // 有的抹了画质组名、有的拼成中文），拿它去搜十有八九对不上号。
-        shtNote = "色花堂：先看这部片子本身叫什么…"
-        let realName = await CloudRealName.resolve(item: item)
-        shtFileName = realName
-        let fp = SehuaContentMatch.fingerprint(item: item,
-                                               runtimeDuration: engine.state.duration,
-                                               fileName: realName)
-        guard fp.searchable else {
-            shtNote = "色花堂：文件名「\(fp.fileName)」里认不出厂牌、日期、演员，没去比，不乱切"
-            return
-        }
-        shtNote = "色花堂：按文件名「\(fp.fileName)」比同一部…"
-        stage("色花堂 · 按文件名比对同片中字版…", keep: 0)
-
-        let r = await SehuaPlaySource.matchContent(fp: fp, budget: 34)
-        // 结论后面挂上「是按哪个文件名比的」——用户一眼能看出比的是不是这部本身
-        let byName = "比对用文件名「\(fp.fileName)」"
-        shtNote = r.note.isEmpty ? byName : r.note + " · " + byName
-        guard let best = r.best else {
-            if !r.blocked.isEmpty {
-                shtNote += " ｜ " + r.blocked.prefix(2).joined(separator: "；")
-            }
-            return
-        }
-
-        if let link = r.link {
-            shtOfferBest = best
-            shtOfferLink = link
-            shtOfferLeads = []
-            // 色花堂的标题里会写档位（720P / 1080P 这种）。手上这部片名写的是 4K/1080，
-            // 中字版标题却是 720 —— 自动换过去等于自己把画质往下砍，绝不这么干：
-            // 摆一条提示让人自己决定，他不点就还是原来的画质。
-            let claimRank = QualityRank.claim(item.title + " " + item.code)
-            let linkRank = QualityRank.claim(link.title + " " + link.page)
-            let wouldDrop = claimRank >= 3 && linkRank > 0 && linkRank < claimRank
-            if best.high, SehuaPlaySource.autoSwitch, !wouldDrop {
-                switchToSehuaContent(link: link, best: best)
-            } else if wouldDrop {
-                shtBarText = "找到同片中字版 · \(best.confidence)%（那条是 \(QualityRank.label(linkRank))，画质更低，没自动换；要中字点这里）"
-                shtBarKind = "switch"
-                scheduleShtBarHide(after: 20)
-            } else {
-                shtBarText = "找到同片中字版 · \(best.confidence)%（\(best.basis.joined(separator: "、")))"
-                shtBarKind = "switch"
-                scheduleShtBarHide(after: 20)
-            }
-        } else if !r.leads.isEmpty {
-            shtOfferBest = best
-            shtOfferLink = nil
-            shtOfferLeads = r.leads
-            shtBarText = "同片中字版只有磁力 · 复制去 115 离线"
-            shtBarKind = "copy"
-            scheduleShtBarHide(after: 20)
-        }
-    }
-
-    /// 换成色花堂那一条。位置、解码、看护全按换流那套走，进度接着刚才的。
-    @MainActor
-    private func switchToSehuaContent(link: SehuaPlaySource.Link, best: SehuaContentMatch.Candidate) {
-        guard !shtApplied else { return }
-        // 记住原来那条，随时能切回去（原来没有额外流时也能退回 115 直链）
-        shtRevertKind = chainKind
-        shtRevertURL = chainURL
-        shtRevertHeaders = chainWebHeaders
-        shtRevertPick = chainPick
-        shtCanRevert = true
-        shtExpectDuration = engine.state.duration > 1 ? engine.state.duration : Double(item.duration)
-
-        shtApplied = true
-        // 115 那两条路到此收工：已经换成中字版了，别再让它们把它顶掉
-        show115Web = false
-        web115Failed = true
-        westWebTried = true
-        let headers = MPVHeader.join([
-            MPVHeader.field("User-Agent", FreeWestSource.playUA),
-            MPVHeader.field("Referer", link.page)
-        ])
-        applyChain(.west, url: link.url, pick: nil, headers: headers)
-        FallbackMemo.remove(item.code)
-        flash("已切同片中字版 · \(best.confidence)%")
-        shtBarText = "正在播同片中字版 · \(best.confidence)%（\(best.basis.joined(separator: "、")))"
-        shtBarKind = "revert"
-        scheduleShtBarHide(after: 14)
-    }
-
-    /// 切回原来那条（用户点的，或者片长核对没过自动退回）
-    @MainActor
-    private func revertSehuaContent(auto: Bool = false) {
-        guard shtApplied else { return }
-        shtApplied = false
-        shtExpectDuration = 0
-        let now = engine.state.time
-        if shtCanRevert, shtRevertURL != nil || shtRevertKind != .none {
-            chainKind = shtRevertKind
-            chainPick = shtRevertPick
-            chainWebHeaders = shtRevertHeaders
-            chainURL = shtRevertURL
-            engine.state.failed = nil
-            engine.streamIsFresh = true
-            engine.forcePlay = true
-            if now > 1 { resumeAt = now; lastPos = now }
-            sessionID += 1
-            scheduleFirstFrameCheck()
-            startWatchdog()
-            flash(auto ? "这条跟本片对不上，已退回原版" : "已切回原版")
-        } else {
-            // 原来就是 115 直链那条：清掉换流状态，让 115 重新取一条
-            chainURL = nil
-            chainKind = .cloud
-            chainWebHeaders = nil
-            if now > 1 { resumeAt = now }
-            Task { @MainActor in await resolveCloud() }
-            flash(auto ? "这条跟本片对不上，已退回 115 直链" : "已切回 115 直链")
-        }
-        shtBarKind = ""
-        shtBarText = ""
-    }
-
-    /// 切过去之后核对片长：差太多说明比错了（同厂牌另一场戏），自动退回。
-    /// 这是最后一道保险——比错一部片，用户是不会去查是哪一步错了的。
-    @MainActor
-    private func checkSehuaDuration(_ d: Double) {
-        guard shtApplied, shtExpectDuration > 300, d > 300 else { return }
-        let expect = shtExpectDuration
-        let diff = abs(d - expect)
-        guard diff > max(150, expect * 0.05) else { return }
-        shtNote = String(format: "色花堂：接上的那条时长对不上（本片 %.0f 分 / 它 %.0f 分），已退回原版",
-                         expect / 60, d / 60)
-        revertSehuaContent(auto: true)
-    }
-
-    @MainActor
-    private func scheduleShtBarHide(after seconds: Double) {
-        let mark = shtBarText
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
-            guard self.shtBarText == mark else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.shtBarKind = ""
-                self.shtBarText = ""
-            }
-        }
-    }
-
-    private var sehuaBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: shtBarKind == "revert" ? "captions.bubble.fill" : "arrow.triangle.2.circlepath")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(Theme.gold)
-            Text(shtBarText)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 6)
-            if shtBarKind == "switch", let link = shtOfferLink {
-                Button {
-                    switchToSehuaContent(link: link, best: shtOfferBest ?? SehuaContentMatch.Candidate())
-                } label: {
-                    Text("切过去看")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Theme.gold))
-                }
-                .buttonStyle(.plain)
-            } else if shtBarKind == "copy", let m = shtOfferLeads.first {
-                Button {
-                    UIPasteboard.general.string = m
-                    flash("磁力已复制，去 115 离线好就能播")
-                    shtBarKind = ""
-                    shtBarText = ""
-                } label: {
-                    Text("复制磁力")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Theme.gold))
-                }
-                .buttonStyle(.plain)
-            } else if shtBarKind == "revert" {
-                Button {
-                    revertSehuaContent()
-                } label: {
-                    Text("切回原版")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(Theme.gold)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Capsule().stroke(Theme.gold.opacity(0.7), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    shtBarKind = ""
-                    shtBarText = ""
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(Theme.dim)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.black.opacity(0.72))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Theme.gold.opacity(0.45), lineWidth: 1)
-                )
-        )
     }
 
     /// 换上兜底那条流：清掉失败态、接着刚才的进度、重新起自检和断流看护

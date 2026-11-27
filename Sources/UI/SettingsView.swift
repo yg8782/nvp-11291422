@@ -275,110 +275,6 @@ struct SettingsView: View {
                             }
                         }
 
-                        section("色花堂 · 欧美片中字版") {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("主路不变：所有欧美片都从 115 取原档直链，交给本机内核硬解。这一条是并行的旁路——起播后在后台拿这部片的厂牌、发行日期、演员、片名（优先用视频文件本身的名字）跟色花堂的帖子逐项比，只认同一部、而且带中字的；比中了就把那份现成的真人译制中字版切过来播，进度接着走。比不中就当没发生过，115 那条照常播。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(Theme.dim.opacity(0.75))
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                TextField("https://sehuatang.net", text: $shtHost)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 14, design: .monospaced))
-                                    .foregroundColor(Theme.text)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled(true)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 11)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.07)))
-                                    .onSubmit {
-                                        SehuaSite.host = shtHost
-                                        shtHost = SehuaSite.host
-                                    }
-
-                                TextField("版块地址（可留空，自动找欧美版）", text: $shtBoard)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 14, design: .monospaced))
-                                    .foregroundColor(Theme.text)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled(true)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 11)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.07)))
-                                    .onSubmit {
-                                        SehuaSite.board = shtBoard
-                                        shtBoard = SehuaSite.board
-                                    }
-
-                                HStack(spacing: 10) {
-                                    Button {
-                                        SehuaSite.host = shtHost
-                                        shtHost = SehuaSite.host
-                                        SehuaSite.board = shtBoard
-                                        shtBoard = SehuaSite.board
-                                        shtSaved = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                            shtSaved = false
-                                        }
-                                    } label: {
-                                        Text("保存地址")
-                                            .font(.system(size: 14, weight: .bold))
-                                            .foregroundColor(.black)
-                                            .padding(.horizontal, 16)
-                                            .padding(.vertical, 9)
-                                            .background(Capsule().fill(Theme.gold))
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    if shtSaved {
-                                        Text("已保存")
-                                            .font(.system(size: 13))
-                                            .foregroundColor(Theme.gold)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-
-                                Text("这站的站内搜索只给登录用户用，客户端里没有登录入口了。搜索翻不到时，抓取层会退到「版块地址」那一格指的版块逐页翻。域名换了改最上面那格。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(Theme.dim.opacity(0.75))
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                Divider().background(Color.white.opacity(0.08))
-
-                                Toggle(isOn: Binding(
-                                    get: { SehuaPlaySource.enabled },
-                                    set: { SehuaPlaySource.enabled = $0 }
-                                )) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("欧美片：去色花堂比对同片中字版")
-                                            .font(.system(size: 14))
-                                            .foregroundColor(Theme.text)
-                                        Text("默认开。比对是按内容来的，不是按片名猜：厂牌、发行日期、演员、场景名逐项对，两边都说得清却对不上就直接判死（比如日期不同、演员是另一个人），宁可没找到也不拿错片。站里同厂牌一次能搜出几百条帖子，光看片名很容易把另一场戏当成这部。")
-                                            .font(.system(size: 11.5))
-                                            .foregroundColor(Theme.dim.opacity(0.75))
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                                .tint(Theme.gold)
-
-                                Toggle(isOn: Binding(
-                                    get: { SehuaPlaySource.autoSwitch },
-                                    set: { SehuaPlaySource.autoSwitch = $0 }
-                                )) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("比对上了就自动切过去")
-                                            .font(.system(size: 14))
-                                            .foregroundColor(Theme.text)
-                                        Text("默认开。只有「日期 + 厂牌」两样都对上、置信度够高的才自动切；只对上厂牌或片名的，播放页顶上会出一条，给一颗「切过去看」的按钮，由你点。切过去之后还会再核一次片长，跟本片差太多就自动退回原版——比错一部片，比没字幕糟糕得多。切的当时和之后都能点「切回原版」。")
-                                            .font(.system(size: 11.5))
-                                            .foregroundColor(Theme.dim.opacity(0.75))
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                                .tint(Theme.gold)
-                            }
-                        }
-
                         // 卡卡字幕组这类「按季发电报附件」的字幕库：
                         // 一次把 115 里的字幕目录同步进本机，之后每部片开播自动挂
                         KakaLibraryCard()
@@ -826,23 +722,6 @@ struct SettingsView: View {
                             }
                             .tint(Theme.gold)
 
-                            Toggle(isOn: Binding(
-                                get: { CloudLibrary.preferWeb115 },
-                                set: { v in
-                                    CloudLibrary.preferWeb115 = v
-                                    store.refreshCloud()
-                                }
-                            )) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("115 库里的片：用 115 浏览器播（网页方式）")
-                                        .font(.system(size: 14))
-                                        .foregroundColor(Theme.text)
-                                    Text("默认开。点开就交给 115 自己的网页播放器，播不出来的片会自动回 115 原档直链接着播。关掉的话改成直链 + 内核硬解优先。")
-                                        .font(.system(size: 11.5))
-                                        .foregroundColor(Theme.dim.opacity(0.75))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
                             .tint(Theme.gold)
 
                             Toggle(isOn: Binding(

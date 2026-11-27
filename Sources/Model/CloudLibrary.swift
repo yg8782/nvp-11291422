@@ -818,19 +818,6 @@ final class CloudLibrary {
         set { UserDefaults.standard.set(newValue, forKey: preferCNKey) }
     }
 
-    /// 「115 库里的片：用 115 浏览器播（网页方式）」。
-    /// 开着（默认）点开就交给 115 自己的网页播放器；它接不住会自动回 115 原档直链，
-    /// 关掉就还按直链 + 内核硬解优先。
-    private static let web115Key = "nv.115.webPlay"
-
-    static var preferWeb115: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: web115Key) == nil { return true }
-            return UserDefaults.standard.bool(forKey: web115Key)
-        }
-        set { UserDefaults.standard.set(newValue, forKey: web115Key) }
-    }
-
     /// 「起播画质不够就自动往上爬一档」。
     ///
     /// 115 给一部片的不止一个地址：原档一条，转码档好几条。取流那一步是按
