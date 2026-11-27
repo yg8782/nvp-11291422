@@ -2026,6 +2026,24 @@ final class XxxClub: ObservableObject {
         ingest(r.items)
         Self.feedAt = Date().timeIntervalSince1970
 
+        // 设备送回来的增量。服务器那份索引停在「机房还能抓动」的那天，
+        // 新片全靠手机/iPad 用本机网络抓完送回中转站 —— 这里把它并进片墙，
+        // 换设备、重装、别的口子打开，看到的都是同一批新片。
+        let delta = await XxxClubIngest.recent()
+        if !delta.isEmpty {
+            let list = delta
+            await Task.detached(priority: .utility) {
+                for it in list {
+                    _ = MagnetParse.date(it.title)
+                    _ = MagnetParse.studioLeading(it.title)
+                }
+            }.value
+            ingest(delta)
+            feedNote = r.note + " · 设备补了 \(delta.count) 条"
+        }
+        // 上回没送出去的（在车上/网差的时候抓的），这会儿顺手补送
+        Task { _ = await XxxClubIngest.retryPending() }
+
         // 服务器那份索引停在几天前（这个站给机房 IP 回 502，服务器抓不到新帖）：
         // 用户点「更新片单」是想看今天的新片，光拉这份旧的等于没更新。
         // 这里顺手用本机网络补一趟 —— 只有 force（用户亲手点的）才做，自动刷新不打扰。
@@ -2124,6 +2142,11 @@ final class XxxClub: ObservableObject {
         diag = []
         let added = merge(hits)
         save()
+
+        // 这一趟抓到的东西送回中转站：别的设备、以后重装的、手机上跑的那套，
+        // 拿到的都是同一批新片（服务器那边抓不动这站，只能靠设备送）。
+        let batch = hits
+        Task { _ = await XxxClubIngest.push(batch) }
 
         // 站上「这批最新的片名日期」：片名里带日期（Tushy 26 11 24 …）认得出，
         // 认不出就空着，不瞎猜。有这个数就能一眼分清「站上真没新片」和「App 没去取」。
