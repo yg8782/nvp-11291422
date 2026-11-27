@@ -766,14 +766,14 @@ final class HLSRelay: @unchecked Sendable {
                   let c = s.active else { break }
             let idx = s.activeIndex
             guard let urlString = await lineEntryURL(sid: sid, index: idx, path: path),
-                  let abs = URL(string: urlString) else {
+                  let upURL = URL(string: urlString) else {
                 // 这条上游这一层取不出来：换下一条，位置不变
                 lastCode = 502
                 if attempt + 1 < total,
                    NVPlayLine.shared.failover(id: sid, from: idx, why: "这一层取不到") != nil { continue }
                 break
             }
-            let (code, data, mime, _) = await lineFetch(abs, headers: c.headers, range: range)
+            let (code, data, mime, _) = await lineFetch(upURL, headers: c.headers, range: range)
             if code == 200 || code == 206 {
                 markUpstreamOK()
                 // 分片这一段先对一下切片数：换过上游就靠它防止「播到别处去」
@@ -796,8 +796,8 @@ final class HLSRelay: @unchecked Sendable {
                 }
                 if data.range(of: Data("#EXTM3U".utf8)) != nil, data.count < 900_000 {
                     let text = String(decoding: data, as: UTF8.self)
-                    lineStore(sid, idx, path, HLSRelay.lineItems(text: text, base: abs))
-                    let out = rewriteLine(text: text, base: abs, port: port, sid: sid, path: path)
+                    lineStore(sid, idx, path, HLSRelay.lineItems(text: text, base: upURL))
+                    let out = rewriteLine(text: text, base: upURL, port: port, sid: sid, path: path)
                     reply(conn, status: 200, type: "application/vnd.apple.mpegurl",
                           body: Data(out.utf8), headOnly: headOnly, range: nil)
                 } else {
