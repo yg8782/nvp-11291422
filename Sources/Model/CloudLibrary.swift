@@ -1195,6 +1195,10 @@ final class CloudLibrary {
         // 分区部数和网盘对不上时，靠这两个数分清是「没扫到」还是「被并掉了」。
         var kakaListedFiles = 0
         var scannedKaka = false
+        // 合集那一格的自查（同上）：目录里列到多少条视频、这一轮目录预算有没有用完
+        var packListedFiles = 0
+        var scannedPack = false
+        var packShort = false
         // 这一轮在网盘里**真看到**的 pickcode（对账就靠它）。
         // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
         var seenIDs = Set<String>()
@@ -1331,6 +1335,11 @@ final class CloudLibrary {
                 // 「LTX与LADA无码破解合集」这类目录：同样整块镜像成一格，
                 // 里面新丢进去的片扫一次就自己进那一区，不用等站上片单
                 let packFolder = CloudLibrary.isLtxLadaPack(t.name)
+                if packFolder {
+                    scannedPack = true
+                    packListedFiles += files.count
+                    packShort = walkShort
+                }
                 // 「历年欧美TVB 4K 中文合集」那个文件夹：整块归到它自己那一格
                 let eutvbPackFolder = CloudLibrary.isEutvbPack(t.name)
                 for (file, folderName) in files {
