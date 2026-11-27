@@ -84,7 +84,7 @@ final class NVPlayLine {
 
     // MARK: - 开关
 
-    private static let enabledKey = "nv.playline.enabled.v2"
+    private static let enabledKey = "nv.playline.enabled.v3"
 
     /// 整条专线没接住（所有上游都取不到清单）。播放页收到就把地址换回原路，
     /// 别让内核攥着一条死地址一直黑。
@@ -95,6 +95,11 @@ final class NVPlayLine {
     /// 4.343 那一版默认开，结果真机上一片黑：整条专线没接住时内核只认
     /// 127.0.0.1 这一条死地址，播放页又不会自己重算，就成了「所有片都没画面」。
     /// 现在改成默认走原来那套（各走各的，能看），想在设置里试再打开。
+    ///
+    /// 4.348/398：键名从 v2 换成 v3。v2 时代用户只要点开过一次这个开关，值就一直落盘；
+    /// 之后再怎么升级，他都还是「专线开着」——表现就是升级装完、所有片照样全黑，
+    /// 用户只会说「你根本没修」。换键等于让所有人先回到默认关（安全那条路），
+    /// 真想要专线的人再自己打开。
     static var enabled: Bool {
         get {
             let d = UserDefaults.standard
