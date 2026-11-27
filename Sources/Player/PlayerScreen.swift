@@ -9032,13 +9032,13 @@ struct AVPlayerSurface: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
         var player: AVPlayer?
         var timer: Timer?
         var onResult: (String) -> Void = { _ in }
         var reported = false
 
-        @objc func tick() {
+        func tick() {
             guard !reported, let p = player, let it = p.currentItem else { return }
             if let e = it.error ?? p.error {
                 reported = true
@@ -9083,8 +9083,9 @@ struct AVPlayerSurface: UIViewRepresentable {
         }
         p.play()
 
-        let t = Timer.scheduledTimer(timeInterval: 1.0, target: context.coordinator,
-                                     selector: #selector(Coordinator.tick), userInfo: nil, repeats: true)
+        let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak coord = context.coordinator] _ in
+            coord?.tick()
+        }
         context.coordinator.timer = t
         return v
     }
