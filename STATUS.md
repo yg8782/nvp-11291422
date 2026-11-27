@@ -2006,3 +2006,65 @@ crash-signal 5 · 最后一步 boot-gate-flush
 ### 自检补强
 - 普通启动那一步加硬断言：只要留痕里出现 `crash-signal` / `crash-exception` 就 FAILED。
   （388 就是漏了这条，才让「装上就崩」的包照常发出去。）
+
+# NightVault · 4.341.0 / 391（2026-11-27 晚 · 五个问题）
+
+## 1. 每个区看片都要扫码（最痛）
+两处真 bug：
+1. `Cloud115.saveCookie()` / 扫码页 `finish()` 存完 cookie 就结束了，**没人把
+   `Cloud115AutoLogin.sessionSuspect` 撤掉**。于是刚扫完、取流也通了，下一部片
+   播放页仍然按「登录失效」处理，又弹扫码 → 用户看到「看一个片扫一次」。
+2. `ensure()` 开头是 `if isLoggedIn, !sessionSuspect` —— 一旦被判失效，
+   这个标记**永远不会再复核**（只有 20s/90s/5min 三轮 recovery 有机会）。
+   三轮一过，界面永远认为失效。
+修法：
+- 新增 `markLoginRestored()`：清 suspect / needsUser / retryStep / recoveryGeneration，
+  并 markVerified。`saveCookie` 里统一收口（扫码 / 网页 / 密码三条路都算），
+  扫码页也显式调一次。
+- `ensure()` 去掉 `!sessionSuspect` 短路：本机有登录态就真问 115 一次；
+  `.ok` 时一并清 needsUser / retryStep + markVerified。
+
+## 2. XXXClub 8 大系列新片不更新
+根因不是客户端过滤，是**服务器那份索引停在 11-24**：
+`xxxclub.to` 对机房 IP 直接 502，对无头浏览器给 Cloudflare 挑战页（实测 403
+`Just a moment...`），服务器端抓不到详情页。索引 11-24 里 Milfy 最新就是 11-18，
+跟用户看到的一模一样。
+修法（客户端自己补）：
+- `refreshFromDevice` 手动点击时走 **8 个系列各搜一页**（`/torrents/search/4/<系列>`），
+  每页给 3 条详情配额（`MagnetCrawler.browse` 新增 `perPath` 参数，
+  以前第一页会把详情配额吃光，后面七家一条都进不来）。
+- 「更新片单」现在先拉索引，**发现索引最新日期 < 今天就自动接着跑本机抓**
+  （feedNote 写明「服务器索引停在 X，正在用本机网络补最新」）。
+- 详情预算 27 条 / 150 秒。
+
+## 3. 「站上还没资源」误报
+`officialOnWall` 靠 records 里的 `vg` / `series+date` 判定。老索引没有这两个字段
+（4324 条里只有 1635 条带 vg），于是站上明明已经搬来的片，顶上那排还写「站上还没资源」。
+修法：`computeOfficialNewScenes` 的 have 集合里，对「没有 series/vg 且认出是 8 大厂」的
+记录，用 `VixenGroupCatalog.match(title:)` 补一次（按官网总账核片名/演员/日期）。
+
+## 4. 封面：欧美TVB 中文合集不显示 / LTDA 大小不一
+- 合集区（115 来源）的封面是从视频里截的一帧，**不是** FANZA「封面+封底」拼图。
+  但 `jacketFace` 对这些区也开着，16:9 的截帧被当成横拼图**裁掉左半边**，
+  出来就是歪的、跟别的卡对不上。现在 `item.source == "115"` 一律不裁右半。
+- 截帧时间点：以前 `min(40s, 15%)`，正好是片头 logo/黑场 → 截出一片黑（看着像没封面）。
+  现在 `max(75s, 20%)`、上限 300s；短视频取 45%。
+- 截帧失败冷却 10 分钟 → 2 分钟（115 登录态刚恢复时不用再等十分钟）。
+- 封面链本身依赖 115 登录态（截帧要直链），所以第 1 条修好是前提。
+
+## 5. 磁力库「点了更新还是 11.26」
+不是客户端缓存：服务器那份 `nv-magnets.json` 最后生成时间就是 11-26 18:06。
+本次已重跑 `magnet-vault/update.sh`：抓列表 → 新帖 12 条 → 详情 → 合并
+（2037 条）→ 补图 24 张 → 生成 → 上传。线上现在 `latest day = 2026-11-27`。
+
+## 自检
+- `check.swift.py`：117 文件 · 语法 0 · 扩展存储属性 0 · 缺 shared 0
+- 云端模拟器（simcheck，run 45972520652）：success
+  · 启动 12 秒跑完 · 主线程卡顿 0 次 · 14 个专区全切完
+  · `crash-signal` 0 条（含 plain 启动）
+- 包内核对：4.341.0 / 391 · 最低系统 16.0 · 37MB
+
+## 仍未解决（诚实）
+片墙**服务器索引**只能停在 11-24：站对机房 IP / 无头浏览器双向封。
+新片只能靠客户端在用户网络上抓（本次已做成点一次按钮就抓 8 家）。
+要恢复「服务器每天更新」，得有一台能过 Cloudflare 挑战的住宅出口。
