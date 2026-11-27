@@ -377,14 +377,36 @@ final class XxxClub: ObservableObject {
             for i in out.indices {
                 let r = out[i]
                 if let s = r.series, !s.isEmpty, let id = r.vg, !id.isEmpty {
-                    guard let scene = VixenGroupCatalog.shared.scene(id: id) else { continue }
-                    if !scene.date.isEmpty, out[i].date != scene.date {
-                        out[i].date = scene.date; changed = true
+                    // 以前这里是 `guard let scene = scene(id:) else { continue }`：
+                    // 总账换了一版、这条 id 在新区总账里已经不存在（或者本来就串进来的），
+                    // 它就带着旧的 series 一直挂在片区里 —— 用户说的「不对的没过滤」。
+                    // 现在：认不出来的按片名重认一次，重认还认不出就把系列身份撤掉，
+                    // 只留在「所有厂商」里，不进八个系列。
+                    if let scene = VixenGroupCatalog.shared.scene(id: id) {
+                        if !scene.date.isEmpty, out[i].date != scene.date {
+                            out[i].date = scene.date; changed = true
+                        }
+                        let card = scene.cover.isEmpty ? scene.displayCover : scene.cover
+                        if !card.isEmpty, out[i].cover != card {
+                            if out[i].sitePoster == nil { out[i].sitePoster = out[i].cover }
+                            out[i].cover = card; changed = true
+                        }
+                        continue
                     }
-                    if !scene.displayCover.isEmpty, out[i].cover != scene.displayCover {
-                        if out[i].sitePoster == nil { out[i].sitePoster = out[i].cover }
-                        out[i].cover = scene.displayCover; changed = true
+                    if let again = VixenGroupCatalog.shared.match(title: r.title), again.series == s {
+                        out[i].vg = again.id
+                        out[i].vgTitle = again.title
+                        if !again.date.isEmpty { out[i].date = again.date }
+                        let card = again.cover.isEmpty ? again.displayCover : again.cover
+                        if !card.isEmpty { out[i].cover = card }
+                        changed = true
+                        continue
                     }
+                    // 对不上：撤掉系列身份（记录本身不删，115 已下好的照样能播）
+                    out[i].series = nil
+                    out[i].vg = nil
+                    out[i].vgTitle = nil
+                    changed = true
                     continue
                 }
                 guard let scene = VixenGroupCatalog.shared.match(title: r.title) else { continue }
@@ -392,7 +414,8 @@ final class XxxClub: ObservableObject {
                 out[i].vg = scene.id
                 out[i].vgTitle = scene.title
                 if out[i].sitePoster == nil { out[i].sitePoster = out[i].cover }
-                if !scene.displayCover.isEmpty { out[i].cover = scene.displayCover }
+                let card = scene.cover.isEmpty ? scene.displayCover : scene.cover
+                if !card.isEmpty { out[i].cover = card }
                 if !scene.date.isEmpty { out[i].date = scene.date }
                 changed = true
             }
@@ -2638,8 +2661,14 @@ final class XxxClub: ObservableObject {
         // 「8 系列最新的那片到哪天」——这一区到底有没有新片，看这一个日期最直接。
         // 以前只有「索引 N 部」，用户看不出「是站上没新片」还是「App 没更新」。
         var tail = " · 可播 \(doneCount) 部 · 离线中 \(pendingCount) 部"
+        // 官网哪天、墙上哪天，分开写。
+        // 以前这里只写「8 系列最新」，取的是**片墙索引**里最新那一条的日期，
+        // 于是官网天天更新、顶栏永远停在 11-24，看着就像客户端根本没连官网。
+        if !VixenGroupCatalog.shared.newestReleasedDay.isEmpty {
+            tail += " · 官网最新 \(VixenGroupCatalog.shared.newestReleasedDay)"
+        }
         if !eightSeriesNewestDay.isEmpty {
-            tail += " · 8 系列最新 \(eightSeriesNewestDay)"
+            tail += " · 墙上到 \(eightSeriesNewestDay)"
             if recentEightCount > 0 { tail += "（近三天 \(recentEightCount) 部）" }
         }
         if !feedNote.isEmpty { return feedNote + tail }

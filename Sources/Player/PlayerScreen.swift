@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
+import AVFoundation
 
 /// 一部片手上的一条可播档位（画质面板里一行一条）。
 ///
@@ -1523,6 +1524,10 @@ struct PlayerScreen: View {
     @State private var forbiddenStreak = 0
     @State private var usedLocalList = false
     @State private var showWebFallback = false
+    /// libmpv 一条画面都不出的时候，改用系统播放器放同一部（完全独立的一条链）
+    @State private var showAVFallback = false
+    /// 系统播放器那边回报的一句话（出画面 / 报错原因）
+    @State private var avFallbackNote = ""
     /// 交给 missav 网站接管时用的页面：115 里没有这部，或者手上没存它的片源页，
     /// 就按番号现摸一条，存这儿
     @State private var missavWebURLOverride = ""
@@ -3347,6 +3352,22 @@ struct PlayerScreen: View {
             // 表现就是「点了/划了没反应、下方的进度条怎么都出不来」。
             .allowsHitTesting(false)
         parts.append(AnyView(surface))
+
+        // libmpv 一直不出画面时叠上来这一层：系统播放器放同一条地址。
+        // 放在 mpv 画面层上面（mpv 是黑的，不挡事），也不接触摸。
+        if showAVFallback, let u = resolvedURL, !u.isFileURL {
+            parts.append(AnyView(
+                AVPlayerSurface(url: u,
+                                headers: liveHeaders,
+                                startAt: resumeAt > 1 ? resumeAt
+                                    : (store.record(for: item)?.position ?? 0)) { note in
+                    avFallbackNote = note
+                    NVTrace.mark("av-fallback", note)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            ))
+        }
 
         // 335：手势层这一步以后建（见 .onAppear 里的 ui-l1）。
         // 它是这一页里最重的一块：双击、单击、上下滑、左右滑、边缘返回全挂在一起，
@@ -7246,7 +7267,7 @@ struct PlayerScreen: View {
             // 下面「进度不走」那套只有在 duration 读得到的时候才动；而一条流压根
             // 没解出帧时 duration 一直是 0，直接被 return 掉 —— 屏幕就一直是黑的，
             // 谁也没管过。这里改成：画幅一直是 0 也照样数秒，数到就自救。
-            if s.failed == nil, !s.ended, s.videoWidth == 0, !s.paused {
+            if s.failed == nil, !s.ended, s.videoWidth == 0, !s.paused, !showAVFallback {
                 blackTicks += 1
             } else {
                 if s.videoWidth > 0 { blackRescued = false }
@@ -7330,6 +7351,15 @@ struct PlayerScreen: View {
         if engine.state.videoWidth > 0 { return }
         KernelSettings.noteBlackScreen()
         if blackRescued {
+            // 第二轮还黑：libmpv 这条路已经试过换解码/换渲染/换源了。
+            // 直接叠一层系统播放器放同一条地址 —— 它跟 libmpv 不共享任何代码，
+            // 能出画面就说明片源没问题；还黑就说明这条流本机取不到。
+            if !showAVFallback {
+                showAVFallback = true
+                NVTrace.mark("av-fallback", "二十秒没画面，叠系统播放器")
+                flash("画面一直没出来，换系统播放器试一次", hold: 5)
+                return
+            }
             if !showDiagPanel { flash("画面一直没出来，诊断摊开了，换一条路试试", hold: 5) }
             showDiagPanel = true
             return
@@ -8977,4 +9007,92 @@ struct PlayerScreen: View {
 extension Notification.Name {
     /// 播放页那颗 ‹ 点了以后，让主屏把详情页那张卡收掉 —— 一次就回主页。
     static let nvBackToHome = Notification.Name("nv.backToHome")
+}
+
+// MARK: - 系统播放器兜底（AVPlayer）
+
+/// libmpv 那条链一条画面都不出的时候，拿它放同一部片。
+///
+/// 为什么值得单开一条路：libmpv 在这台机器上是「MoltenVK 渲染 + 自己的解码器」，
+/// 一旦这条链不出帧，屏幕就是全黑，而且没有任何错误可看。
+/// AVPlayer 走的是 iOS 系统自己的硬解和渲染，跟 libmpv 完全不共享代码 ——
+/// 它要是能出画面，就说明片源没问题，问题在 libmpv 那一层；
+/// 它要也黑，就说明这条流本机根本取不到，跟解码无关。
+///
+/// 只做「能看见画面」这一件事：不能拖进度、不能挂外挂字幕 ——
+/// 它是兜底，不是替代品。
+struct AVPlayerSurface: UIViewRepresentable {
+    let url: URL
+    let headers: String?
+    let startAt: Double
+    var onResult: (String) -> Void = { _ in }
+
+    final class PlayerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    final class Coordinator {
+        var player: AVPlayer?
+        var timer: Timer?
+        var onResult: (String) -> Void = { _ in }
+        var reported = false
+
+        @objc func tick() {
+            guard !reported, let p = player, let it = p.currentItem else { return }
+            if let e = it.error ?? p.error {
+                reported = true
+                onResult("系统播放器报错：\((e as NSError).localizedDescription)")
+                return
+            }
+            let s = it.presentationSize
+            if s.width > 1, s.height > 1 {
+                reported = true
+                onResult("系统播放器出画面 \(Int(s.width))×\(Int(s.height))")
+            }
+        }
+
+        func stop() {
+            timer?.invalidate()
+            timer = nil
+            player?.pause()
+            player = nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> PlayerView {
+        let v = PlayerView()
+        v.backgroundColor = .black
+        v.playerLayer.videoGravity = .resizeAspect
+
+        var opts: [String: Any] = [:]
+        let h = MPVPlayerController.headerFields(from: headers)
+        if !h.isEmpty { opts["AVURLAssetHTTPHeaderFieldsKey"] = h }
+        let asset = AVURLAsset(url: url, options: opts)
+        let item = AVPlayerItem(asset: asset)
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
+        v.playerLayer.player = p
+
+        context.coordinator.player = p
+        context.coordinator.onResult = onResult
+        if startAt > 1 {
+            p.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+        }
+        p.play()
+
+        let t = Timer.scheduledTimer(timeInterval: 1.0, target: context.coordinator,
+                                     selector: #selector(Coordinator.tick), userInfo: nil, repeats: true)
+        context.coordinator.timer = t
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: PlayerView, coordinator: Coordinator) {
+        coordinator.stop()
+        uiView.playerLayer.player = nil
+    }
 }

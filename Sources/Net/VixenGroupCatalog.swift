@@ -51,6 +51,10 @@ struct VGScene: Decodable {
     /// 官网横版原图的规格（1256 × 704）。卡片框、详情页都按这个比例摆，
     /// 这样官网那张图整张铺进去、一个像素都不裁。
     static let wideAspect: CGFloat = 1256.0 / 704.0
+
+    /// 官网**竖版**主图的规格（640 × 724）。欧美那张卡片本来就是竖的，
+    /// 拿竖版原图直接铺，不裁不变形。
+    static let portraitAspect: CGFloat = 640.0 / 724.0
 }
 
 final class VixenGroupCatalog {
@@ -77,6 +81,12 @@ final class VixenGroupCatalog {
     private(set) var ready = false
     private(set) var sceneCount = 0
     private(set) var updated = ""
+    /// 官网**已经发布**的最新一场的日期（yyyy-MM-dd，美国时间口径）。
+    ///
+    /// 这一项是给顶栏用的：以前顶栏显示的是「片墙索引里 8 系列最新到哪天」，
+    /// 索引天生滞后一两天，用户看到的就是「官网天天更新，客户端永远停在 11-24」。
+    /// 现在官网日期和墙上日期分开写，一眼能看出是「站上还没搬」还是「客户端没更新」。
+    private(set) var newestReleasedDay = ""
     /// 这份数据打哪来：「内置」/「联网更新」
     private(set) var source = ""
 
@@ -241,6 +251,14 @@ final class VixenGroupCatalog {
         self.updated = updated
         self.source = source
         ready = !list.isEmpty
+        // 最新「已经发出来」的那一天。预排的（还没到日期）不算 —— 官网会提前几天
+        // 把下一场挂上去，拿它当「最新」就等于天天显示明天。
+        let today = Self.usTodayString()
+        var newest = ""
+        for e in list where !e.scene.date.isEmpty && e.scene.date <= today {
+            if e.scene.date > newest { newest = e.scene.date }
+        }
+        newestReleasedDay = newest
         lock.unlock()
     }
 
@@ -321,21 +339,28 @@ final class VixenGroupCatalog {
                         .filter { $0.count > 2 })
         let day = MagnetParse.date(raw)
 
-        //  ① 先在发行日期附近找（±3 天；时区、上传时间差一两天是常事）
+        //  ① 先在发行日期附近找（±1 天）
+        //
+        // 以前是 ±3 天、门槛 4 分：只要片名里碰上一个常见人名就能挂到隔壁那场上去。
+        // 用户点出来的正是这个 ——「这个站上挂着 Milfy 的片，跟 Vixen 官网那个 Milfy
+        // 系列根本不是一回事」（网上另有一家也叫 Milfy 的厂商）。
+        // 现在收紧到 ±1 天，而且要真撞到片名里的词（或者两个演员名）才算。
         if !day.isEmpty, let d = Self.day(day) {
             var cands: [Entry] = []
-            for k in -3...3 {
+            for k in -1...1 {
                 guard let dd = Calendar(identifier: .gregorian)
                     .date(byAdding: .day, value: k, to: d) else { continue }
                 cands += index[series + "|" + Self.stamp(dd)] ?? []
             }
-            if let best = Self.best(cands, nt: nt, tt: tt, day: day), best.0 >= 4 {
+            if let best = Self.best(cands, nt: nt, tt: tt, day: day),
+               best.0 >= 6, best.1 >= 1 || best.0 >= 10 {
                 return best.1.scene
             }
         }
 
         //  ② 日期对不上（站上写的日期和官网差得远、或者片子重命名过）：
-        //     退回整个系列里找，但必须撞到官网写的演员名，而且只能有一个最像的。
+        //     退回整个系列里找，但必须撞到官网写的演员名，而且只能有一个明显最像的。
+        //     这一步是「宁可少一部，也别串系列」的最后一道，门槛比第①步更高。
         // 先按词倒排把候选缩下来：只扫「跟这条片至少撞上一个词」的场次。
         // 一个都撞不上就没必要打分（打出来也全是 0 分 / 只有日期分）。
         var seen = Set<Int>()
@@ -359,7 +384,9 @@ final class VixenGroupCatalog {
         scored.sort { $0.0 > $1.0 }
         guard let top = scored.first else { return nil }
         let second = scored.count > 1 ? scored[1].0 : -1
-        if top.0 >= 5, top.1 >= 1, top.0 > second {
+        // 门槛 8 分 + 至少撞上两个片名词（或 10 分以上，等于两个演员名都对上），
+        // 而且要领先第二名 3 分以上 —— 两条都不满足就宁可判「官网上没有这一场」。
+        if top.0 >= 8, top.1 >= 2 || top.0 >= 10, top.0 >= second + 3 {
             return top.2.scene
         }
         return nil

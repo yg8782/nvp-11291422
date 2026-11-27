@@ -72,7 +72,7 @@ enum CoverMirror {
     /// 缓存一段时间 —— 图后来传上去了，客户端还在拿那份缓存下来的 HTML，
     /// 表现为「图明明在站上，片子里就是不显示」。换一个版本号就是换一套缓存键，
     /// 旧的那批脏缓存直接绕开。镜像内容整批换过一次就抬一次这个号。
-    static let mirrorRev = "20261126b"
+    static let mirrorRev = "20261127a"
 
     /// 镜像上那张图的名字（和服务器上搬过去的那份一一对应）
     static func fileName(for original: URL) -> String {
@@ -99,7 +99,12 @@ enum CoverMirror {
         let name = fileName(for: original)
         var prefix = comps.path.hasSuffix("/") ? comps.path : comps.path + "/"
         // 只给 Vixen 那批出小图；DMM 的 800×538 本身就不大，没必要再切一档
-        if thumb && isVixen { prefix += "t/" }
+        // 只给**横版**那张出小图：镜像那边 `t/` 目录里存的是官网列表页自己用的
+        // 628×352（横版）。竖版 640×724 在 `t/` 里没有对应文件，取了会拿到
+        // 单页站兜底的 HTML（1KB 一坨），解码失败 → 卡片空白。
+        // 用户报的「有的封面永远不显示」，一部分就是这里取错了档。
+        let isLandscape = original.absoluteString.contains("mainLandscape")
+        if thumb && isVixen && isLandscape { prefix += "t/" }
         comps.path = prefix + name
         comps.query = "v=" + mirrorRev
         return comps.url

@@ -1384,6 +1384,17 @@ final class AppStore: ObservableObject {
         // 只认官网核过的场景，没核过的不硬凑 —— 凑一张别片的图比没图更糟。
         // 用官网那张**横版**原图（1256×704）：用户要的就是「封面跟官网一致、规格也一致」。
         // 老总账没有 wide 字段时 displayCover 自动退回竖版，不会整条没图。
+        // 八个系列：封面用官网那张**竖版**主图（640×724）。
+        // 为什么不是横版 1256×704：卡片是竖框（欧美区、片墙都是竖卡），
+        // 官网竖版图跟卡框同一个比例（0.884），整张铺进去、不裁不变形；
+        // 以前这里取横版，竖框里塞横图，要么上下砍掉大半、要么缩成中间一小块 ——
+        // 用户说的「封面歪 / 大小不一 / 显示错误」就是这条。
+        // 横版那张仍原样留着：官网新片那一排、详情页大图用它（VGScene.displayCover）。
+        if let scene = item.vixenScene, !scene.cover.isEmpty,
+           !packCoverBlocked.contains(item.id),
+           Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.cover) {
+            return u
+        }
         if let scene = item.vixenScene, !scene.displayCover.isEmpty,
            !packCoverBlocked.contains(item.id),
            Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.displayCover) {

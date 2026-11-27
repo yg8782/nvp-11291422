@@ -1180,7 +1180,14 @@ struct RootView: View {
             // 铺满就把上下砍掉大半（歪），整张显示就缩成中间一小块（大小不一）——
             // 用户说的就是这两条。现在一屏全按图片自己的 2:3 走，张张铺满、一样大；
             // 官网那张横版 backdrop 仍原样存着，留给详情页看。
-            let zoneAspect: CGFloat? = japanWideZone ? CoverStore.officialPosterAspect : nil
+            // 卡框比例：日系那几格按 FANZA 正面 147:200；
+            // 欧美那几格按官网竖版主图 640×724（0.884）——
+            // 8 系列的卡片封面现在存的就是官网竖版原图（640×724），框按同一个比例摆，
+            // 整张铺满、不裁不变形，一屏里每张卡一样大。
+            // 以前这里不传（走 2:3），官网竖图 0.884 塞进 0.667 的框，左右各砍掉一截。
+            let zoneAspect: CGFloat? = japanWideZone
+                ? CoverStore.officialPosterAspect
+                : (euZone ? VGScene.portraitAspect : nil)
             // 列宽也回到统一那一档：横版宽列宽配竖版海报，卡片会被拉得又扁又大。
             let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))
@@ -1597,9 +1604,17 @@ struct VideoCard: View {
             // 跟框一模一样，铺满就是整张显示。以前这里还会因为「这条标过官网横图」
             // 走 `.fit`，竖图在竖框里留出上下黑边 —— 一屏里就那一张矮一截。
             if zoneJacketCrop { return false }
-            if let s = item.vixenScene, !s.displayCover.isEmpty { return true }
-            if CoverStore.shared.hasOfficialWideCover(for: item) { return true }
-            return false
+            // 只有「这一格的框就是按这张图的比例摆的」才整张显示。
+            //
+            // 以前只要是官图就走 `.fit`：官网竖图 0.884 塞进 2:3 的框，整张缩成
+            // 中间一小块、四周全是黑边，一屏里别的卡都铺满，就它缩着 ——
+            // 用户说的「封面大小不一 / 显示错误」有一半是这一条。
+            let hasOfficial = (item.vixenScene.map { !$0.cover.isEmpty || !$0.displayCover.isEmpty } ?? false)
+                || CoverStore.shared.hasOfficialWideCover(for: item)
+            guard hasOfficial else { return false }
+            let nearPortrait = abs(zoneAspect - VGScene.portraitAspect) / VGScene.portraitAspect < 0.10
+            let nearWide = abs(zoneAspect - VGScene.wideAspect) / VGScene.wideAspect < 0.10
+            return nearPortrait || nearWide
         }
         return !coverWide && fixedAspect == nil && coverRatio > 1.2
     }
