@@ -320,7 +320,8 @@ jobs:
             cp "$DATA/Documents/nv-selfcheck-progress.json" simcheck/ || true
           fi
           if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck.json" ]; then
-            cp "$DATA/Documents/nv-selfcheck.json" simcheck/            echo "===== 自检报告 ====="
+            cp "$DATA/Documents/nv-selfcheck.json" simcheck/
+            echo "===== 自检报告 ====="
             cat simcheck/nv-selfcheck.json
           else
             echo "!! 没拿到自检报告（应用没起来 / 没跑自检）"
