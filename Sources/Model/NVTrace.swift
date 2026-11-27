@@ -60,7 +60,22 @@ enum HeavyGuard {
 
     /// 启动时调一次：上一轮是「被掐/被杀」的话，这一轮先按轻量起
     /// —— 上次没走完正常退出流程，说明批活把这台机器按死过。
+    ///
+    /// 4.348/398：加一段**版本迁移**。轻量模式原来是永久落盘的，只靠用户自己点顶栏才恢复；
+    /// 而它被拉下的原因（主线程逐条匹配 14416 条记录）这一版已经修掉了。
+    /// 不迁移的话，升级上来的机器仍然一条批活都不跑 —— 片单永远停在旧日期，
+    /// 用户看到的就是「装了新版，毛病一模一样」。所以换了版本号就作废一次。
     static func settleOnLaunch() {
+        let cur = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        let seenKey = "nv.heavy.lightmode.ver"
+        let seen = UserDefaults.standard.string(forKey: seenKey) ?? ""
+        if seen != cur {
+            if lightMode {
+                lightMode = false
+                NVTrace.mark("heavy-light-reset", "版本 \(cur)：清掉上一版留下的轻量模式（卡顿根因已修，重新放开批活）")
+            }
+            UserDefaults.standard.set(cur, forKey: seenKey)
+        }
         if lightMode {
             NVTrace.mark("heavy-light-boot", "上一轮批活卡过界面，这一轮走轻量启动")
         }

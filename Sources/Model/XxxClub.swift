@@ -457,6 +457,8 @@ final class XxxClub: ObservableObject {
         "\(r.title)|\(r.cover)|\(r.quality)|\(r.date)|\(r.status)|\(r.fileID)|\(r.note)|\(r.series ?? "")|\(r.vg ?? "")|\((r.imgs ?? []).count)|\(r.deletedInCloud == true)"
     }
 
+    private var cardGen = 0
+
     private func rebuildCards() {
         // 只按日期倒序的话，一家厂牌一晚上连发几部，整屏就全是它
         // （TushyRaw 连着四张，看着像重复，其实是四部不同的片）。
@@ -466,20 +468,36 @@ final class XxxClub: ObservableObject {
         // 入参是记录数组原本的顺序（入库先后），不是日期顺序。以前漏了这一步，
         // 一部 2021 年的老片被站上今天重搬，天序就跟着它入库的位置往前插
         // —— 顶上一排看到 2021 年的片，就是这儿来的。
-        let ordered = records.compactMap { r -> (record: Record, studio: String, card: VideoItem)? in
-            // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
-            // 「全部」那一档在视图里再滤掉，跟原来一样。
-            let sig = Self.cardSig(r)
-            if let hit = cardCache[r.infohash], hit.sig == sig {
-                return (r, Self.studioBucket(r), hit.card)
+        //
+        // 4.348/398：这一段也挪后台了。它要对**全部**记录逐条 makeCard（实机 14416 条），
+        // 里面还有认厂牌/对官网总账的重活；以前整段压在主线程，和首帧、和播放器抢，
+        // 就是「点哪都不动、片子一直加载」。主线程只装结果。
+        let recs = records
+        let cache = cardCache
+        cardGen &+= 1
+        let gen = cardGen
+        DispatchQueue.global(qos: .userInitiated).async {
+            var newCache = cache
+            let ordered = recs.compactMap { r -> (record: Record, studio: String, card: VideoItem)? in
+                // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
+                // 「全部」那一档在视图里再滤掉，跟原来一样。
+                let sig = Self.cardSig(r)
+                if let hit = newCache[r.infohash], hit.sig == sig {
+                    return (r, Self.studioBucket(r), hit.card)
+                }
+                guard let c = Self.makeCard(r, hideLocal: false) else { return nil }
+                newCache[r.infohash] = (sig, c)
+                return (r, Self.studioBucket(r), c)
             }
-            guard let c = Self.makeCard(r, hideLocal: false) else { return nil }
-            cardCache[r.infohash] = (sig, c)
-            return (r, Self.studioBucket(r), c)
+            .sorted { Self.newer($0.record, $1.record) }
+            let spread = Self.spreadStudios(ordered.map { (studio: $0.studio, card: $0.card) })
+            DispatchQueue.main.async { [weak self] in
+                guard let self, gen == self.cardGen else { return }
+                self.cardCache = newCache
+                self.cards = spread
+                self.rebuildCoverIndex()
+            }
         }
-        .sorted { Self.newer($0.record, $1.record) }
-        cards = Self.spreadStudios(ordered.map { (studio: $0.studio, card: $0.card) })
-        rebuildCoverIndex()
     }
 
     // MARK: - 本地已下载（「欧美TVB」区里已经有 115 直链的）
@@ -826,67 +844,77 @@ final class XxxClub: ObservableObject {
         }
     }
 
-    /// 对齐的后半截：拿装好的索引逐条匹配，再落地刷新界面（只在主线程跑）
+    /// 对齐的后半截：逐条匹配 + 落地刷新界面。
+    ///
+    /// 4.348/398：**整段挪到后台算**。真机崩溃报告（11-26、11-27 两份）写得很清楚：
+    /// 主线程卡在 `refreshLocalDone → studioLookup → VixenGroupCatalog.match → compute`
+    /// 这条链上，5 秒 / 12 秒没回来，被系统看门狗当场杀掉。
+    /// 记录根本不是注释里写的「几百条」—— 实机上是 14416 条，逐条认厂牌、对官网总账，
+    /// A10X 上就是几秒起步。播放器起不来只会一直「加载」、封面不铺、片单刷新被掐断，
+    /// 全是它连带的。现在纯计算放后台，主线程只装结果、只做一次赋值。
     private func finishLocalDone(_ recs: [Record]) {
-        var byHash: [String: VideoItem] = [:]
-        var out: [XxxClubLocalDone] = []
-        var misses: [XxxClubMatchMiss] = []
-        NVTrace.step("本地对齐·逐条匹配")
-        for r in recs {
-            guard byHash[r.infohash] == nil else { continue }
-            if let item = Self.matchLocal(r) {
-                // 撤卡要准：能对上的全记下来（localDoneHashes 靠它把墙上的卡撤掉）
-                byHash[r.infohash] = item
-                // 顶栏那条「N 部已下载完成 · 已收进『欧美TVB』区」只数 8 大厂 4K。
-                // 那个区本来就是照这个口径收的；以前把杂牌和 1080 也数进来，
-                // 608 这个数字里一大半不是那片区的片 —— 看着就像专区里混进了别家。
-                let st = Self.studioName(r)
-                guard Self.isBigStudio(st), Self.is4K(r) else { continue }
-                out.append(XxxClubLocalDone(infohash: r.infohash,
-                                     title: r.title,
-                                     studio: st,
-                                     date: r.date.isEmpty ? item.date : r.date,
-                                     cover: r.cover.isEmpty ? item.coverPath : r.cover,
-                                     item: item))
-            } else if misses.count < 12 {
-                // 认不出来的别静默丢掉：写进诊断，片墙顶上那张卡点开能看是哪几部、差在哪。
-                misses.append(Self.diagnoseMiss(r))
+        let gen = localAlignGen
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var byHash: [String: VideoItem] = [:]
+            var out: [XxxClubLocalDone] = []
+            var misses: [XxxClubMatchMiss] = []
+            for r in recs {
+                guard byHash[r.infohash] == nil else { continue }
+                if let item = Self.matchLocal(r) {
+                    // 撤卡要准：能对上的全记下来（localDoneHashes 靠它把墙上的卡撤掉）
+                    byHash[r.infohash] = item
+                    // 顶栏那条「N 部已下载完成 · 已收进『欧美TVB』区」只数 8 大厂 4K。
+                    // 那个区本来就是照这个口径收的；以前把杂牌和 1080 也数进来，
+                    // 608 这个数字里一大半不是那片区的片 —— 看着就像专区里混进了别家。
+                    let st = Self.studioName(r)
+                    guard Self.isBigStudio(st), Self.is4K(r) else { continue }
+                    out.append(XxxClubLocalDone(infohash: r.infohash,
+                                         title: r.title,
+                                         studio: st,
+                                         date: r.date.isEmpty ? item.date : r.date,
+                                         cover: r.cover.isEmpty ? item.coverPath : r.cover,
+                                         item: item))
+                } else if misses.count < 12 {
+                    // 认不出来的别静默丢掉：写进诊断，片墙顶上那张卡点开能看是哪几部、差在哪。
+                    misses.append(Self.diagnoseMiss(r))
+                }
+            }
+            out.sort { a, b in
+                if a.date != b.date {
+                    if a.date.isEmpty { return false }
+                    if b.date.isEmpty { return true }
+                    return a.date > b.date
+                }
+                return a.title.localizedStandardCompare(b.title) == .orderedAscending
+            }
+            // 下载进度（status 之和）也算进签名：不然下到 40% 之后卡片上的
+            // 「下载中 x%」就不跟着动了。
+            var statusSum = 0
+            for r in recs { statusSum &+= r.status &+ (r.done ? 7 : 0) }
+            let cost = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, gen == self.localAlignGen else { return }
+                guard !BootGate.shared.safeMode else { return }
+                Self.localByHash = byHash
+                if matchMisses.map(\.id) != misses.map(\.id) { matchMisses = misses }
+
+                let hashes = Set(byHash.keys)
+                if localDoneHashes != hashes { localDoneHashes = hashes }
+                if localDone.count != out.count || localDone.first?.id != out.first?.id {
+                    localDone = out
+                }
+                let sig = "\(hashes.count)|\(out.count)|\(recs.count)|\(statusSum)"
+                NVTrace.step("本地对齐 \(recs.count) 条 · \(cost)ms")
+                // 什么都没变就别重建片墙：进这一区那一下会连着调两三次，
+                // 每次都把四千多条重排一遍、重算一遍厂牌轮转 —— 用户感觉就是「切进来卡半天」。
+                if sig == lastLocalSig, !cards.isEmpty { NVTrace.step(""); return }
+                lastLocalSig = sig
+                rebuildCards()
+                NVTrace.step("")
             }
         }
-        out.sort { a, b in
-            if a.date != b.date {
-                if a.date.isEmpty { return false }
-                if b.date.isEmpty { return true }
-                return a.date > b.date
-            }
-            return a.title.localizedStandardCompare(b.title) == .orderedAscending
-        }
-
-        Self.localByHash = byHash
-        if matchMisses.map(\.id) != misses.map(\.id) { matchMisses = misses }
-
-        let hashes = Set(byHash.keys)
-        if localDoneHashes != hashes { localDoneHashes = hashes }
-        if localDone.count != out.count || localDone.first?.id != out.first?.id {
-            localDone = out
-        }
-        // 什么都没变就别重建片墙：进这一区那一下会连着调两三次，
-        // 每次都把四千多条重排一遍、重算一遍厂牌轮转 —— 用户感觉就是「切进来卡半天」。
-        // 下载进度（status 之和）也算进签名：不然下到 40% 之后卡片上的
-        // 「下载中 x%」就不跟着动了。
-        var statusSum = 0
-        for r in recs { statusSum &+= r.status &+ (r.done ? 7 : 0) }
-        let sig = "\(hashes.count)|\(out.count)|\(recs.count)|\(statusSum)"
-        if sig == lastLocalSig, !cards.isEmpty { NVTrace.step(""); return }
-        lastLocalSig = sig
-        NVTrace.step("本地对齐·重建片墙")
-        // 无条件重建片墙。
-        //
-        // v308 的做法是「只有判定结果变了才重建」，判等一旦写漏一处，
-        // 就会出现「顶栏说 3 部已下载、墙上那 3 张还在」——用户看到的就是「没改变」。
-        // 这一步很便宜（几百条记录过一次），宁可白跑也不要卡住不刷新。
-        rebuildCards()
-        NVTrace.step("")
     }
 
     /// 已经下好、能直接播的那批（不看片墙上撤没撤）。
