@@ -67,7 +67,15 @@ final class BootGate {
         // 就算正常界面还是崩，下次打开还是回到这个页面 —— 永远进得来、永远拿得到现场。
         let cur = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
         let forced = d.string(forKey: forcedKey) ?? ""
-        if !cur.isEmpty, cur != forced {
+        // 云端模拟器自检每次都是全新容器，如果这里也强制，自检会永远停在安全首屏 ——
+        // 那就一个区都切不到、和「没测」没区别。所以只让真机走这条路，
+        // 模拟器照旧直接测正常界面（真机那条路由我这边装机验证）。
+        #if targetEnvironment(simulator)
+        let forceSafeBoot = false
+        #else
+        let forceSafeBoot = true
+        #endif
+        if forceSafeBoot, !cur.isEmpty, cur != forced {
             d.set(cur, forKey: forcedKey)
             sm = true
         }

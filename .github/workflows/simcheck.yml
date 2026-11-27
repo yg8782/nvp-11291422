@@ -188,6 +188,17 @@ jobs:
             echo "---- Documents 镜像（末尾 60 行）----"
             tail -60 simcheck/plain-launch-docs.txt || true
           fi
+          # 4.339/389：新增的两份「每行直写 Documents」的文件。
+          # 它们就是这次真机上要拿的东西，自检这边先确认真的写出来了。
+          for f in "夜匣-启动留痕.txt" "夜匣-崩溃栈.txt"; do
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/$f" ]; then
+              cp "$DATA/Documents/$f" "simcheck/plain-$f" || true
+              echo "---- $f（末尾 30 行）----"
+              tail -30 "$DATA/Documents/$f" || true
+            else
+              echo "（普通启动：没有 $f）"
+            fi
+          done
           # 让第二轮从干净状态起（设置里的「轻量模式」旗子会干扰对比）
           xcrun simctl terminate "$UDID" com.nightvault.player 2>/dev/null || true
           cp "$HOME/Library/Logs/DiagnosticReports"/*NightVault*.ips simcheck/ 2>/dev/null || true
@@ -274,6 +285,21 @@ jobs:
           # 先把容器里到底写了什么列出来：一个文件都没有 vs 写了但没写对，是两回事
           echo "===== Documents ====="
           ls -la "$DATA/Documents" 2>&1 | head -30 || true
+          # 4.339/389：这两份是「每行直写 Documents」的现场。
+          # 真机上用户就是靠它们拿到崩溃位置，所以自检这里必须确认它们真的存在。
+          for f in "夜匣-启动留痕.txt" "夜匣-崩溃栈.txt"; do
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/$f" ]; then
+              cp "$DATA/Documents/$f" "simcheck/$f" || true
+              echo "---- $f（末尾 40 行）----"
+              tail -40 "$DATA/Documents/$f" || true
+            else
+              echo "!! 没找到 $f"
+            fi
+          done
+          if [ ! -f "simcheck/夜匣-启动留痕.txt" ] || ! grep -q "boot-enter" "simcheck/夜匣-启动留痕.txt"; then
+            echo "FAILED: 启动留痕没落到 Documents —— 389 的核心改动没生效"
+            exit 1
+          fi
           echo "===== Caches（留痕）====="
           ls -la "$DATA/Library/Caches" 2>&1 | head -30 || true
           if [ -n "$DATA" ] && [ -f "$DATA/Library/Caches/nv-trace.log" ]; then
@@ -285,8 +311,7 @@ jobs:
             cp "$DATA/Documents/nv-selfcheck-progress.json" simcheck/ || true
           fi
           if [ -n "$DATA" ] && [ -f "$DATA/Documents/nv-selfcheck.json" ]; then
-            cp "$DATA/Documents/nv-selfcheck.json" simcheck/
-            echo "===== 自检报告 ====="
+            cp "$DATA/Documents/nv-selfcheck.json" simcheck/            echo "===== 自检报告 ====="
             cat simcheck/nv-selfcheck.json
           else
             echo "!! 没拿到自检报告（应用没起来 / 没跑自检）"
