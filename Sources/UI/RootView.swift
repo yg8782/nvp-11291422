@@ -1862,7 +1862,7 @@ struct VideoCard: View {
                 // claim 自己幂等，重复问不会重复排队。
                 guard coverURL == nil else { return }
                 // 115 的片：站上/厂商都拿不到图时，从视频里截一帧顶上（后台两张并发）
-                if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
+                if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
                 CoverStore.shared.claim(item)
             }
             .onReceive(CoverStore.shared.$rev) { g in
@@ -1956,7 +1956,7 @@ struct CardCover: View {
                            if step < chain.count - 1 { step += 1; return }
                            // 全试完还没图：115 里那批直接拿这条视频自己的画面补一帧
                            // （后台截、存本地，之后断网也有图）
-                           if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
+                           if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
                            CoverStore.shared.claim(item)
                        },
                        maxPixel: maxPixel,
@@ -1989,7 +1989,7 @@ private struct WaitingCover: View {
         CoverImage(url: local, corner: 12, fallback: item.displayTitle,
                    vignette: false,
                    onPrimaryFail: {
-                       if item.source == "115" { CloudFrameQueue.shared.request(item.id) }
+                       if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
                        CoverStore.shared.claim(item)
                    },
                    maxPixel: maxPixel,

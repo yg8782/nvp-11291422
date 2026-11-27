@@ -1420,11 +1420,6 @@ final class AppStore: ObservableObject {
         if item.coverPath.isEmpty, let hit = codeCover(for: item, thumb: thumb) {
             return hit
         }
-        // 站上也对不上的（那几格里最新的片）：用**视频自己的画面**那一帧。
-        // 这是后台截的、存在本机；还没截到就返回 nil，卡片先显示占位卡。
-        if item.coverPath.isEmpty, let f = CloudFrameCover.existing(item.id) {
-            return f
-        }
         // 欧美TVB / Melissa Stratton / Jessi Rae 这几格：封面优先用 XXXClub 片墙上那张。
         // 这些区放的就是片墙那批片下完进 115 之后的样子，两边用同一张原图才不割裂；
         // 片墙上没有这部（或者它也没图）就走下面的老路，不硬凑。
@@ -1477,6 +1472,18 @@ final class AppStore: ObservableObject {
             if item.coverPath.lowercased().hasPrefix("http") { return raw }
             let u = thumb && item.coverPath.hasPrefix("/") ? Self.thumbed(raw) : raw
             return Self.withCoverRev(u)
+        }
+        // 到这儿官图、站上封面、外链都试过了，手上还是什么都没有 —— 最后才拿**视频自己的画面**那一帧垫着。
+        //
+        // ⚠️ 4.355/405：这一段原来排在「官方大图」前面，一旦抽到帧就**永久压住**后来补到的官图。
+        // 用户那批 LTXDA 合集在镜像上已经有 720×980 的真官图（100KB 以上、干净无字），
+        // 屏幕上却还是视频水印帧/信息卡，根子就是这个顺序。
+        // 现在只给**认不出番号**的条目用：有番号的日本片，宁可显示整齐的占位卡，
+        // 也不把一张带压制组水印的画面当封面（那种图还带着 "489155"、"St698bs Com@..." 这类字）。
+        if item.coverPath.isEmpty,
+           !CoverStore.prefersVendorPoster(item),
+           let f = CloudFrameCover.existing(item.id) {
+            return f
         }
         // 生来没图的（115 库整批、本地没抽到帧）：走免账号兜底
         if let fallback = CoverStore.shared.cover(for: item) {

@@ -394,6 +394,9 @@ final class CoverStore: ObservableObject {
             miss.removeAll()
             saveMiss()
             scanDisk()
+            // 顺手把已经存进本地的「白板官图」剔掉（见 purgeWhitePosters 的说明）。
+            // 只在新一天那一次跑，平时滚卡片完全不受影响。
+            purgeWhitePosters(list)
             claimAll(list)
         }
 
@@ -401,6 +404,33 @@ final class CoverStore: ObservableObject {
             UserDefaults.standard.set(now, forKey: fullKey)
             for it in list { claim(it, force: true) }
         }
+    }
+
+    /// 把本地库里那批「图还没印出来」的白板剔掉。
+    ///
+    /// 来路：片商官网有些片（还没正式开卖、或者干脆没这张图）给的是
+    /// now_printing.jpg —— 白底、一行黑字、灰框，720×980、二十来 KB。
+    /// 它尺寸合格、是正经 JPEG，以前照样入库，屏幕上就是一块白板。
+    /// 4.355 起安装时已经拦掉了（`isBlank` 加了白底判据），这里清的是老版本存下来的那批。
+    ///
+    /// 只清「带番号的日本竖框」条目、只读 60KB 以下的文件（真官图都在 100KB 以上，
+    /// 直接跳过不读盘），一天一次。
+    private func purgeWhitePosters(_ list: [VideoItem]) {
+        var n = 0
+        for it in list where CoverStore.prefersVendorPoster(it) {
+            let k = CoverStore.key(code: it.code, title: it.displayTitle)
+            guard !k.isEmpty, let name = hits[k] else { continue }
+            let u = dir.appendingPathComponent(name)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: u.path),
+                  let size = attrs[.size] as? Int, size > 2000, size < 60000,
+                  let d = try? Data(contentsOf: u),
+                  let img = UIImage(data: d),
+                  CoverStore.isBlank(img) else { continue }
+            forget(name, key: k)
+            n += 1
+            if n >= 300 { break }
+        }
+        if n > 0 { bumpRev() }
     }
 
     /// 手动「补全所有缺封面」：把失败冷却也一起清掉，整批从头再试一遍
@@ -653,7 +683,11 @@ final class CoverStore: ObservableObject {
     /// 4：日本区改成**官方竖版大图**：源换成 `awsimgsrc` 那张 2184×1468 原图，
     ///    取图时先裁右半正面、存成 720×980 的竖版（不是以前那张 800×538 横版），
     ///    卡片铺满整格、不裁不变形。抬这一版会把老客户端里那批横版官图作废重取。
-    static let vendorGen = 4
+    /// 5：抽帧不再压住官图（`AppStore.computeCoverURLRaw` 里那道顺序掰正了），
+    ///    官方来源多了一个「白板占位图」判废（`isBlank` 白底判据）。
+    ///    抬这一版会把这一批从头再问一遍：之前问空过、被记进 miss 的片子
+    ///    （镜像那会儿抽风、或者片源刚补上）这次都能重新拿到图，旧的图一张不删。
+    static let vendorGen = 5
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -1487,6 +1521,11 @@ private enum CoverNet {
         let mean = total > 0 ? sum / total : 0
         let brightRatio = total > 0 ? Double(bright) / Double(total) : 0
         if mean < 34, brightRatio < 0.035 { return true }
+        // 大片白底 + 一行黑字：片商官网那种「图还没印出来」的占位图
+        // （DMM 的 now_printing.jpg：白底、黑字、灰框，720×980、二十来 KB）。
+        // 它是张正经 JPEG、尺寸也够，只是根本不是封面 —— 4.355 起当「没有」处理，
+        // 否则一片白板会长期占住那一格，看着就像加载失败。
+        if mean > 218, brightRatio > 0.80 { return true }
         return false
     }
 
