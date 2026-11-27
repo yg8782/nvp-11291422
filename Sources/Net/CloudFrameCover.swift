@@ -208,8 +208,7 @@ enum CloudFrameCover {
         f.setValue(0.06, forKey: kCIInputBrightnessKey)
         f.setValue(1.08, forKey: kCIInputSaturationKey)
         guard let out = f.outputImage,
-              let ctx = CIContext(options: nil),
-              let outCG = ctx.createCGImage(out, from: ci.extent) else { return cg }
+              let outCG = CIContext(options: nil).createCGImage(out, from: ci.extent) else { return cg }
         // 提亮以后要是反而把暗部拉花了，就退回原帧
         guard let after = stats(outCG), after.darkRatio < s.darkRatio + 0.05 else { return cg }
         return outCG
