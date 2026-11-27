@@ -45,6 +45,18 @@ enum CoverMirror {
         return dmmHosts.contains(h)
     }
 
+    /// XXXClub 那批（站上自己的图床 imgxclub）。
+    ///
+    /// 这批图不是官网 CDN，也没登记在站点配置里，客户端以前是直连 imgxclub.com 去拿的 ——
+    /// 国内网络到那台机器又慢又容易断，表现就是一整面墙的胶片占位。
+    /// 现在服务器把它整批搬到自己的镜像上（同名规则：地址哈希），客户端零改动就能吃上。
+    static let xcHosts: Set<String> = ["imgxclub.com", "www.imgxclub.com", "imgxclub.cc"]
+
+    static func isXC(_ url: URL) -> Bool {
+        guard let h = url.host?.lowercased() else { return false }
+        return xcHosts.contains(h)
+    }
+
     static func isOfficialCDN(_ url: URL) -> Bool {
         guard let h = url.host?.lowercased() else { return false }
         if cdnHosts.contains(h) { return true }
@@ -81,6 +93,7 @@ enum CoverMirror {
         let isVixen = isOfficialCDN(original)
         if isVixen { root = base }
         else if isDMM(original) { root = dmmBase }
+        else if isXC(original) { root = base }
         else { return nil }
         guard !root.isEmpty, var comps = URLComponents(string: root) else { return nil }
         let name = fileName(for: original)
