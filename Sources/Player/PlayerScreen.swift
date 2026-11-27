@@ -2123,6 +2123,15 @@ struct PlayerScreen: View {
         guard showWebFallback else { return }
         showWebFallback = false
         chainDone = true
+        // MissAV 专区：站上这几台域名都没起来，也只在 missav 站内换一条——
+        // 不退回 115 网页播、不落全网抓源（这一区的片只认 missav 自己的源）。
+        if isMissAV {
+            flash("missav 这几台域名都没起来，回站内再换一条…")
+            Task { @MainActor in
+                await runMissAVOnlyChain(force: true)
+            }
+            return
+        }
         if canPlayIn115Web, !web115Failed {
             flash("missav 这几台域名都没起来，退回 115 浏览器播")
             _ = open115WebPlayer("改用 115 浏览器播")
@@ -4103,6 +4112,15 @@ struct PlayerScreen: View {
                 web115FailCount = 0
                 chainDone = true
                 web115ReloadToken += 1
+                return
+            }
+            // 115 的片只走直链：登录回来就重新取一条直链，不换网页播
+            if westDirectOnly {
+                Task { @MainActor in
+                    if await backTo115Direct("登录回来了，重取 115 直链") {
+                        liveError = nil
+                    }
+                }
                 return
             }
             // 刚才被挤到 missav 那边了：115 登上了就换回 115 浏览器播
