@@ -94,7 +94,43 @@ enum CoverMirror {
 
     /// 入口：能换就换成镜像，换不了原样返回
     static func mapIfNeeded(_ url: URL, thumb: Bool = false) -> URL {
-        mirrorURL(for: url, thumb: thumb) ?? url
+        guard let m = mirrorURL(for: url, thumb: thumb) else { return url }
+        remember(mirror: m, original: url)
+        return m
+    }
+
+    /// 官网 CDN 的防盗链要靠 Referer：不发就回 403，一张都出不来。
+    ///
+    /// 以前只在「站点配置里登记过这个域」时才带 Referer，官网那批没登记，
+    /// 于是八个系列整墙空白。这里按域名直接算出该带的来源站。
+    static func refererOrigin(for host: String) -> String? {
+        let h = host.lowercased()
+        guard isOfficialCDN(URL(string: "https://\(h)/")!) || dmmHosts.contains(h) else { return nil }
+        if dmmHosts.contains(h) { return "https://www.dmm.co.jp/" }
+        // cdn.vixen.com -> https://www.vixen.com/
+        var site = h
+        if site.hasPrefix("cdn.") { site = String(site.dropFirst(4)) }
+        else if site.hasPrefix("img.") || site.hasPrefix("media.") { site = String(site.dropFirst(4)) }
+        return "https://www.\(site)/"
+    }
+
+    /// 镜像地址 -> 原图地址。
+    ///
+    /// 存这一张表是为了「镜像上还没有这张图」时能自己退回原图，
+    /// 而且带上防盗链 Referer —— 不靠上层界面再拼一次兜底链。
+    /// 只在内存里放最近的一批，够用且不占空间。
+    private static var originals: [String: URL] = [:]
+    private static let originalsLock = NSLock()
+
+    static func remember(mirror: URL, original: URL) {
+        originalsLock.lock(); defer { originalsLock.unlock() }
+        if originals.count > 4000 { originals.removeAll(keepingCapacity: true) }
+        originals[mirror.absoluteString] = original
+    }
+
+    static func original(for mirror: URL) -> URL? {
+        originalsLock.lock(); defer { originalsLock.unlock() }
+        return originals[mirror.absoluteString]
     }
 
     /// 同一张官图的「卡片缩略图」地址（`/vg/x.jpg` → `/vg/t/x.jpg`）。

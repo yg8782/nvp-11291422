@@ -79,16 +79,16 @@ struct CoverImage: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
 
                 if let image {
-                    // 框的比例、这张图自己的比例：差多少就决定怎么摆。
+                    // 摆放只有三条路，全部以「这张卡看着跟隔壁一样大」为准：
                     //
-                    // 以前是靠参数猜（「这条标着有官网横图」就当横图、"日本区"就当拼图），
-                    // 可实际入库的图未必是那张 —— 官网镜像没取到就退回了站上那张竖版，
-                    // 结果判定和真图对不上：竖图在横框里 `.fit` 缩成一小块（大小不一），
-                    // 在竖框里 `.fill` 又砍掉大半（歪）。现在只看这张图本身。
-                    let frameRatio = geo.size.width / max(geo.size.height, 1)
-                    let imgRatio = image.size.width / max(image.size.height, 1)
-                    let drift = abs(imgRatio - frameRatio) / max(frameRatio, 0.001)
-
+                    // 1. 拼图（封面+封底）→ 只取右半正面铺满；
+                    // 2. 详情页大图（fitWhole）→ 整张留着不裁；
+                    // 3. 其余一律铺满裁中。
+                    //
+                    // 以前第 3 条还分过「横框遇到竖海报就模糊垫底 + 中间放一张小图」，
+                    // 一屏卡片里就出现了「有的贴满、有的缩成一小块、四周还糊一圈」，
+                    // 用户看就是封面大小不一、像是显示错了。这个分支已经整个删掉：
+                    // 卡片层不再有小图居中，任何比例都铺满，只是裁的位置不同。
                     if autoJacket && CoverStore.looksLikeJacketPair(image) {
                         // 拼图（左封底 + 右封面）：按「框高」整张铺开（宽度照原比例），
                         // 再用一个只有 147:200 宽的窗口从**右边**看过去 —— 露出来的就是封面正面。
@@ -111,28 +111,15 @@ struct CoverImage: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                             .opacity(appeared ? 1 : 0)
-                    } else if frameRatio >= 1.1 && drift > 0.08 {
-                        // **横框 + 竖海报**（欧美 / 合集那些 16:9 的大图位）：
-                        // 铺满会把上下砍掉大半，这张就只剩中间一条。改成整张居中、
-                        // 四周用同一张图压暗垫底 —— 看着还是一整块，也不留死黑边。
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .overlay(Color.black.opacity(0.55))
-                            .opacity(appeared ? 1 : 0)
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .opacity(appeared ? 1 : 0)
                     } else {
-                        // 竖卡框（列表卡片）**一律铺满**。
+                        // 卡片；横框、竖框都走这一条：一律铺满。
                         //
                         // 以前这里还分「比例对得上就铺满、对不上就缩成中间一小块」，
                         // 结果同一屏里有的卡是贴满的、有的是缩着的，一眼看过去大小参差——
-                        // 这就是用户说的「封面显示尺寸不一致」。现在竖框里不缩图：
+                        // 这就是用户说的「封面显示尺寸不一致」。现在不缩图：
                         // 竖海报几乎不裁，横图裁中间那一条，每张卡都是满的、一样大。
+                        // 横框（欧美区 16:9）碰到竖海报，也是铺满裁中——宁可切掉上下，
+                        // 也不要再出现「糊背景里浮着一张小图」。
                         Image(uiImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)

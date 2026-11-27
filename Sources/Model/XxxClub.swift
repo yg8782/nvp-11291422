@@ -1963,6 +1963,8 @@ final class XxxClub: ObservableObject {
             }
         }
         if Date().timeIntervalSince1970 - Self.feedAt < 6 * 3600 { return }
+        // 刚试过但没成功（网络差）的话别每一页都去撞一次，十分钟后再说
+        if Date().timeIntervalSince1970 - Self.feedTryAt < 600 { return }
         await refreshFeed(force: false)
     }
 
@@ -2012,6 +2014,7 @@ final class XxxClub: ObservableObject {
         phase = ""
         feedCount = r.items.count
         feedNote = r.note
+        Self.feedTryAt = Date().timeIntervalSince1970
         guard !r.items.isEmpty else { return }
         // 跟自检那条一样：日期 / 厂牌解析先丢后台（主线程只管合并）
         if !r.items.isEmpty {
@@ -2024,7 +2027,9 @@ final class XxxClub: ObservableObject {
             }.value
         }
         ingest(r.items)
-        Self.feedAt = Date().timeIntervalSince1970
+        // 只有真从网上取到才记时间。以前不管拿到的是网络还是旧缓存都记，
+        // 于是某次超时之后六小时都不再试 —— 片墙就死死卡在那一天。
+        if r.fresh { Self.feedAt = Date().timeIntervalSince1970 }
 
         // 设备送回来的增量。服务器那份索引停在「机房还能抓动」的那天，
         // 新片全靠手机/iPad 用本机网络抓完送回中转站 —— 这里把它并进片墙，
@@ -2065,6 +2070,12 @@ final class XxxClub: ObservableObject {
     private static var deviceFeedAt: Double {
         get { UserDefaults.standard.double(forKey: Key.deviceFeedAt) }
         set { UserDefaults.standard.set(newValue, forKey: Key.deviceFeedAt) }
+    }
+
+    /// 上一次尝试取索引的时间（秒）——失败后用来做退避，别每页都撞。
+    private static var feedTryAt: Double {
+        get { UserDefaults.standard.double(forKey: "nv.xc.feed.tryAt") }
+        set { UserDefaults.standard.set(newValue, forKey: "nv.xc.feed.tryAt") }
     }
 
     private static var todayText: String {

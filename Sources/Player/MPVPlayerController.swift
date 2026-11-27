@@ -320,7 +320,8 @@ final class MPVPlayerController: UIViewController {
         // 一旦走到 .plainGPU 就强制老后端，不再看设置。
         switch pendingMode {
         case .hardware, .software:
-            let want = KernelSettings.renderBackend == .plainGPU ? "gpu" : "gpu-next"
+            let want = (KernelSettings.renderBackend == .plainGPU || KernelSettings.forcePlainRenderer)
+            ? "gpu" : "gpu-next"
             mpv_set_option_string(handle, "vo", want)
             mpv_set_option_string(handle, "gpu-api", "vulkan")
             mpv_set_option_string(handle, "gpu-context", "moltenvk")
@@ -1012,6 +1013,8 @@ final class MPVPlayerController: UIViewController {
                 if !self.pictureSeen {
                     self.pictureSeen = true
                     self.rescueStage = 0
+                    // 真出画面了：把「这台机器老黑屏」的账抹平，别再背着最保守那档
+                    KernelSettings.clearBlackScreenRecord()
                     // 首帧留痕：下次异常退出时，从「建内核完成」到「真有画面」
                     // 中间卡没卡、卡多久，一眼能分开
                     NVTrace.mark("first-frame", "\(w)x\(h)")

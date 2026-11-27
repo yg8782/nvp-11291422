@@ -221,6 +221,33 @@ enum KernelSettings {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: backendKey) }
     }
 
+    /// 这台机器上「画面一直出不来」记的账。连着两次黑屏就不再赌 gpu-next，
+    /// 直接落到最保守的 `vo=gpu` 起播 —— 屏幕上一点画面都没有的时候，
+    /// 画质退一点不算什么，能看见才要紧。用户自己在设置里选了档位就不插手。
+    private static let blackKey = "nv.kernel.blackcount"
+    private static let forcePlainKey = "nv.kernel.forceplain"
+
+    static var forcePlainRenderer: Bool {
+        UserDefaults.standard.bool(forKey: forcePlainKey)
+    }
+
+    /// 播放页那边黑屏自救跑到第二轮时调一次
+    static func noteBlackScreen() {
+        let d = UserDefaults.standard
+        let n = d.integer(forKey: blackKey) + 1
+        d.set(n, forKey: blackKey)
+        if n >= 2, d.string(forKey: backendKey) == nil {
+            d.set(true, forKey: forcePlainKey)
+        }
+    }
+
+    /// 换回来了（出画面了）就把账抹平，别让一台好机器一直背着这档
+    static func clearBlackScreenRecord() {
+        let d = UserDefaults.standard
+        d.set(0, forKey: blackKey)
+        if d.string(forKey: backendKey) == nil { d.set(false, forKey: forcePlainKey) }
+    }
+
     // MARK: - 进度条大小
 
     /// 播放页那两条进度条（控制条收起时屏幕底部那条细的、控制条展开后能拖的那条）的粗细。

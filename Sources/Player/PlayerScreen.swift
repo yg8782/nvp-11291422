@@ -1489,6 +1489,10 @@ struct PlayerScreen: View {
     /// 中转自检结果：从内核那条本地地址真走一遍「清单→子清单→首段」
     @State private var relayCheck: String = ""
     @State private var showDiag = false
+    /// 黑屏自救：画幅一直是 0 的时候计秒（进度那条看门狗对这种「压根没解出帧」不生效）
+    @State private var blackTicks = 0
+    /// 黑屏自救已经兜过一轮了吗（第二轮不再换源，直接把诊断摊开）
+    @State private var blackRescued = false
     @State private var showCloudLogin = false
     @State private var liveURL: URL?
     /// 这条流是什么时候换回来的。分片 URL 里带 t= 签名时间时以它为准，
@@ -7238,6 +7242,21 @@ struct PlayerScreen: View {
             // 115 浏览器播 / missav 网页那两层由页面自己报挂，别拿原生内核的进度乱换流
             if show115Web || showWebFallback { return }
             let s = engine.state
+            // ── 黑屏这条线单独数 ────────────────────────────────────────────
+            // 下面「进度不走」那套只有在 duration 读得到的时候才动；而一条流压根
+            // 没解出帧时 duration 一直是 0，直接被 return 掉 —— 屏幕就一直是黑的，
+            // 谁也没管过。这里改成：画幅一直是 0 也照样数秒，数到就自救。
+            if s.failed == nil, !s.ended, s.videoWidth == 0, !s.paused {
+                blackTicks += 1
+            } else {
+                if s.videoWidth > 0 { blackRescued = false }
+                blackTicks = 0
+            }
+            if blackTicks >= 8 {           // 2.5 秒一拍，约 20 秒一帧画面都没有
+                blackTicks = 0
+                rescueFromBlackScreen()
+                return
+            }
             if s.failed != nil || s.duration <= 1 || s.ended {
                 forbiddenStreak = 0
                 lastPos = -1
@@ -7298,6 +7317,25 @@ struct PlayerScreen: View {
         watchdog?.invalidate()
         watchdog = nil
         stallTicks = 0
+        blackTicks = 0
+    }
+
+    /// 二十秒了还一帧画面都没有 —— 屏幕就在那儿黑着。
+    ///
+    /// 第一轮：先交给首帧那套去救（它会看探针、换解码/渲染、换源）；
+    /// 第二轮还黑：别再来回试了，把诊断面板摊开，让人能一键换路/走网页播/退出。
+    /// 顺手记一笔：这台机器连着两次这样，下次起播就直接用最保守的渲染后端。
+    private func rescueFromBlackScreen() {
+        if show115Web || showWebFallback { return }
+        if engine.state.videoWidth > 0 { return }
+        KernelSettings.noteBlackScreen()
+        if blackRescued {
+            if !showDiagPanel { flash("画面一直没出来，诊断摊开了，换一条路试试", hold: 5) }
+            showDiagPanel = true
+            return
+        }
+        blackRescued = true
+        rescueFromFirstFrameCheck("二十秒一帧画面都没有")
     }
 
     /// 这条流取不动了：**不退回直连**，就地重新向 115 要一条新签名的流。

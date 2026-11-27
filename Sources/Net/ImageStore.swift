@@ -445,6 +445,9 @@ final class ImageStore {
     /// 还不行就换另一个图床域名再走一遍。
     private func fetch(_ url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> (Data, UIImage)? {
         var bases = [url]
+        // 走的是镜像地址、而镜像上还没这张图（回 404）时，退回官网原图；
+        // 原图那条路会自动带防盗链 Referer，见下面 probe。
+        if let orig = CoverMirror.original(for: url) { bases.append(orig) }
         if let alt = Self.alternateHost(url) { bases.append(alt) }
         // 已知不通（连错 6 张）的域名**直接跳过**，不排到后面再试。
         // 以前是排到后面照样试：一台死图床就是 8 秒超时 × 2 次，一屏 120 张卡
@@ -517,6 +520,10 @@ final class ImageStore {
             if let ck = SiteCookies.shared.cookie(for: url) {
                 req.setValue(ck, forHTTPHeaderField: "Cookie")
             }
+        } else if let host = url.host, let ref = CoverMirror.refererOrigin(for: host) {
+            // 官网 CDN（cdn.vixen.com 那一批）只认自己站的 Referer，不带就 403。
+            // 这批域名没登记在站点配置里，以前一个 Referer 都不发 —— 整墙空白。
+            req.setValue(ref, forHTTPHeaderField: "Referer")
         } else if let host = SiteCookies.shared.host(for: url) {
             req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
             if let ck = SiteCookies.shared.cookie(for: url) {
