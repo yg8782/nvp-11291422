@@ -297,7 +297,7 @@ final class ImageStore {
         // 以前是「只要是横图就裁右半」，16:9 的剧照、抽帧也被切掉左边一块，
         // 日本区那几张「歪的」就是在这儿被裁坏的。
         let pairRatio = Double(cg.width) / Double(max(cg.height, 1))
-        if pairRatio > 1.34, pairRatio < 1.62, cg.width >= 440 {
+        if pairRatio > 1.34, pairRatio < 1.62, cg.width >= 240 {
             let panel = Int((Double(cg.height) * (147.0 / 200.0)).rounded())
             if panel > 40, panel <= cg.width,
                let cut = cg.cropping(to: CGRect(x: cg.width - panel, y: 0, width: panel, height: cg.height)) {

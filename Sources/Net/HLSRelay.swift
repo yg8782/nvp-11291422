@@ -445,6 +445,14 @@ final class HLSRelay: @unchecked Sendable {
         return lineLayers["\(sid)|" + HLSRelay.lineKey(index, path)]
     }
 
+    /// 候选顺序重排了（探路 / 换源）：这个会话按「序号」存的所有清单全部作废。
+    /// 不清的话 index 2 还指着上一条上游的第 2 条，换过源就会取错片子。
+    private func lineForget(_ sid: String) {
+        lineLock.lock()
+        lineLayers = lineLayers.filter { !$0.key.hasPrefix(sid + "|") }
+        lineLock.unlock()
+    }
+
     // MARK: - 起服务
 
     private func currentPort() -> UInt16? {
@@ -687,7 +695,6 @@ final class HLSRelay: @unchecked Sendable {
             return
         }
         if !sess0.probed { await probeLine(sid: sid) }
-
         let total = NVPlayLine.shared.session(id: sid)?.candidates.count ?? 1
         for attempt in 0..<max(total, 1) {
             guard let s = NVPlayLine.shared.session(id: sid),
@@ -707,12 +714,31 @@ final class HLSRelay: @unchecked Sendable {
         }
         reply(conn, status: 502, type: "text/plain", body: Data(), headOnly: headOnly, range: nil)
         NVPlayLine.shared.markSessionFailed(id: sid)
+        // 整条专线没接住：告诉播放页立刻把地址换回原路。
+        // 只靠 5 分钟冷却不够 —— 内核手里那张 127.0.0.1 的清单一直是 502，
+        // 它不会再回头问一次，屏幕上就一直黑着。
+        NotificationCenter.default.post(name: NVPlayLine.failedNote, object: nil,
+                                        userInfo: ["sid": sid])
     }
 
     /// 探路：几条候选上游各拉一次清单，按「能不能出数据 + 快慢」排队。
     /// 只探前四条 —— 再多也没意义，真正的差别都在前两三条里。
     private func probeLine(sid: String) async {
         guard let sess = NVPlayLine.shared.session(id: sid) else { return }
+        // 内核会并发来好几条清单请求。只让第一条去探，后面的就地等着——
+        // 两路同时探会各自按「旧下标」重排候选，第二遍重排就把顺序张冠李戴了，
+        // 死源被排到第一位，接下来整条专线取不到清单，屏幕上就是黑屏。
+        if sess.probing {
+            for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let s = NVPlayLine.shared.session(id: sid) else { return }
+                if !s.probing { return }
+            }
+            return
+        }
+        sess.probing = true
+        defer { NVPlayLine.shared.session(id: sid)?.probing = false }
+
         let cands = sess.candidates
         if cands.count <= 1 {
             NVPlayLine.shared.applyProbe(id: sid, order: [0], note: "单源 · 没得选")
@@ -745,6 +771,8 @@ final class HLSRelay: @unchecked Sendable {
         let best = hits.min { $0.1 < $1.1 }?.1 ?? 0
         let note = "已选最快的那条 · \(best)ms（\(cands[order[0]].label)）"
         NVPlayLine.shared.applyProbe(id: sid, order: order, note: note)
+        // 候选顺序变了：按序号存的旧清单全部对不上，清掉重来
+        lineForget(sid)
     }
 
     /// 分片 / 子清单 / 密钥：先按当前上游取；取不到就**在同一位置**换下一条上游再取，

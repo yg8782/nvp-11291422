@@ -1567,6 +1567,9 @@ struct PlayerScreen: View {
     @State private var web115Attempts = 0
     /// 用户自己点过「重新取 115 直链」：清掉内核播的失败态，允许它再试
     @State private var web115UserRetried = false
+    /// 专线这条会话整条没接住（所有上游都取不到清单）：记住它，解析地址时直接走原路。
+    /// 内核手里那条 127.0.0.1 地址会一直 502，不主动换掉就是全黑屏。
+    @State private var lineDownSid: String?
     /// 网页兜底那条路上自动配好的中文字幕
     @State private var web115Sub: String = ""
     @State private var web115SubBusy = false
@@ -2423,10 +2426,14 @@ struct PlayerScreen: View {
         guard let base = rawResolvedURL else { return nil }
         guard NVPlayLine.enabled, !isLocalItem, !NVPlayLine.isLineURL(base) else { return base }
         guard HLSRelay.shared.readyPort != nil else { return base }
-        return NVPlayLine.shared.entry(primary: base,
-                                       alternates: lineAlternates,
-                                       title: item.code.isEmpty ? item.title : item.code)
-            ?? base
+        // 这条会话整条没接住：别再喂内核那条死地址了，直接走原路
+        let line = NVPlayLine.shared.entry(primary: base,
+                                           alternates: lineAlternates,
+                                           title: item.code.isEmpty ? item.title : item.code)
+        if let line, let sid = NVPlayLine.shared.sessionID(for: line), sid == lineDownSid {
+            return base
+        }
+        return line ?? base
     }
 
     /// 同一部片的其它候选上游：专线在分片取不到时按这个顺序顶替。
@@ -4059,6 +4066,17 @@ struct PlayerScreen: View {
             } else if resolvedURL != nil {
                 runProbe(resolvedURL)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NVPlayLine.failedNote)
+                    .receive(on: DispatchQueue.main)) { note in
+            // 专线整条没接住：把地址换回原路，并让内核重来一次。
+            // 不这么做的话内核攥着 127.0.0.1 那条 502 一直重试，屏幕上只剩黑。
+            guard let sid = note.userInfo?["sid"] as? String else { return }
+            guard lineDownSid != sid else { return }
+            lineDownSid = sid
+            flash("专线这条没接住，已经换回原来的线路")
+            engine.state.failed = nil
+            sessionID += 1
         }
         .onChange(of: sessionID) { _ in
             // 换了流 / 换了解码：内嵌字幕那条声明重新判一次

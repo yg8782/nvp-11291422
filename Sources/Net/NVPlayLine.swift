@@ -48,6 +48,8 @@ final class NVPlayLine {
         var swaps: Int = 0
         /// 探路做过没有
         var probed: Bool = false
+        /// 正在探（内核会并发来好几条清单请求，只让第一条去探，别几路同时重排候选）
+        var probing: Bool = false
         /// 探路结论（诊断面板原样显示）
         var probeNote: String = "还没探"
         /// 每条上游的清单条目（子清单 / 分片 / 密钥都在里面），按序号取
@@ -82,13 +84,21 @@ final class NVPlayLine {
 
     // MARK: - 开关
 
-    private static let enabledKey = "nv.playline.enabled"
+    private static let enabledKey = "nv.playline.enabled.v2"
 
-    /// 默认开。关掉就完全退回以前的「各路各走各的」——出问题时留一条退路。
+    /// 整条专线没接住（所有上游都取不到清单）。播放页收到就把地址换回原路，
+    /// 别让内核攥着一条死地址一直黑。
+    static let failedNote = Notification.Name("nv.playline.failed")
+
+    /// 默认**关**。
+    ///
+    /// 4.343 那一版默认开，结果真机上一片黑：整条专线没接住时内核只认
+    /// 127.0.0.1 这一条死地址，播放页又不会自己重算，就成了「所有片都没画面」。
+    /// 现在改成默认走原来那套（各走各的，能看），想在设置里试再打开。
     static var enabled: Bool {
         get {
             let d = UserDefaults.standard
-            if d.object(forKey: enabledKey) == nil { return true }
+            if d.object(forKey: enabledKey) == nil { return false }
             return d.bool(forKey: enabledKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: enabledKey) }

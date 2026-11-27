@@ -581,7 +581,7 @@ struct SettingsView: View {
                                     Text("夜匣专线")
                                         .font(.system(size: 14))
                                         .foregroundColor(Theme.text)
-                                    Text("默认开。所有专区的片都先收进一条本机线路（127.0.0.1）再交给内核：开播前先把这部片的几条源各探一遍、选最快的锁定；播放中途某条源断了，就在同一个分片位置换下一条接着取，地址不变，所以不会黑屏、不会退回换源提示、进度也不丢。关掉就回到以前各路各走。")
+                                    Text("默认关。打开后所有专区的片都先收进一条本机线路（127.0.0.1）再交给内核：开播前先把这部片的几条源各探一遍、选最快的锁定；播放中途某条源断了，就在同一个分片位置换下一条接着取，地址不变，所以不会黑屏、不会退回换源提示、进度也不丢。这版先留开关，没把握就先别开——关着就是原来那套，各路各走。")
                                         .font(.system(size: 11.5))
                                         .foregroundColor(Theme.dim.opacity(0.75))
                                         .fixedSize(horizontal: false, vertical: true)

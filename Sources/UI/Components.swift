@@ -104,18 +104,17 @@ struct CoverImage: View {
                             .clipped()
                             .frame(width: geo.size.width, height: h)
                             .opacity(appeared ? 1 : 0)
-                    } else if drift <= 0.08 {
-                        // 比例跟框对得上（差不到 8%）：铺满，跟框 1:1 贴合，
-                        // 一屏里张张一样大，也几乎没有裁切。
+                    } else if fitWhole {
+                        // 详情页那种「官网原图 + 框同比例」：一个像素都不裁
                         Image(uiImage: image)
                             .resizable()
-                            .aspectRatio(contentMode: .fill)
+                            .aspectRatio(contentMode: .fit)
                             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                             .opacity(appeared ? 1 : 0)
-                    } else {
-                        // 比例差得多（竖版海报进横框、横版剧照/截帧进竖框）：
-                        // 底层拿同一张图铺满再压暗，上层整张居中。
-                        // 画面一个像素都不裁，四周也不是死黑 —— 一屏摆着大小一样。
+                    } else if frameRatio >= 1.1 && drift > 0.08 {
+                        // **横框 + 竖海报**（欧美 / 合集那些 16:9 的大图位）：
+                        // 铺满会把上下砍掉大半，这张就只剩中间一条。改成整张居中、
+                        // 四周用同一张图压暗垫底 —— 看着还是一整块，也不留死黑边。
                         Image(uiImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
@@ -126,6 +125,18 @@ struct CoverImage: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(width: geo.size.width, height: geo.size.height)
+                            .opacity(appeared ? 1 : 0)
+                    } else {
+                        // 竖卡框（列表卡片）**一律铺满**。
+                        //
+                        // 以前这里还分「比例对得上就铺满、对不上就缩成中间一小块」，
+                        // 结果同一屏里有的卡是贴满的、有的是缩着的，一眼看过去大小参差——
+                        // 这就是用户说的「封面显示尺寸不一致」。现在竖框里不缩图：
+                        // 竖海报几乎不裁，横图裁中间那一条，每张卡都是满的、一样大。
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
                             .opacity(appeared ? 1 : 0)
                     }
                 } else if failed {
