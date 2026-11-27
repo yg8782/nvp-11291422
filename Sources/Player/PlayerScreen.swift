@@ -3685,7 +3685,7 @@ struct PlayerScreen: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity))
     }
 
-    /// 第 4 块：诊断 / 字幕 / 音轨 / 画质面板 + 色花堂那条横条。
+    /// 第 4 块：诊断 / 字幕 / 音轨 / 画质面板。
     /// 同样改成数组分层：五个面板各是一个独立 AnyView，不靠 ViewBuilder 的条件套娃。
     private func l0PanelLayer() -> AnyView {
         let _ = NVTrace.markOnce("chunk-panel", "ui-chunk-4")
@@ -3697,17 +3697,6 @@ struct PlayerScreen: View {
         // 画质面板：115 给了几档就列几档，另加一条原档
         if showQualityPanel { parts.append(AnyView(qualityPanel)) }
         return AnyView(NVLayerStack(layers: parts).frame(maxWidth: .infinity, maxHeight: .infinity))
-    }
-
-    @inline(never)
-    private func sehuaPanelBar() -> AnyView {
-        AnyView(VStack {
-            sehuaBar
-                .padding(.horizontal, 16)
-                .padding(.top, 60)
-            Spacer(minLength: 0)
-        }
-        .transition(.opacity))
     }
 
     /// 第 5 块：toast。
