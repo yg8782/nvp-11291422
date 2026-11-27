@@ -96,7 +96,9 @@ struct NightVaultApp: App {
                 // —— 用户看到的就是「点开闪一下回桌面」，连崩溃报告都不一定有。
                 // 现在首帧只画背景 + 一行字（几十毫秒），壳的 onAppear 之后下一拍
                 // 再把真界面挂上去；那时候看门狗已经不管「首个场景更新」了。
-                if bootShell {
+                // 安全模式（上一轮没活下来）下连壳都不画：这一轮本来就没什么数据要加载，
+                // 直接上真界面。这样万一「壳换真界面」这一步有毛病，也还有一条活路能进设置。
+                if bootShell && !BootGate.shared.safeMode {
                     BootShellView(done: $bootShell)
                         .transition(.opacity)
                 } else {
@@ -160,6 +162,16 @@ struct NightVaultApp: App {
             .task {
                 // 首帧兜底：onAppear 万一来不及，这里也放一次（幂等）
                 BootGate.shared.release()
+                // 4.337/387：壳 → 真界面这一步必须有兜底。
+                // 386 真实事故：屏幕上永远停在「正在打开…」。壳的 onAppear 里那一拍
+                // 万一被别的东西挡住，这里 0.4 秒后强推一次；真界面挂上之后
+                // RootView.onAppear 会调 markUIUp，重活才跟着放出去。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    if bootShell {
+                        NVTrace.mark("boot-shell-forced", "0.4s 兜底强推真界面")
+                        bootShell = false
+                    }
+                }
                 // 崩溃留痕：上一次要是没正常退到后台，说明是被系统收掉的，
                 // 把「停在哪个动作」写进日志，设置页能一键复制。
                 NVTrace.launchCheck()
@@ -191,7 +203,11 @@ struct NightVaultApp: App {
             .task {
                 // 片源站下线之后的一次性清理：那个源留在本机的账号池、会话、
                 // cookie、退避计数全抹掉。幂等，没东西可清就空转一次。
-                RetiredSourcePurge.run()
+                // 4.337/387：这一笔要翻目录删文件，别挂在主线程上——
+                // 启动那几秒主线程一被按住，壳就换不成真界面。
+                DispatchQueue.global(qos: .utility).async {
+                    RetiredSourcePurge.run()
+                }
             }
             .task {
                 // 字幕库：十二小时以上没同步过就补一次（选了 115 字幕目录才动手）。
@@ -315,7 +331,9 @@ struct BootShellView: View {
         }
         .ignoresSafeArea()
         .onAppear {
-            // 首帧（这一层）已经画出来了 —— 放行闸门，让片单/片墙开始加载。
+            // 首帧（这一层）已经画出来了，记一笔时间。
+            // 注意：这里**不放行重活**，放行点在真界面挂上那一刻（BootGate.markUIUp）。
+            NVTrace.markOnce("boot-shell-appear", "boot-shell-appear")
             BootGate.shared.release()
             // 再排一拍才把真界面挂上去：同一帧里既画壳又画主界面，等于白画。
             DispatchQueue.main.async { done = true }

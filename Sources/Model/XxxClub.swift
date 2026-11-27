@@ -527,7 +527,7 @@ final class XxxClub: ObservableObject {
     ]
 
     /// 片名 → 用来比对的词（去掉单个字母、纯数字、停用词）
-    private static func matchTokens(_ s: String) -> [String] {
+    nonisolated private static func matchTokens(_ s: String) -> [String] {
         guard !s.isEmpty else { return [] }
         return CoverStore.titleTokens(s).filter { t in
             if t.count < 2 { return false }
@@ -537,7 +537,7 @@ final class XxxClub: ObservableObject {
     }
 
     /// 统一成 `yyyy-MM-dd`。已经是这个写法的直接收下，其余丢给 MagnetParse 去认。
-    private static func normDay(_ s: String) -> String {
+    nonisolated private static func normDay(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespaces)
         if t.count == 10 {
             let c = Array(t)
@@ -548,7 +548,7 @@ final class XxxClub: ObservableObject {
 
     /// 这部片的发行日期：从片名里解析，其次真名。
     /// **不用 `item.date`** —— 那是 115 里文件的修改时间，不是发行日期。
-    private static func issueDate(_ it: VideoItem) -> String {
+    nonisolated private static func issueDate(_ it: VideoItem) -> String {
         let a = normDay(it.title)
         if !a.isEmpty { return a }
         let b = normDay(it.fileName)
@@ -574,7 +574,18 @@ final class XxxClub: ObservableObject {
     /// 115 库里同名那部可能是 `Tushy · 2026.11.22 · Jessi Rae …`，
     /// 也可能是 `Sonya Marmelade`（厂牌写在目录上、名字被砍得很短）。
     /// 只按「厂牌 + 日期 + 前两个词」定桶，第二种直接对不上。
-    private static func rebuildLocalIndex(_ lib: [VideoItem]) {
+    /// 三套索引 + 池子的一份快照。
+    /// 4.337/387：建索引这件事在真机上要过一万多条，以前整段压在主线程上，
+    /// 跟「壳 → 真界面」那一次挂载抢，抢输了屏幕就永远停在「正在打开…」。
+    /// 现在拆成「纯函数算一份 → 回主线程安装」两步，算的那一半在后台队列上跑。
+    struct LocalIndex {
+        var keyIndex: [String: [(tokens: [String], item: VideoItem)]] = [:]
+        var pairIndex: [String: [Int]] = [:]
+        var studioDateIndex: [String: [(tokens: [String], item: VideoItem)]] = [:]
+        var pool: [(tokens: [String], item: VideoItem)] = []
+    }
+
+    nonisolated private static func buildLocalIndex(_ lib: [VideoItem]) -> LocalIndex {
         var keyIdx: [String: [(tokens: [String], item: VideoItem)]] = [:]
         var pairIdx: [String: [Int]] = [:]
         var dateIdx: [String: [(tokens: [String], item: VideoItem)]] = [:]
@@ -609,10 +620,20 @@ final class XxxClub: ObservableObject {
                 for k in pairKeys(tokens) { pairIdx[k, default: []].append(at) }
             }
         }
-        localKeyIndex = keyIdx
-        localPairIndex = pairIdx
-        localStudioDateIndex = dateIdx
-        localPool = pool
+        var idx = LocalIndex()
+        idx.keyIndex = keyIdx
+        idx.pairIndex = pairIdx
+        idx.studioDateIndex = dateIdx
+        idx.pool = pool
+        return idx
+    }
+
+    /// 把算好的索引装回去（只在主线程调，主线程那边 `isLocalDone` 都在读它）
+    private static func installLocalIndex(_ idx: LocalIndex) {
+        localKeyIndex = idx.keyIndex
+        localPairIndex = idx.pairIndex
+        localStudioDateIndex = idx.studioDateIndex
+        localPool = idx.pool
     }
 
     /// 两边的厂牌都认得出、而且不是同一家 → 一定不是同一部片。
@@ -766,20 +787,42 @@ final class XxxClub: ObservableObject {
     /// 主库（「欧美TVB」区）那条一变就调一次：新下完一部 → 片墙上对应那张撤下来，
     /// 顶栏那条「本地已下载完成」的数字跟着涨一格。
     private var lastLocalSig = ""
+    /// 本地对齐的代数：后台算索引期间又来过一次，就用新的那一份，旧的直接丢掉
+    private var localAlignGen = 0
 
     func refreshLocalDone() {
+        // 安全模式下片墙这一侧一步都不跑（熔断就是熔断）
+        guard !BootGate.shared.safeMode else { return }
         // 主库那份片单读的是 AppStore 每次重算后留下的快照（它没有单例，
         // 这里是 App 启动时建的唯一那一个 `@StateObject`，只能这么拿）。
         NVTrace.step("本地对齐·取快照")
         let lib = AppStore.librarySnapshot.filter { Self.isLocalPlayable($0) }
-        NVTrace.step("本地对齐·建索引")
-        Self.rebuildLocalIndex(lib)
+        let recs = records
+        localAlignGen &+= 1
+        let gen = localAlignGen
+        NVTrace.step("本地对齐·后台建索引")
+        // 4.337/387：建索引（真机上一万多条）挪到后台队列。这一步整段压在主线程上时，
+        // 它跟「壳 → 真界面」那一次挂载抢，抢输了屏幕就停在「正在打开…」。
+        // 算完回主线程装索引、再逐条匹配（片墙记录只有几条到几百条，很快）。
+        DispatchQueue.global(qos: .utility).async {
+            let idx = Self.buildLocalIndex(lib)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard gen == self.localAlignGen else { return }   // 期间又来过一次，以新的为准
+                guard !BootGate.shared.safeMode else { return }
+                Self.installLocalIndex(idx)
+                self.finishLocalDone(recs)
+            }
+        }
+    }
 
+    /// 对齐的后半截：拿装好的索引逐条匹配，再落地刷新界面（只在主线程跑）
+    private func finishLocalDone(_ recs: [Record]) {
         var byHash: [String: VideoItem] = [:]
         var out: [XxxClubLocalDone] = []
         var misses: [XxxClubMatchMiss] = []
         NVTrace.step("本地对齐·逐条匹配")
-        for r in records {
+        for r in recs {
             guard byHash[r.infohash] == nil else { continue }
             if let item = Self.matchLocal(r) {
                 // 撤卡要准：能对上的全记下来（localDoneHashes 靠它把墙上的卡撤掉）
@@ -822,8 +865,8 @@ final class XxxClub: ObservableObject {
         // 下载进度（status 之和）也算进签名：不然下到 40% 之后卡片上的
         // 「下载中 x%」就不跟着动了。
         var statusSum = 0
-        for r in records { statusSum &+= r.status &+ (r.done ? 7 : 0) }
-        let sig = "\(hashes.count)|\(out.count)|\(records.count)|\(statusSum)"
+        for r in recs { statusSum &+= r.status &+ (r.done ? 7 : 0) }
+        let sig = "\(hashes.count)|\(out.count)|\(recs.count)|\(statusSum)"
         if sig == lastLocalSig, !cards.isEmpty { NVTrace.step(""); return }
         lastLocalSig = sig
         NVTrace.step("本地对齐·重建片墙")
@@ -1132,7 +1175,7 @@ final class XxxClub: ObservableObject {
     /// 词表 → 索引键：每个相邻词对（最多取前 6 对）+ 每个够长的单词。
     /// 单词也建键是为了兜住「Westcoastproductions」对「Westcoast Productions」这种
     /// 一边连写一边分写的写法 —— 词对撞不上时还能靠人名把候选捞出来。
-    private static func pairKeys(_ tokens: [String]) -> [String] {
+    nonisolated private static func pairKeys(_ tokens: [String]) -> [String] {
         var keys: [String] = []
         if tokens.count >= 2 {
             for i in 0..<min(6, tokens.count - 1) {
@@ -1586,7 +1629,7 @@ final class XxxClub: ObservableObject {
                 fallback: r.infohash)
     }
 
-    static func filmKey(title: String, studio: String, date: String,
+    nonisolated static func filmKey(title: String, studio: String, date: String,
                         fallback: String = "") -> String {
         // 这些词只说明「哪个版本」，不说明「哪一部片」
         let junk: Set<String> = ["2160p", "1440p", "1080p", "720p", "480p", "4k", "uhd",

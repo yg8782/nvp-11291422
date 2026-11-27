@@ -19,7 +19,13 @@ final class BootGate {
     static let shared = BootGate()
 
     private let lock = NSLock()
+    /// 壳这一层画出来了（第一次画面更新）
     private var released = false
+    /// 真界面挂上了（RootView.onAppear）—— 真正放行重活的那一刻
+    private var uiUp = false
+    private var uiUpAt: Date?
+    /// 重活放行过了（放行只放一次）
+    private var flushed = false
     private var deferred: [() -> Void] = []
     private let startedAt = Date()
 
@@ -48,45 +54,100 @@ final class BootGate {
     }
 
     /// App 正常退到后台 / 正常收尾：这一轮算活下来了，下次按正常启动。
+    ///
+    /// 4.337/387：**必须真界面挂上、而且活了 3 秒以上才算。**
+    /// 386 之前这个判断只看「退到后台」这一笔：真机卡在启动壳上时，用户按一下 Home
+    /// 就被判成「这轮很好」，熔断计数清成 0 —— 于是每装一版都从正常模式起、
+    /// 每次都卡住，安全模式永远进不去，日志也永远导不出来。
     func markClean() {
+        lock.lock()
+        let up = uiUp
+        let at = uiUpAt
+        lock.unlock()
+        let lived = at.map { Date().timeIntervalSince($0) } ?? 0
+        guard up, lived >= 3 else {
+            NVTrace.mark("boot-clean-skipped",
+                         up ? "界面起来才 \(Int(lived))s，不算活下来" : "真界面从没挂上过")
+            return
+        }
         let d = UserDefaults.standard
         d.set(true, forKey: cleanKey)
         d.set(true, forKey: okKey)
         d.set(0, forKey: attemptKey)
     }
 
+    /// 「重活放行了吗」。
+    ///
+    /// 4.337/387：判据从「首帧画出来了」改成「**真界面挂上了**」。
+    /// 386 真机上卡在启动壳上一动不动，根子就在这里：首帧只是那层壳，
+    /// 壳一出现就把片墙那条重活放了出去（主库一万多条建索引），
+    /// 它和「壳 → 真界面」那一次挂载抢主线程，抢输了就永远停在「正在打开…」。
     var isReleased: Bool {
         lock.lock(); defer { lock.unlock() }
-        return released
+        return flushed
     }
 
-    /// 首帧画出来了（界面层的 onAppear 调）。只放行一次。
+    /// 壳这一层画出来了（BootShellView.onAppear / 根部 task 调）。
+    ///
+    /// **不在这里放行重活。** 只记一笔时间、写个留痕，真正的放行点在 markUIUp()；
+    /// 另外挂一条 6 秒兜底：真界面那一帧万一没等到，也不能让数据永远不加载。
     func release() {
         lock.lock()
         if released { lock.unlock(); return }
         released = true
-        let list = deferred
-        deferred.removeAll()
         lock.unlock()
 
         let d = UserDefaults.standard
         d.set(true, forKey: okKey)
-        // 4.336/386：这里**不能**清 attemptKey。
-        // 首帧到了不等于「这轮活下来了」—— 用户这几轮全是首帧之后才崩的。
-        // 计数只在 markClean()（正常退到后台 / 正常收尾）里清。
+        // 这里**不能**清 attemptKey：首帧到了不等于「这轮活下来了」，
+        // 用户这几轮全是首帧之后才崩的。计数只在 markClean() 里清。
         let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
         NVTrace.mark("boot-first-frame",
                      "\(safeMode ? "安全模式" : "正常") · 起来 \(ms)ms · 占 \(NVTrace.footprintMB())M")
-        for f in list { f() }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            self?.flushIfNeeded(reason: "6 秒兜底（界面没报出现）")
+        }
     }
 
-    /// 首帧之后再跑。
+    /// 真界面挂上了（RootView.onAppear）。**这是放行重活的唯一正常入口。**
+    func markUIUp() {
+        lock.lock()
+        if uiUp { lock.unlock(); return }
+        uiUp = true
+        uiUpAt = Date()
+        let spent = Int(Date().timeIntervalSince(startedAt) * 1000)
+        lock.unlock()
+        NVTrace.mark("boot-ui-up", "真界面挂上 · 起来 \(spent)ms")
+        flushIfNeeded(reason: "界面已挂上")
+    }
+
+    /// 把排队的重活放出去。每件之间隔 80ms，不挤在同一个主线程时间片里。
+    private func flushIfNeeded(reason: String) {
+        lock.lock()
+        if flushed { lock.unlock(); return }
+        guard released else { lock.unlock(); return }
+        flushed = true
+        if uiUpAt == nil { uiUpAt = Date() }
+        let list = deferred
+        deferred.removeAll()
+        lock.unlock()
+
+        NVTrace.mark("boot-gate-flush", "\(reason) · \(list.count) 件")
+        // 第一件再等 0.4 秒：真界面刚挂上，先让它至少提交出一帧、把「正在打开…」换掉，
+        // 再往上压 14416 条合并那种整库批活。以前是零延迟，等于挂载和批活挤在同一帧。
+        for (i, f) in list.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 + Double(i) * 0.12) { f() }
+        }
+    }
+
+    /// 重活排队：等真界面挂上再跑。
     ///
     /// 已经放行了的，也**排到主队列下一拍**再执行 —— 不在调用者栈里直接回调，
     /// 免得某个单例在自己的 init 里调它、又回调到自己身上（`shared` 还没赋值）。
     func afterFirstFrame(_ f: @escaping () -> Void) {
         lock.lock()
-        if !released {
+        if !flushed {
             deferred.append(f)
             lock.unlock()
             return

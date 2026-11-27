@@ -143,6 +143,10 @@ struct RootView: View {
         .onAppear {
             if crashLine.isEmpty { crashLine = NVTrace.pendingCrash }
             NVTrace.markOnce("boot-root-appear", "boot-root-appear")
+            // 4.337/387：真界面在这一刻才算是挂上了 —— 启动闸门从这里放行重活。
+            // 386 是「壳一出现就放行」，结果片墙那条重活抢在挂载前面把主线程按住，
+            // 屏幕上就永远停在「正在打开…」。
+            BootGate.shared.markUIUp()
         }
         .task {
             NVTrace.markOnce("boot-refresh-start", "boot-refresh-start")
