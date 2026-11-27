@@ -174,15 +174,39 @@ final class Cloud115AutoLogin: ObservableObject {
         kick(reason: "复核")
     }
 
+    /// 新登录态刚落库（扫码 / 密码 / 网页扫码）：立刻把「失效」这个标记撤掉。
+    ///
+    /// 4.341/391 补的：以前扫码页保存完 cookie 就关掉了，谁也没回来清 `sessionSuspect`，
+    /// 于是明明刚扫完、取流也通了，播放页下一部片还是按「登录失效」处理，又弹扫码。
+    /// 用户原话：「每个区看片都要扫码，看一个片扫一次」。
+    func markLoginRestored(_ how: String = "") {
+        let body = {
+            self.sessionSuspect = false
+            self.needsUser = false
+            self.retryStep = 0
+            self.recoveryGeneration = 0
+            self.verifiedThisRun = true
+            Cloud115Session.shared.markVerified()
+            self.lastMessage = how.isEmpty ? "已登录" : how
+        }
+        if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
+    }
+
     /// 核心：有登录态就续一下；真没了就用包里那组账号登。
     /// - force: 不管日志说多久以前核对过，都真去问 115 一次
     func ensure(reason: String, force: Bool = false) async {
         if running { return }
 
-        if Cloud115.shared.isLoggedIn, !sessionSuspect {
+        if Cloud115.shared.isLoggedIn {
             // 启动这一趟必须真问：本机写的「20 分钟前核对过」不代表此刻还有效，
             // 115 的会话是会凉的。这一趟只花一两秒，换来的是「打开就能播」。
-            let mustAsk = force || !verifiedThisRun
+            //
+            // 4.341/391：`sessionSuspect` 也照样进来复核。
+            // 以前这里有个 `!sessionSuspect`：一旦 115 抽风说过一次「失效」，
+            // 这个标记就再也救不回来 —— 后面的 ensure 全绕开复核，只剩 20s/90s/5min
+            // 那三轮机会。三轮一过，界面永远认为「登录失效」，于是每部片都弹扫码，
+            // 用户看到的就是「看一个片扫一次」。现在只要本机还有登录态就真问一次。
+            let mustAsk = force || !verifiedThisRun || sessionSuspect
             let r = await Cloud115.shared.keepAlive(force: mustAsk)
             guard let r else {
                 // 刚核对过、这趟没必要问
@@ -192,7 +216,12 @@ final class Cloud115AutoLogin: ObservableObject {
             verifiedThisRun = true
             switch r.verdict {
             case .ok:
-                await MainActor.run { self.sessionSuspect = false }
+                await MainActor.run {
+                    self.sessionSuspect = false
+                    self.needsUser = false
+                    self.retryStep = 0
+                }
+                Cloud115Session.shared.markVerified()
                 return
 
             case .expired:

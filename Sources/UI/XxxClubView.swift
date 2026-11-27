@@ -360,7 +360,7 @@ struct XxxClubView: View {
                 // 服务器抓不到这个站（机房 IP 被挡），用户的网络能进 ——
                 // 这颗按钮走的是本机直连，抓完把「站上这批最新日期」写在下面那行。
                 Button {
-                    Task { await club.refreshFromDevice() }
+                    Task { await club.refreshFromDevice(detail: 27, budget: 150) }
                 } label: {
                     Text(club.running ? "抓取中…" : "本机补最新")
                         .font(.system(size: 12.5, weight: .medium))

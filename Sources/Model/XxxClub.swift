@@ -943,6 +943,16 @@ final class XxxClub: ObservableObject {
             if let s = r.series, !s.isEmpty, d.count >= 10 {
                 have.insert("sd:" + MagnetParse.flatLower(s) + "|" + d)
             }
+            // 老索引里没有 series / vg（服务器那份还是旧格式，或者这一条没被官网核过）：
+            // 拿片名去官网总账认一次。
+            // 少了这一步，站上明明已经搬来的片，顶上那排还标着「站上还没资源」——
+            // 用户点出来的「本来在线区已经有了的资源还提示站上没有资源」就是这条。
+            if (r.series ?? "").isEmpty, (r.vg ?? "").isEmpty,
+               Self.isBigStudio(Self.studioName(r)),
+               let sc = VixenGroupCatalog.shared.match(title: r.title) {
+                have.insert("id:" + sc.id)
+                have.insert("sd:" + MagnetParse.flatLower(sc.series) + "|" + sc.date)
+            }
         }
         // 官网的日期是美国时间。用北京日期卡上限，会把「官网预排的下一场」当成
         // 今天刚发的——用户点出来过：那部 Milfy 是 26 号的，不是今天。
@@ -2015,6 +2025,20 @@ final class XxxClub: ObservableObject {
         }
         ingest(r.items)
         Self.feedAt = Date().timeIntervalSince1970
+
+        // 服务器那份索引停在几天前（这个站给机房 IP 回 502，服务器抓不到新帖）：
+        // 用户点「更新片单」是想看今天的新片，光拉这份旧的等于没更新。
+        // 这里顺手用本机网络补一趟 —— 只有 force（用户亲手点的）才做，自动刷新不打扰。
+        if force {
+            let newest = r.items.compactMap { $0.added.isEmpty ? nil : $0.added }.max() ?? ""
+            if newest < Self.todayText {
+                feedNote = "服务器索引停在 \(newest.isEmpty ? "旧日期" : newest)，正在用本机网络补最新…"
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    _ = await self.refreshFromDevice(quiet: false, detail: 27, budget: 150)
+                }
+            }
+        }
     }
 
     // MARK: - 本机直连补最新（服务器被站点挡住时走这条）
@@ -2050,13 +2074,23 @@ final class XxxClub: ObservableObject {
         var hits: [MagnetHit] = []
         var notes: [String] = []
         var didAutoVerify = false
+        // 手动点「更新片单」：8 个系列各搜一页、每页取 3 条详情。
+        //
+        // 以前这一趟只扫 4K 首页那 12 条详情。站上一天几十条，8 家的新片经常挤不进前 12，
+        // 于是新片永远进不来 —— 用户看到的就是「站上明明有 26.11.25 的 Milfy，
+        // 客户端最新还停在 11.18」。现在按系列名去站上搜，每家都能拿到自己最新的几条。
+        let perPath = quiet ? 0 : 3
+        let paths = quiet ? Self.listPaths(page: 1)
+                          : (Self.seriesPaths() + Self.listPaths(page: 1))
+        let detailCap = quiet ? detail : max(detail, 27)
         let bases = await MagnetSites.reachableFirst(MagnetSites.list(from: StudioWeekly.siteRaw))
         for base in bases {
             let host = URL(string: base)?.host ?? base
             var crawler = MagnetCrawler()
             crawler.onPhase = { [weak self] s in if !quiet { self?.phase = s } }
-            hits = await crawler.browse(base: base, paths: Self.listPaths(page: 1),
-                                        maxDetail: detail, budget: budget)
+            hits = await crawler.browse(base: base, paths: paths,
+                                        maxDetail: detailCap, budget: budget,
+                                        perPath: perPath)
             // 撞上要真点一下的验证页：这一趟只过一次验证
             if hits.isEmpty, crawler.hitChallenge, SiteChallenge.autoVerify, !didAutoVerify {
                 didAutoVerify = true
@@ -2066,8 +2100,9 @@ final class XxxClub: ObservableObject {
                 if await Self.waitVerified(since: before, timeout: 120) {
                     crawler = MagnetCrawler()
                     crawler.onPhase = { [weak self] s in if !quiet { self?.phase = s } }
-                    hits = await crawler.browse(base: base, paths: Self.listPaths(page: 1),
-                                                maxDetail: detail, budget: budget)
+                    hits = await crawler.browse(base: base, paths: paths,
+                                                maxDetail: detailCap, budget: budget,
+                                                perPath: perPath)
                 }
             }
             if !hits.isEmpty { break }
@@ -2778,6 +2813,21 @@ final class XxxClub: ObservableObject {
 
     /// 这类站的分类代号和分页写法换过几次，多试几种比死守一条强。
     /// 列表页候选。第一条是主路径（4K 分类 + 上传时间倒序），后面几条兜底：
+    /// 8 大系列各搜一页：`/torrents/search/4/<系列>?order=desc&sort=uploaded`。
+    ///
+    /// 为什么要按系列搜，而不是只翻 4K 首页：站上 4K 首页一天几十条，八家的片
+    /// 常常不在前几条；用户点「更新片单」就是想知道「官网昨天/今天发的，站上搬来了没有」。
+    /// 按系列名搜，每家都能把自己最新的几条顶到前面来。
+    static func seriesPaths() -> [String] {
+        let order = "?order=desc&sort=uploaded"
+        var out: [String] = []
+        for s in VixenGroupCatalog.seriesNames {
+            let q = s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+            out.append("/torrents/search/4/\(q)\(order)")
+        }
+        return out
+    }
+
     static func listPaths(page: Int) -> [String] {
         let order = "?order=desc&sort=uploaded"
         let cat4K = "4"

@@ -51,10 +51,18 @@ enum CloudFrameCover {
         gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
         gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
 
-        var at = CMTime(seconds: 40, preferredTimescale: 600)
+        // 片头常常是 logo / 黑场 / 片商 logo：往 20% 或 90 秒那儿截，短的取中间。
+        // 以前是 min(40, 15%)：40 秒上下正是片头淡入，截出来一片黑，
+        // 卡片看着就是「没有封面」。
+        var at = CMTime(seconds: 90, preferredTimescale: 600)
         if let dur = try? await asset.load(.duration), dur.seconds.isFinite, dur.seconds > 6 {
-            let target = min(40.0, max(3.0, dur.seconds * 0.15))
-            at = CMTime(seconds: target, preferredTimescale: 600)
+            let target: Double
+            if dur.seconds < 90 {
+                target = dur.seconds * 0.45
+            } else {
+                target = min(300.0, max(75.0, dur.seconds * 0.2))
+            }
+            at = CMTime(seconds: min(target, max(1, dur.seconds - 2)), preferredTimescale: 600)
         }
         // forTimes 只传了一个时间点，回调只会来一次
         let cg: CGImage? = await withCheckedContinuation { cont in
@@ -109,7 +117,9 @@ final class CloudFrameQueue: ObservableObject {
         let pc = pickcode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pc.count >= 8, pc.count <= 40 else { return }
         guard !done.contains(pc), !busy.contains(pc) else { return }
-        if let t = failed[pc], Date().timeIntervalSince(t) < 600 { return }
+        // 失败 2 分钟后允许再试。以前是 10 分钟：115 登录态刚恢复、或者网络抖一下，
+        // 那一格就要空十分钟，用户看到的就是「合集区封面一直不显示」。
+        if let t = failed[pc], Date().timeIntervalSince(t) < 120 { return }
         guard !pending.contains(pc) else { return }
         guard pending.count < 600 else { return }
         pending.append(pc)

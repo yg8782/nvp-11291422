@@ -1173,7 +1173,7 @@ final class MagnetCrawler {
     /// 所以走这条：加载 `/torrents/browse/{分类}` → 逐条进详情页取磁力和封面。
     /// 列表页本身就把磁力挂在页面上的站（少数）就省掉详情页那一趟。
     func browse(base rawBase: String, paths: [String], maxDetail: Int,
-                budget: Double) async -> [MagnetHit] {
+                budget: Double, perPath: Int = 0) async -> [MagnetHit] {
         deadline = Date().addingTimeInterval(max(25, budget))
         hitChallenge = false
         defer { close() }
@@ -1227,7 +1227,11 @@ final class MagnetCrawler {
             // 二：列表页只给详情页链接 → 一条条进详情页取
             let entries = await grabEntries()
             guard !entries.isEmpty else { continue }
-            let need = min(entries.count, max(1, maxDetail - out.count))
+            // perPath > 0：每个列表页各给几条详情配额。
+            // 8 大系列各搜一页时用这个 —— 否则第一家就把配额吃光，
+            // 剩下七家的新片一条都进不来（用户说的「只更新某几家」）。
+            let quota = perPath > 0 ? perPath : (maxDetail - out.count)
+            let need = min(entries.count, max(1, quota))
             say("这页 \(entries.count) 条，取前 \(need) 条的磁力…")
             for e in entries.prefix(need) {
                 guard Date() < deadline else { break }

@@ -276,6 +276,13 @@ final class Cloud115: @unchecked Sendable {
         loginCachedResult = nil
         loginCheckedAt = .distantPast
         loginCheckLock.unlock()
+        // 刚换了一份新的登录态：之前那句「115 说这份不行」就作废了。
+        // 这一步不在登录页清，是因为登录可能来自扫码页 / 网页 / 密码三条路，
+        // 统一在这里收口，任何一条路成功都算恢复。
+        let how = "已登录 · " + Cloud115Session.shared.originText
+        DispatchQueue.main.async {
+            Cloud115AutoLogin.shared.markLoginRestored(how)
+        }
     }
 
     func clearCookie() {

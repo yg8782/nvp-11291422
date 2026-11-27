@@ -385,6 +385,9 @@ struct Login115QRView: View {
         // 身份一定跟着这张码走：电脑端的码用电脑端身份，App 端的码用 App 身份，
         // 两边混了 115 会当成换了设备。
         Cloud115.shared.saveCookie(cookie, ua: ua, origin: "qr")
+        // 扫完立刻把「登录失效」这个标记撤掉：不然这一页关了，播放页还按失效处理，
+        // 下一部片又弹扫码（用户说的「看一个片扫一次」）。
+        Cloud115AutoLogin.shared.markLoginRestored("已登录 · 扫码登录")
 
         ToastHub.shared.show("115 已登录，登录态存在本机 ✓")
         tip = "登录成功 · 扫这一次就够了，以后不用再扫"
