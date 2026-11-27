@@ -1644,9 +1644,11 @@ struct VideoCard: View {
                     .font(.system(size: titleSize, weight: .semibold))
                     .foregroundColor(Theme.gold.opacity(0.95))
             }
-            return Text("无番号")
-                .font(.system(size: titleSize - 1, weight: .medium))
-                .foregroundColor(Theme.text.opacity(0.45))
+            // 认不出番号的：这一行就空着。
+            // 以前写「无番号」——一屏二十来张卡里有七八张顶着同样的三个字，
+            // 扫过去全是噪音，反而看不出哪张有番号。空着跟有番号的卡一样对齐，
+            // 详情页里还有完整文件名可看。
+            return Text("")
         }
         let name = item.titleWithoutCode
         let base = Text(name.isEmpty ? item.displayTitle : name)

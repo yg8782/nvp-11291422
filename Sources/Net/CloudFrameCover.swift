@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import AVFoundation
+import CoreGraphics
 
 /// 115 条目的「视频画面封面」。
 ///
@@ -11,6 +12,11 @@ import AVFoundation
 ///
 /// 现在的规矩：站上/厂商那边都拿不到图，就从**这条视频自己的画面**里截一帧。
 /// 一次最多两张、失败只试一次，截到的存本地，之后断网也有图。
+///
+/// 2026-11-28：截到了不等于能看。用户截图上「LTXDA 合集」那一格，黑卡和
+/// 「黑底一行字」的卡挨着正常卡排在一起 —— 那些都是截帧截在了黑场 / 字幕卡 / 片尾。
+/// 现在改成：**截到的这一帧先打分，黑场、纯色、黑底字幕一律不算数，换几个时间点重截**；
+/// 以前存下的黑帧（文件小得可疑的那种）也会在下次读到时作废、重新截。
 enum CloudFrameCover {
 
     static var dir: URL? {
@@ -28,57 +34,205 @@ enum CloudFrameCover {
         return d.appendingPathComponent(name + ".jpg")
     }
 
-    /// 已经截好的那一帧（没有就 nil）
+    /// 已经截好的那一帧（没有就 nil）。
+    ///
+    /// 顺手做一次**极便宜**的体检：720 宽的 JPEG，一张正常的画面起码四五十 KB；
+    /// 纯黑 / 黑底一行字的帧压出来只有十来个 KB。小于这个坎的直接删掉当不存在，
+    /// 卡片会重新排队去截 —— 不然这种黑帧一旦存下来就是永久的黑卡。
+    ///
+    /// 结果缓存 20 秒：一屏一千多张卡每帧都会问一次，不缓存就是每帧上千次系统调用
+    /// （`localCoverExistsCached` 那边专门为此加过一层，这里同理）。
+    /// 截到新图时会 invalidate 掉对应条目，不会卡住新图。
     static func existing(_ pickcode: String) -> URL? {
+        let now = Date()
+        lock.lock()
+        if let m = memo[pickcode], m.until > now {
+            lock.unlock()
+            return m.url
+        }
+        lock.unlock()
+
+        let r = checkOnDisk(pickcode)
+
+        lock.lock()
+        if memo.count > 4000 { memo.removeAll() }
+        memo[pickcode] = (r, now.addingTimeInterval(20))
+        lock.unlock()
+        return r
+    }
+
+    /// 截到新图 / 删掉旧图之后调一下，让 `existing` 立刻看到新状态。
+    static func invalidate(_ pickcode: String) {
+        lock.lock()
+        memo.removeValue(forKey: pickcode)
+        lock.unlock()
+    }
+
+    private static let lock = NSLock()
+    private static var memo: [String: (url: URL?, until: Date)] = [:]
+
+    private static func checkOnDisk(_ pickcode: String) -> URL? {
         guard let f = file(for: pickcode) else { return nil }
-        guard FileManager.default.fileExists(atPath: f.path) else { return nil }
+        let path = f.path
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? nil
+        if let n = size, n < minBytes {
+            try? FileManager.default.removeItem(at: f)
+            return nil
+        }
         return f
     }
 
+    /// 一帧的最低可用分。低于它就算「这不是封面」。
+    private static let minScore = 20.0
+
+    /// 低于这个字节数的旧帧一律当黑帧。720×720 的正常画面再怎么压也不会这么小。
+    private static let minBytes = 22_000
+
     /// 从 115 那条流里截一帧。
     ///
-    /// 片头常常是 logo / 黑场，往 15% 或 45 秒那儿截；短片段往前退。
-    /// 用直连地址，不走本机中转（截一张图没必要起本地服务）。
+    /// 先截 20% 那一枪：截到好画面就直接用，不再多花流量。
+    /// 截到黑场 / 字幕卡（这种情况在老片源和欧美破解片上很常见），
+    /// 再从 12% 到 75% 补几个点，挑分最高的那帧。
     static func grab(_ pickcode: String) async -> URL? {
         guard let dest = file(for: pickcode) else { return nil }
-        if FileManager.default.fileExists(atPath: dest.path) { return dest }
-        guard let url = try? await Cloud115.shared.directPlayURL(pickcode: pickcode) else { return nil }
 
+        // 已经截过的：先验一遍画面。以前的版本只判「文件在不在」，
+        // 一张黑帧存下来就永远是黑卡 —— 用户截图里那几张黑封面就是这么留下的。
+        if FileManager.default.fileExists(atPath: dest.path) {
+            if let d = try? Data(contentsOf: dest),
+               let img = UIImage(data: d),
+               let cg = img.cgImage,
+               frameScore(cg) >= minScore {
+                return dest
+            }
+            try? FileManager.default.removeItem(at: dest)
+            invalidate(pickcode)
+        }
+
+        guard let url = try? await Cloud115.shared.directPlayURL(pickcode: pickcode) else { return nil }
         let asset = AVURLAsset(url: url)
+        let dur = (try? await asset.load(.duration))?.seconds ?? 0
+
+        // 第一枪。时长读不出来时不要盲截 90 秒 —— 那正好落在片商 logo / 水印幕上，
+        // 用户截图里那几张「满屏水印的封面」就是这么来的。时长不明就直接进补点。
+        if let t = primaryTime(duration: dur),
+           let cg = await shot(asset: asset, at: t),
+           frameScore(cg) >= minScore {
+            return save(cg, to: dest, pickcode: pickcode)
+        }
+
+        // 第一枪不行：补点重截，挑最好的那一帧
+        var best: (cg: CGImage, score: Double)? = nil
+        for t in fallbackTimes(duration: dur) {
+            guard let cg = await shot(asset: asset, at: t) else { continue }
+            let s = frameScore(cg)
+            if best == nil || s > best!.score { best = (cg, s) }
+            // 够好就收手，别为了零点几分的差距再拉几段码流
+            if s >= minScore * 2.5 { break }
+        }
+        guard let pick = best, pick.score >= minScore else { return nil }
+        return save(pick.cg, to: dest, pickcode: pickcode)
+    }
+
+    /// 片头常常是 logo / 黑场 / 水印幕，往 20% 或 90 秒那儿截；短片段取中间偏后。
+    /// 时长读不出来（115 直链刚生成、moov 还没解析完）就返回 nil，别猜时间点。
+    private static func primaryTime(duration: Double) -> Double? {
+        guard duration.isFinite, duration > 6 else { return nil }
+        if duration < 90 { return duration * 0.45 }
+        return min(300.0, max(75.0, duration * 0.2))
+    }
+
+    /// 第一枪没截到能看的画面时的补点。避开片头 logo 与片尾字幕。
+    /// 时长不明就用绝对时间点：这类合集里多是成品长片，三分钟往后基本都进正片了。
+    private static func fallbackTimes(duration: Double) -> [Double] {
+        guard duration.isFinite, duration > 8 else { return [240, 600, 900, 1500] }
+        let tail = max(2.0, duration - 2)
+        return [0.12, 0.3, 0.45, 0.6, 0.75].map { min(max(2.0, duration * $0), tail) }
+    }
+
+    private static func shot(asset: AVAsset, at seconds: Double) async -> CGImage? {
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 720, height: 720)
         gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
         gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
-
-        // 片头常常是 logo / 黑场 / 片商 logo：往 20% 或 90 秒那儿截，短的取中间。
-        // 以前是 min(40, 15%)：40 秒上下正是片头淡入，截出来一片黑，
-        // 卡片看着就是「没有封面」。
-        var at = CMTime(seconds: 90, preferredTimescale: 600)
-        if let dur = try? await asset.load(.duration), dur.seconds.isFinite, dur.seconds > 6 {
-            let target: Double
-            if dur.seconds < 90 {
-                target = dur.seconds * 0.45
-            } else {
-                target = min(300.0, max(75.0, dur.seconds * 0.2))
-            }
-            at = CMTime(seconds: min(target, max(1, dur.seconds - 2)), preferredTimescale: 600)
-        }
+        let at = CMTime(seconds: max(0.5, seconds), preferredTimescale: 600)
         // forTimes 只传了一个时间点，回调只会来一次
-        let cg: CGImage? = await withCheckedContinuation { cont in
+        return await withCheckedContinuation { cont in
             gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: at)]) { _, img, _, _, _ in
                 cont.resume(returning: img)
             }
         }
-        guard let cg else { return nil }
+    }
+
+    private static func save(_ cg: CGImage, to dest: URL, pickcode: String) -> URL? {
         let img = UIImage(cgImage: cg)
         guard let data = img.jpegData(compressionQuality: 0.86) else { return nil }
         do {
             try data.write(to: dest, options: .atomic)
+            invalidate(pickcode)
             return dest
         } catch {
             return nil
         }
+    }
+
+    /// 这一帧能不能当封面。
+    ///
+    /// 做法：缩到 32×32 读像素，看三件事 ——
+    ///   · 平均亮度：太黑（黑场）太白（白场）都不算；
+    ///   · 暗像素占比：黑底+一行白字的字幕卡，平均值勉强及格，但八成以上是黑的；
+    ///   · 亮度标准差：一片纯色（没画面的转场帧）标准差接近 0。
+    /// 剩下的按「色彩饱和度 + 层次感」打分，越有画面分越高。
+    ///
+    /// 只用来在**同一条片子的几帧之间挑**，不是拿绝对好坏去卡片源，
+    /// 所以阈值压得很低 —— 宁可用一帧偏暗的正片，也不要把整格空着。
+    static func frameScore(_ cg: CGImage) -> Double {
+        let w = 32, h = 32
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let drew: Bool = buf.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress,
+                                      width: w, height: h,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew else { return 0 }
+
+        var lumaSum = 0.0
+        var lumaSqSum = 0.0
+        var satSum = 0.0
+        var dark = 0.0
+        let n = Double(w * h)
+        for i in 0..<(w * h) {
+            let r = Double(buf[i * 4])
+            let g = Double(buf[i * 4 + 1])
+            let b = Double(buf[i * 4 + 2])
+            let l = 0.299 * r + 0.587 * g + 0.114 * b
+            lumaSum += l
+            lumaSqSum += l * l
+            let mx = max(r, max(g, b))
+            let mn = min(r, min(g, b))
+            satSum += mx > 1 ? (mx - mn) / mx : 0
+            if l < 26 { dark += 1 }
+        }
+        let mean = lumaSum / n
+        let variance = max(0, lumaSqSum / n - mean * mean)
+        let sd = variance.squareRoot()
+        let sat = satSum / n
+        let darkRatio = dark / n
+
+        if mean < 30 || mean > 226 { return 0 }   // 黑场 / 白场
+        if darkRatio > 0.80 { return 0 }          // 黑底一行字：八成以上是黑的
+        if sd < 6 { return 0 }                    // 纯色转场帧
+        var score = sat * 90 + min(sd, 50)
+        if mean > 55 && mean < 195 { score += 15 }
+        return score
     }
 }
 
