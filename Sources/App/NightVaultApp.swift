@@ -17,7 +17,6 @@ struct NightVaultApp: App {
 
     /// 首帧壳：true = 屏幕上还只有那一层静态背景。
     /// 壳出现（onAppear）后下一拍置 false，再把真界面挂上去（4.336/386）。
-    @State private var bootShell = true
 
     init() {
         // 闪退兜底：崩溃那一刻把信号 / 异常也写进留痕（原来只会停在最后一步，分不清是哪一种死法）
@@ -88,23 +87,10 @@ struct NightVaultApp: App {
             ZStack {
                 Theme.bg.ignoresSafeArea()
 
-                // 4.336/386：**首帧只画这个壳。**
-                //
-                // iOS 的 10 秒预算是给「第一次画面更新」的。之前这一帧里要摆的是
-                // 整棵主界面（根视图 + 分类条 + 卡片墙 + 各种覆盖层），
-                // 数据一多、机器一老，这一帧就要几秒甚至十几秒；超了系统直接收进程
-                // —— 用户看到的就是「点开闪一下回桌面」，连崩溃报告都不一定有。
-                // 现在首帧只画背景 + 一行字（几十毫秒），壳的 onAppear 之后下一拍
-                // 再把真界面挂上去；那时候看门狗已经不管「首个场景更新」了。
-                // 安全模式（上一轮没活下来）下连壳都不画：这一轮本来就没什么数据要加载，
-                // 直接上真界面。这样万一「壳换真界面」这一步有毛病，也还有一条活路能进设置。
-                if bootShell && !BootGate.shared.safeMode {
-                    BootShellView(done: $bootShell)
-                        .transition(.opacity)
-                } else {
-                // 这一层必须显式包 ZStack：下面是好几个互相重叠的覆盖层
-                // （主界面 / 遮挡 / 自动登录 / 安全模式条 / toast），
-                // 直接罗列在分支里不会叠在一起。
+                // 4.338/388：**第一帧就是真界面**（启动壳已删）。
+                // 上一版那层壳是为了绕开「首个场景更新 10 秒预算」，但它本身
+                // 引进了一个更糟的问题：壳换真界面这一步在真机上没发生，
+                // 画面就永久停在「正在打开…」。宁可让第一帧轻一点，也不留这层翻不动的壳。
                 ZStack {
                 if security.unlocked {
                     RootView()
@@ -145,8 +131,7 @@ struct NightVaultApp: App {
                     .transition(.opacity)
                     .allowsHitTesting(false)
                 }
-                }   // ← 内层 ZStack
-                }   // ← 首帧壳之后挂的真界面（4.336/386）
+                }
             }
             .environmentObject(store)
             .preferredColorScheme(.dark)
@@ -160,18 +145,15 @@ struct NightVaultApp: App {
                 }
             }
             .task {
-                // 首帧兜底：onAppear 万一来不及，这里也放一次（幂等）
+                // 4.338/388：**启动壳整套删掉。**
+                // 386 真机事故：屏幕上永远停在「正在打开…」——那层壳只是个临时画面，
+                // 换成真界面要靠一次状态翻转；翻转在真机上没发生，就永远停在那儿。
+                // 现在第一帧直接就是真界面（383 那版结构，真机上确实能挂上），
+                // 「首帧太重」这件事改用「挂上之后 0.9 秒再放重活」来解决，不再靠壳垫。
                 BootGate.shared.release()
-                // 4.337/387：壳 → 真界面这一步必须有兜底。
-                // 386 真实事故：屏幕上永远停在「正在打开…」。壳的 onAppear 里那一拍
-                // 万一被别的东西挡住，这里 0.4 秒后强推一次；真界面挂上之后
-                // RootView.onAppear 会调 markUIUp，重活才跟着放出去。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    if bootShell {
-                        NVTrace.mark("boot-shell-forced", "0.4s 兜底强推真界面")
-                        bootShell = false
-                    }
-                }
+                // 先让这一帧提交出去，再干启动期的杂活：
+                // NVTrace/账号防护这些虽然不重，但都在主线程上，没必要跟第一帧抢。
+                try? await Task.sleep(nanoseconds: 60_000_000)
                 // 崩溃留痕：上一次要是没正常退到后台，说明是被系统收掉的，
                 // 把「停在哪个动作」写进日志，设置页能一键复制。
                 NVTrace.launchCheck()

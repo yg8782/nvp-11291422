@@ -119,7 +119,12 @@ final class BootGate {
         let spent = Int(Date().timeIntervalSince(startedAt) * 1000)
         lock.unlock()
         NVTrace.mark("boot-ui-up", "真界面挂上 · 起来 \(spent)ms")
-        flushIfNeeded(reason: "界面已挂上")
+        // 4.338/388：挂上之后先让这一帧真提交出去（0.9 秒），再放重活。
+        // 386 是「挂上就放」，等于跟卡片墙首帧挤同一帧；真机上主线程一被按住，
+        // 连外壳都换不过来，看上去就是永久停在启动画面。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.flushIfNeeded(reason: "界面已挂上 +0.9s")
+        }
     }
 
     /// 把排队的重活放出去。每件之间隔 80ms，不挤在同一个主线程时间片里。
@@ -137,7 +142,7 @@ final class BootGate {
         // 第一件再等 0.4 秒：真界面刚挂上，先让它至少提交出一帧、把「正在打开…」换掉，
         // 再往上压 14416 条合并那种整库批活。以前是零延迟，等于挂载和批活挤在同一帧。
         for (i, f) in list.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 + Double(i) * 0.12) { f() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.2) { f() }
         }
     }
 

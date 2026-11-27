@@ -38,7 +38,9 @@ struct RootView: View {
     @ObservedObject private var localOnly = LocalOnlyMode.shared
     /// 片墙一次渲染多少张卡。滑到底部的哨兵再放下一批（见 renderedItems）。
     /// 一千多部一次交给 ForEach，光备数据在 A10X 上就是肉眼可见的一下卡。
-    @State private var renderCap = NVDevice.compact ? 90 : 150
+    /// 4.338/388：一开始一条卡都不建，第一帧只有顶栏和背景，卡片随后分批铺上屏。
+    /// 以前一上来就 150 张卡 + 150 次封面解码塞在首帧里，老 iPad 上能卡好几秒。
+    @State private var renderCap = 0
     /// 上一轮整个进程被打死时留下的那一行（crash-signal 11 · 最后一步 xxx）。
     /// 装上新版还闪的话，顶上这条红条点一下就能复制发过来 —— 不用再翻设置、更不用猜。
     @State private var crashLine = ""
@@ -147,6 +149,14 @@ struct RootView: View {
             // 386 是「壳一出现就放行」，结果片墙那条重活抢在挂载前面把主线程按住，
             // 屏幕上就永远停在「正在打开…」。
             BootGate.shared.markUIUp()
+        }
+        // 4.338/388：卡片分批放出去——0.45 秒先一小批，再 0.45 秒铺满。
+        // 这样「界面出来了」这件事永远先发生，「卡片很多」永远在后面。
+        .task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            renderCap = NVDevice.compact ? 40 : 60
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            renderCap = NVDevice.compact ? 90 : 150
         }
         .task {
             NVTrace.markOnce("boot-refresh-start", "boot-refresh-start")
