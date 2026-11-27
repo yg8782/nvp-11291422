@@ -1,3 +1,37 @@
+# 夜匣 · 当前状态（2026-11-27 · 4.342.0 / 392）
+
+## 本轮（392）改了什么 · 抓取中转
+
+### 背景
+站点给机房 IP 回 502，服务器抓不动，片墙索引只能停在「还能抓到」的那天。
+方案定的是 1 + 4：家里常开的安卓手机每天跑一次抓取；iPad 点「更新片单」时用本机网络抓。
+两者都需要一个「把抓到的送回去」的入口 —— 这就是这一版加的。
+
+### 新站：抓取中转
+- 地址 `https://nv-ingest-k7m3.web.zaka.live`（配置项 `xxxclub.ingest`）。
+- 表 `xc_batches`：一批一条记录，字段 `day / device / n / payload(json) / key`。
+  - 读：公开（客户端读片单时要用）。
+  - 写：`createRule` / `updateRule` 校验 `key`，没钥匙写不进（实测 400）。
+  - `payload` 存的就是 `nv-xxxclub.json` 同构的条目数组，读回来不用转格式。
+  - 中转页 `/` 列出每批「谁送的 / 哪天 / 几条 / 什么时候」。
+
+### 客户端（392）
+- 新文件 `Sources/Net/XxxClubIngest.swift`：`push()` 上传、`recent()` 拉增量、失败落盘等下次补送。
+- `refreshFromDevice` 抓完（`merge` + `save` 之后）把这一批 push 上去。
+- `refreshFeed` 读完服务器索引后 `recent()` 拉增量并 `ingest` 合并 —— 换设备/重装也能看到同一批新片。
+- 脏数据挡在 `isClean`：只认 40 位 hex infohash + magnet 前缀，中转是公开读的，别人乱灌进不来。
+- 新增两个配置项：`xxxclub.ingest`、`xxxclub.ingestkey`；`builtinVersion` → 2026.11.27.1。
+
+### 手机端（安卓 / Termux）
+- `nv-phone-crawl.py`：8 大系列各搜第一页 → 取详情 → 只要 4K + 厂牌命中才收 → 分批送中转。
+- `check` 模式只看连通性；`loop` 模式每 6 小时一次；已送过的记在 `~/nv-crawl-seen.json`，不重复发。
+- 只用标准库，Termux 里 `pkg install python` 即可。
+
+### 验证
+- 中转站：公开读 200、带钥匙写 200、无钥匙写 400（三样都实测过）。
+- 编译 success；模拟器自检 success。
+- ⚠️ 手机脚本的抓取部分在本机跑不了（机房 IP 被站 502），只能到手机上实测。
+
 # 夜匣 · 当前状态（2026-11-27 · 4.340.0 / 390）
 
 ## 本轮（390）改了什么
