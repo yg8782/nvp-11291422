@@ -1368,7 +1368,7 @@ final class XxxClub: ObservableObject {
     }
 
     /// 两个身份串是不是同一部片（同一部片的不同版本可以共用一张图）。
-    nonisolated private static func sameLeaseFilm(_ a: String, _ b: String) -> Bool {
+    private static func sameLeaseFilm(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
         func split(_ s: String) -> (head: String, tokens: [String]) {
             let p = s.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
