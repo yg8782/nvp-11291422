@@ -1,4 +1,39 @@
-# NightVault · 当前状态（2026-11-28 · 4.361.0 / 411）
+# NightVault · 当前状态（2026-11-29 · 4.362.0 / 412）
+
+## 本轮（412）· 封面错识 + 黑卡
+
+用户口径：「1 封面错识或不显示」（他列表里的第 1 项，后面还有二十几项没说完）。
+实证：DrDaddyPOV 23 11 01 / ElegantAngel 26 08 06 / MomDrips 26 06 05 三部**不同的片**，
+卡片上是**同一帧画面**。错识的根不是「图配错档」，是「图这一侧从来没人管重复」。
+
+**改动**
+1. 新增 `Sources/Net/CoverDupGuard.swift`：64 位 dHash 感知指纹（9×8 灰度相邻比较，抗裁切缩放）
+   + 持久化 `Caches/nv-cover-dup.json`（owners / bad / rejects）。
+   `claim(hash:owner:) -> {fresh, sameOwner, otherOwner}`、`releaseOthers`、`markBad`、`stats`、`reset`。
+2. `CoverStore.save()` 加判重：落盘前用**下载回来的原图**算指纹（不能等裁完再算——
+   同一张源图在日区裁 147:200、欧美区裁 1256:704，裁完 hash 就不同了）。
+   已归别片 → `return nil` 交给下一路来源；写成功后 `releaseOthers(owner:)`。
+   `allowDup: true` 的两处：**占位卡**（程序画的，不同片长得几乎一样，判重会把第二部片直接拒掉）、
+   **用户手动换封面**（`saveAsCover`，他要哪张就是哪张）。
+3. `purgeDuplicatesIfNeeded()`：一次性按指纹清库。同一 hash 落到 ≥2 个不同 key 的**全部删掉**
+   （能落到多部片上说明它本来就对不上任何一部），删完让它们去截自己的画面。
+   挂在整库批活第 6 步，跑完 `lastFail` 报「清掉 N 张错图（M 组重复）」。
+4. 专区卡片（`SophiaSpecialView`）：
+   - `onAppear` 的截帧请求从「`coverURL == nil` 才截」改成「没有**真**封面就截」
+     （`CoverStore.hasRealCover` + `CloudFrameCover.existing` 一起判）。
+     原来占位卡也是「有地址」，一旦画了占位卡就再也不截帧，那一格永远停占位。
+   - `CoverImage` 加 `onPrimaryFail`：地址有、图却下不下来（图床没有 / 返一段网页）时
+     先 `claim(force: true)` 再排一次截帧。这种黑卡以前地址不是 nil，谁都不知道它失败了。
+5. `CloudFrameQueue`：同一部片**一天最多试 3 次**（`nv.cloudframe.tries`，按天分桶）。
+   4K 拉流不便宜，一天点开十次专区不该变成十轮拉流。
+
+**验证到哪一步**
+- 本机无 Xcode / 无 iOS SDK：`check.swift.py` 静态检查 121 个文件 · 语法 0 问题。
+- 出包：私有仓 Actions 仍 2 秒失败（额度空），走临时公开仓 `workflow_dispatch`。
+- 真机没验（无 iPad、无用户 115 账号）：装完看「清掉 N 张错图」那行 + 黑卡是否补上画面。
+
+# 夜匣 · 旧记录 · 4.361.0 / 411
+
 
 ## 本轮（411）· 115 保管端
 

@@ -53,6 +53,7 @@ targets:
       - path: Sources/Model/VideoItem.swift
       - path: Sources/Net/CloudFrameCover.swift
       - path: Sources/Net/CoverDemandGate.swift
+      - path: Sources/Net/CoverDupGuard.swift
       - path: Sources/Net/CoverMirror.swift
       - path: Sources/Net/CoverPlaceholder.swift
       - path: Sources/Net/CoverStore.swift

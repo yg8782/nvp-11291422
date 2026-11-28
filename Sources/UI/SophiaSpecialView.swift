@@ -252,7 +252,7 @@ struct SophiaSpecialView: View {
                                        // 谁也看不出它其实失败了。现在回来补一轮：先让封面库再找一次别的源，
                                        // 顺带排一次截帧。只回一次，不会跟着重绘反复触发。
                                        onPrimaryFail: {
-                                           store.claim(it, force: true)
+                                           CoverStore.shared.claim(it, force: true)
                                            if needsFrame(it) { frames.request(it.id) }
                                        },
                                        maxPixel: 760, tallFit: true)
@@ -322,7 +322,7 @@ struct SophiaSpecialView: View {
     /// 还缺一张自己的画面吗？（本地已有截帧 / 已经有真封面都不缺）
     private func needsFrame(_ it: VideoItem) -> Bool {
         if CloudFrameCover.existing(it.id) != nil { return false }
-        return !store.hasRealCover(it)
+        return !CoverStore.shared.hasRealCover(it)
     }
 
     /// 卡片封面：站上有官图就用官图；没有就用本地截好的那一帧（视频画面）。
