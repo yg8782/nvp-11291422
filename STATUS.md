@@ -29,7 +29,13 @@
 
 **验证到哪一步**
 - 本机无 Xcode / 无 iOS SDK：`check.swift.py` 静态检查 121 个文件 · 语法 0 问题。
-- 出包：私有仓 Actions 仍 2 秒失败（额度空），走临时公开仓 `workflow_dispatch`。
+- 出包：私有仓 Actions 仍 2 秒失败（额度空），走临时公开仓 `nvp-221107` 的 push 触发，
+  run 46195750399（head bcd9b41）全绿。第一次 run 编译失败过一次：新文件没登记进 `project.yml`
+  （工程用显式文件清单）+ `store.claim` 写错成 AppStore 上的方法，两处都改掉了。
+  产物 `output/NightVault_4.362.0_412.ipa` · 37,284,622 字节 · md5 d6edf6a6260bcb3ba4ceee50866b391c
+  · Info.plist = 4.362.0 / 412 · minOS 16.0 · com.nightvault.player；包内无 115 登录态 / 数据库。
+  二进制里能查到 CoverDupGuard / nv.cover.dup.purge / nv.cloudframe.tries，新代码确实进包。
+- 临时公开仓内容已清空（空树，壳还在，账号无删库权限）。
 - 真机没验（无 iPad、无用户 115 账号）：装完看「清掉 N 张错图」那行 + 黑卡是否补上画面。
 
 # 夜匣 · 旧记录 · 4.361.0 / 411
