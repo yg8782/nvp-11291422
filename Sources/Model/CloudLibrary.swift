@@ -627,14 +627,17 @@ final class CloudLibrary {
 
     /// 「电报卡卡欧美中文字幕视频」这一类目录：115 里那一格专区专属的来源。
     ///
-    /// 认法：目录名里有「卡卡」，并且带「字幕 / 中字 / 欧美」其中任意一个
-    /// （实际目录叫「电报卡卡欧美中文字幕视频」，卡卡是中转频道名，后面跟着品类）。
-    /// 这类目录里的片一律算欧美片，也不再按片名逐条降级成日本片。
+    /// 认法（4.356.0 放宽）：目录名里有「卡卡」（或拉丁写法 kaka）就算，
+    /// 不再强求同时带「字幕 / 中字 / 欧美」。
+    /// 以前多这一道门槛，用户把目录改名成「卡卡」「卡卡合集」「卡卡字幕」之外
+    /// 的写法（比如「卡卡归档」「卡卡 2026」）就整格扫不到，界面还提示「可能改名」——
+    /// 结果确实改了名，却因为新名字不达标一直认不出来。
+    /// 一个网盘里叫「卡卡」的目录基本只有这一个来源，放宽的风险可控。
     nonisolated static func isKakaSeries(_ name: String) -> Bool {
         let s = name.lowercased()
-        guard s.contains("卡卡") else { return false }
-        return s.contains("字幕") || s.contains("中字") || s.contains("sub")
-            || s.contains("中文") || s.contains("欧美")
+        if s.contains("卡卡") { return true }
+        let flat = s.filter { $0.isLetter || $0.isNumber }
+        return flat.contains("kaka")
     }
 
     /// 115 里「Sophia Locke / 索菲娅」这类目录：她本人的片都收在这儿。
@@ -1217,10 +1220,45 @@ final class CloudLibrary {
             }
         }
 
+        // 根目录只列一次（4.356.0）。
+        // 115 的风控是按请求次数累加的。以前这一段把 cid=0 连列了五遍
+        // （国产 / 欧美 / 卡卡 / TVB / LTXDA 各一遍），排到后面那几遍经常
+        // 超时或被挡 ——「卡卡」「LTXDA 合集」这两个最后的探测就静默失败，
+        // 界面上却写成「没找到那个文件夹（可能改名或挪了位置）」。
+        // 用户看到的是假消息，真正的毛病是自己把自己限流了。
+        // 声明放在 do 外面：后面那两条自查记录要拿它区分「根目录没列出来」和「真没这个名字」。
+        var rootFolders: [CloudFile]? = nil
+        var rootFail = ""
+
         do {
+            do {
+                rootFolders = try await Cloud115.shared.listFolder(cid: "0").folders
+            } catch {
+                rootFail = error.localizedDescription
+                // 只重试这一次：115 罚得越打越久，硬打只会更糟
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let again = try? await Cloud115.shared.listFolder(cid: "0") {
+                    rootFolders = again.folders
+                    rootFail = ""
+                }
+            }
+            if let rootFolders {
+                // 诊断日志里留一份根目录清单：万一哪天真改名了，能直接看出现在叫什么
+                NVTrace.note("root-list · 115 根目录 \(rootFolders.count) 个文件夹："
+                             + rootFolders.map(\.name).joined(separator: " / "))
+            } else {
+                // 根目录没列出来：不能说「文件夹没了」，这一轮也不能拿去对账
+                hadFailure = true
+                NVTrace.note("root-list-fail · 115 根目录没列出来：\(rootFail)")
+            }
+
             if targets.isEmpty {
-                let (folders, _) = try await Cloud115.shared.listFolder(cid: "0")
-                for f in folders {
+                guard let rootFolders else {
+                    progressText = "115 根目录这次没列出来（网络或被挡），稍后会自动再试"
+                    save()
+                    return 0
+                }
+                for f in rootFolders {
                     if let src = CloudLibrary.sourceOf(f.name) {
                         targets.append((f.pickcode, f.name, src))
                     } else if WesternScene.westernFolder(f.name) {
@@ -1237,8 +1275,8 @@ final class CloudLibrary {
             } else if !targets.contains(where: { $0.src == "国产" }) {
                 // 挂了别的目录、没挂国产的：根目录里要是有国产文件夹，顺手补扫一遍，
                 // 不然国产专区永远空着，还得你自己想到去挂它
-                if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
-                    for f in rootList.folders where CloudLibrary.sourceOf(f.name) == "国产" {
+                if let rootList = rootFolders {
+                    for f in rootList where CloudLibrary.sourceOf(f.name) == "国产" {
                         if !targets.contains(where: { $0.cid == f.pickcode }) {
                             targets.append((f.pickcode, f.name, "国产"))
                         }
@@ -1247,8 +1285,8 @@ final class CloudLibrary {
             }
             // 欧美文件夹同样补一遍：挂在别的目录上的人，欧美区也不该是空的
             if !targets.contains(where: { $0.src == "欧美" }),
-               let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
-                for f in rootList.folders where WesternScene.westernFolder(f.name) {
+               let rootList = rootFolders {
+                for f in rootList where WesternScene.westernFolder(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name, "欧美"))
                     }
@@ -1256,8 +1294,8 @@ final class CloudLibrary {
             }
             // 「电报卡卡欧美中文字幕视频」那个文件夹：根目录里有就必须扫，
             // 不管上面挂没挂别的欧美目录——这一格的片只从它来
-            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
-                for f in rootList.folders where CloudLibrary.isKakaSeries(f.name) {
+            if let rootList = rootFolders {
+                for f in rootList where CloudLibrary.isKakaSeries(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name, "欧美"))
                     }
@@ -1266,8 +1304,8 @@ final class CloudLibrary {
 
             // 「历年欧美TVB 4K 中文合集」那个文件夹：跟卡卡一样，网盘里有就必须扫，
             // 不管上面挂了哪些目录——这一格的片只从它来。
-            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
-                for f in rootList.folders where CloudLibrary.isEutvbPack(f.name) {
+            if let rootList = rootFolders {
+                for f in rootList where CloudLibrary.isEutvbPack(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name, "欧美"))
                     }
@@ -1278,22 +1316,35 @@ final class CloudLibrary {
             // 以前只在「挂了目录」的时候才碰得到它；一个目录都没挂时会走
             // `sourceOf(名字)` 那一条，而 "LTXDA" 会被认成 LTX —— 目录扫进来了，
             // 片却全归到「LTX 无码破解」，「LTXDA 合集」那一格一直是空的。
-            if let rootList = try? await Cloud115.shared.listFolder(cid: "0") {
-                for f in rootList.folders where CloudLibrary.isLtxLadaPack(f.name) {
+            if let rootList = rootFolders {
+                for f in rootList where CloudLibrary.isLtxLadaPack(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name,
                                         CloudLibrary.sourceOf(f.name) ?? "LTX"))
                     }
                 }
             }
-            // 根目录没有再往下找一层：有人会把它收在「欧美系列4K…」这类大类里。
+            // 根目录没认出来就再往下找一层：有人会把卡卡 / LTXDA 合集 / TVB 合集
+            // 收在「欧美系列4K…」「国产原版」这类大类下面。
             // 只翻已经要扫的那几个目录，不整盘乱翻（115 会限流）。
-            if !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) }) {
+            // 一趟列表同时认三种：以前只认 TVB，卡卡和 LTXDA 藏在子层就永远找不到。
+            let missingKaka = !targets.contains(where: { CloudLibrary.isKakaSeries($0.name) })
+            let missingPack = !targets.contains(where: { CloudLibrary.isLtxLadaPack($0.name) })
+            let missingTvb = !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) })
+            if missingKaka || missingPack || missingTvb {
                 for t in targets {
                     guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }
-                    for sub in listed.folders where CloudLibrary.isEutvbPack(sub.name) {
+                    for sub in listed.folders {
+                        let isKaka = CloudLibrary.isKakaSeries(sub.name)
+                        let isPack = CloudLibrary.isLtxLadaPack(sub.name)
+                        let isTvb = CloudLibrary.isEutvbPack(sub.name)
+                        guard isKaka || isPack || isTvb else { continue }
                         if !targets.contains(where: { $0.cid == sub.pickcode }) {
-                            targets.append((sub.pickcode, sub.name, "欧美"))
+                            let src = isKaka || isTvb
+                                ? "欧美"
+                                : (CloudLibrary.sourceOf(sub.name) ?? "LTX")
+                            targets.append((sub.pickcode, sub.name, src))
+                            NVTrace.note("子层找到专栏目录：\(t.name) / \(sub.name)")
                         }
                     }
                 }
@@ -1491,9 +1542,19 @@ final class CloudLibrary {
                 + (multi > 0 ? "（其中 \(multi) 部含多版本）" : "")
             UserDefaults.standard.set(note, forKey: CloudLibrary.kakaNoteKey)
         } else if nodes.contains(where: { $0.cat == CloudLibrary.kakaCat }) {
-            // 库里有这一格的片，这轮却连目录都没列到：多半是文件夹改名 / 挪了位置
-            UserDefaults.standard.set("这轮没在 115 里找到「卡卡」那个文件夹（可能改名或挪了位置）",
-                                      forKey: CloudLibrary.kakaNoteKey)
+            // 库里有这一格的片，这轮却连目录都没列到。
+            // 两种原因必须分开说：根目录没列出来 ≠ 文件夹改名了。
+            // 以前一律写成「可能改名或挪了位置」，用户照着去找根本不存在的改名，
+            // 实际上是那一次 115 请求被自己前面几遍列举拖到超时/被挡了。
+            let note: String
+            if rootFolders == nil {
+                note = "「卡卡」这轮没扫到：115 根目录没列出来（网络或被挡），稍后会自动再试"
+            } else {
+                let names = (rootFolders ?? []).map(\.name).prefix(12).joined(separator: "、")
+                note = "根目录里没找到「卡卡」那个文件夹（可能改名或挪了位置）"
+                    + (names.isEmpty ? "" : " · 根目录现有：\(names)")
+            }
+            UserDefaults.standard.set(note, forKey: CloudLibrary.kakaNoteKey)
         }
 
         // 合集那一格的自查：目录里多少条视频、入库多少条、主屏多少张卡。
@@ -1507,8 +1568,15 @@ final class CloudLibrary {
                 + (packShort ? " · 子文件夹太多，目录预算用完了，下一轮接着翻" : "")
             UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
         } else if nodes.contains(where: { $0.cat == CloudLibrary.packCat }) {
-            UserDefaults.standard.set("这轮没在 115 里找到「LTX与LADA无码破解合集」那个文件夹（可能改名或挪了位置）",
-                                      forKey: CloudLibrary.packNoteKey)
+            let note: String
+            if rootFolders == nil {
+                note = "「LTXDA 合集」这轮没扫到：115 根目录没列出来（网络或被挡），稍后会自动再试"
+            } else {
+                let names = (rootFolders ?? []).map(\.name).prefix(12).joined(separator: "、")
+                note = "根目录里没找到「LTX 与 LADA 合集」那个文件夹（可能改名或挪了位置）"
+                    + (names.isEmpty ? "" : " · 根目录现有：\(names)")
+            }
+            UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
         }
 
         let k4 = nodes.filter { $0.is4K }.count
