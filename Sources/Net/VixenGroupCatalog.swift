@@ -324,7 +324,14 @@ final class VixenGroupCatalog {
 
     private func compute(_ raw: String) -> VGScene? {
         guard !raw.isEmpty else { return nil }
-        guard let series = Self.series(in: raw) else { return nil }
+        var foundSeries = Self.series(in: raw)
+        if foundSeries == nil {
+            // 片名开头没写厂牌（被字幕组改写过、或者厂牌写在中间）：
+            // 整串再认一次。后面第②步的门槛（撞演员名 + 两个片名词 + 领先 3 分）
+            // 会兜住误认，不会因为这里放宽就把别家的片挂进来。
+            if let v = MagnetParse.studioVerdict(raw), !v.isEmpty { foundSeries = v }
+        }
+        guard let series = foundSeries else { return nil }
         lock.lock()
         let pool = bySeries[series] ?? []
         let index = bySeriesDate
@@ -353,6 +360,22 @@ final class VixenGroupCatalog {
                 cands += index[series + "|" + Self.stamp(dd)] ?? []
             }
             if let best = Self.best(cands, nt: nt, tt: tt, day: day),
+               best.0 >= 6, best.1 >= 1 || best.0 >= 10 {
+                return best.2.scene
+            }
+        }
+
+        //  ①½ 「系列 + 发片日期」精确命中。
+        //
+        //  115 里的中文合集 / 字幕组文件名被改写过（`[中文字幕]Blacked.19.08.03.…`），
+        //  片名词跟官网英文 title 撞不上两个，第①步虽然日期对得上、却过不了分数门槛，
+        //  结果整区没有官图、只有抽帧甚至空白 —— 用户报的「欧美TVB 中文合集封面不显示」。
+        //
+        //  同一系列同一天，官网通常只有一场：日期本身就是硬证据，唯一一场直接用。
+        //  同一天不止一场时，仍然要求片名 / 演员名有实打实的证据，宁缺勿错。
+        if !day.isEmpty, let exact = index[series + "|" + day], !exact.isEmpty {
+            if exact.count == 1 { return exact[0].scene }
+            if let best = Self.best(exact, nt: nt, tt: tt, day: day),
                best.0 >= 6, best.1 >= 1 || best.0 >= 10 {
                 return best.2.scene
             }

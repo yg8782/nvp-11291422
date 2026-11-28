@@ -821,7 +821,22 @@ final class AppStore: ObservableObject {
         // 用户看到的就是「99% 不显示封面」。
         guard let d else { return true }
         guard !scene.date.isEmpty else { return false }
-        return d == scene.date
+        if d == scene.date { return true }
+        // 日期对不上但片名本身跟这一场撞得够狠：仍算可信。
+        //
+        // 合集里的文件名常被字幕组改过（日期被删掉、或者混进另一个日期串），
+        // 以前一律拒 → 这一区永远等不到官图，用户看到的就是「整区没封面」。
+        // 撞到演员名（算 2 分）或两个以上片名词才通过，宁缺勿错。
+        let nt = VixenGroupCatalog.norm(item.displayTitle + " " + item.fileName)
+        var hits = 0
+        for m in scene.models where m.count >= 4 {
+            if nt.contains(VixenGroupCatalog.norm(m)) { hits += 2 }
+        }
+        for w in scene.title.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }) where w.count > 3 {
+            if nt.contains(String(w)) { hits += 1 }
+        }
+        return hits >= 3
     }
 
     /// 中文合集那一格：同一条官网场景只留给一张卡。
@@ -1390,13 +1405,16 @@ final class AppStore: ObservableObject {
         // 以前这里取横版，竖框里塞横图，要么上下砍掉大半、要么缩成中间一小块 ——
         // 用户说的「封面歪 / 大小不一 / 显示错误」就是这条。
         // 横版那张仍原样留着：官网新片那一排、详情页大图用它（VGScene.displayCover）。
+        // 4.357/407：这里不再看 `packCoverBlocked`。
+        // 那个集合是「同一场只让一张卡用官图」用的，可它按全库算，
+        // 显示层按区去重后留下的那一张经常不在集合里 —— 结果就是整区卡片空着。
+        // 现在显示层已经保证「同一场只留一张卡」（dedupeSameScene），重复官图不会出现，
+        // 这一道拦反而不让图出来，直接去掉。
         if let scene = item.vixenScene, !scene.cover.isEmpty,
-           !packCoverBlocked.contains(item.id),
            Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.cover) {
             return u
         }
         if let scene = item.vixenScene, !scene.displayCover.isEmpty,
-           !packCoverBlocked.contains(item.id),
            Self.sceneCoverTrusted(item, scene), let u = URL(string: scene.displayCover) {
             return u
         }
@@ -1834,6 +1852,14 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(list.count, forKey: CloudLibrary.kakaShownKey)
         } else {
             list = dedupe(list)
+            // 欧美TVB / 欧美TVB 中文合集：再按「官网同一场」合并一次。
+            // 同一部片存了 4K / 1080 / 中字几份时，以前会铺成几张卡，
+            // 而官图只让其中一张用（`packCoverBlocked`），其余几张永远是空的 ——
+            // 用户看到的「这个区好多封面不显示」，有一半就是这么来的。
+            // 现在同一场只留一张卡（画质高的那份），其余文件还在 115 里，只是不再重复占位。
+            if section == .home && (category == .eutvb || category == .eutvbPack) {
+                list = dedupeSameScene(list)
+            }
         }
         mark("去重")
 
@@ -1883,6 +1909,53 @@ final class AppStore: ObservableObject {
 
     /// 同一部片只留一条，留画质最高、体积最大、有封面的那条；
     /// 判不出身份的（identityKey 是空串）一律原样留着，绝不乱并。
+    /// 欧美TVB / 中文合集专用：同一「官网场景」只留一张卡。
+    ///
+    /// 为什么单独一层：这两格是按 115 目录收的，同一部片常存着 4K / 1080 / 中字几份。
+    /// `dedupeWestern` 靠「厂牌 + 日期 + 词表」，片名被字幕组改过就认不出来，于是铺成几张卡；
+    /// 而官图只让其中一张用（`packCoverBlocked`），其余几张永远是空的。
+    /// 这里能对上官网场景的按场景 id 归并；对不上的退回「厂牌 + 日期 + 清洗后的词表」，
+    /// 仍然认不准的一律不并 —— 宁可多一张，也不把两部不同的片合成一部。
+    private func dedupeSameScene(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        var pos: [String: Int] = [:]
+        var out: [VideoItem] = []
+        out.reserveCapacity(list.count)
+        for it in list {
+            var key = ""
+            if let s = it.vixenScene, !s.id.isEmpty {
+                key = "s|" + s.id
+            } else {
+                let info = WesternScene.info(it.displayTitle)
+                if let d = info.date, !d.isEmpty, info.words.count >= 2 {
+                    let brand = info.brand.isEmpty ? it.studio.lowercased() : info.brand
+                    let words = info.words.sorted().prefix(8).joined(separator: "+")
+                    key = "w|" + brand + "|" + d + "|" + words
+                }
+            }
+            if key.isEmpty {
+                out.append(it)
+                continue
+            }
+            if let at = pos[key] {
+                // 谁能留：先看「官图归属」——`resolvePackCoverOwners` 只让一张卡用官图，
+                // 如果这里留了另一张，那张会被 block 成空卡（用户看到的「好多封面不显示」）。
+                // 所以优先留 owner，再比画质/体积。
+                let keepOld = packCoverBlocked.contains(out[at].id)
+                let keepNew = packCoverBlocked.contains(it.id)
+                if keepOld && !keepNew {
+                    out[at] = it
+                } else if keepOld == keepNew, Self.keepBetter(it, than: out[at]) {
+                    out[at] = it
+                }
+            } else {
+                pos[key] = out.count
+                out.append(it)
+            }
+        }
+        return out
+    }
+
     private func dedupe(_ list: [VideoItem]) -> [VideoItem] {
         // 分段计时留在这儿：去重是整个切区里最贵的一步，但它里外两套规则
         // （按番号认同一部 / 欧美片按片名认同一部），慢的时候得知道是哪一套。

@@ -382,6 +382,10 @@ struct VideoItem: Identifiable, Hashable {
     /// 扫进来的每一条都挂这个。只看目录，不看片名——以后往里丢什么，专区就多什么。
     static let eutvbPackTag = "欧美TVB·中文合集"
 
+    /// 周更落地目录（「2026欧美TVB4K合集」）扫进来的条目标签。
+    /// 用户要求这一格必须进「欧美TVB」区：只要文件躺在那个目录里，就算。
+    static let weeklyTag = "欧美TVB·周更"
+
     /// 圈定的七家欧美大厂。Slayed、Vixen Plus 已经去掉，不参与任何分组。
     static let studios = ["Blacked", "Blacked Raw", "Tushy", "Tushy Raw",
                           "Vixen", "Deeper", "Milfy", "Wifey"]
@@ -933,6 +937,9 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             //     `ExploitedTeens 26 11 21 Jojo` 被标成 Deeper 混了进来）。
             //   · 4K 用的是 is4KQuality（res 字段 + 4K 标签 + 4K 播放路径，三路认）
             // Slayed / Vixen Plus 照旧不算，别人家的厂牌名也算不出来。
+            // 周更落地目录（2026欧美TVB4K合集）里的片：这是用户指定的来源目录，
+            // 只要躺在里面、而且是 4K，就进这一区（不因为官网总账没收录而漏掉）。
+            if item.tags.contains(VideoItem.weeklyTag) { return item.is4KQuality }
             guard !item.strictStudio.isEmpty else { return false }
             // 115 里「历年欧美TVB 4K 中文合集」那个文件夹的片有自己一格，
             // 不再同时挤进这儿（同一部片两处出现，翻起来会以为重复入库了）。

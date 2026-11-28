@@ -702,6 +702,17 @@ final class CloudLibrary {
     /// 「欧美TVB 中文合集」这一格的目录标记
     static let eutvbPackCat = "115·欧美TVB中文合集"
 
+    /// 周更自动下载的落地目录名（设置里可以改，认的时候两个都算）。
+    /// 这批片归「115·欧美」，再由「欧美TVB」区按「8 厂 + 4K」收进去。
+    nonisolated static func weeklyFolderNames() -> Set<String> {
+        var out = Set<String>()
+        for n in [StudioWeekly.folderName, StudioWeekly.defaultFolderName] {
+            let s = n.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { out.insert(s) }
+        }
+        return out
+    }
+
 
     /// 「LTX&LADA 合集」这一格的目录标记
     static let packCat = "115·LTX&LADA合集"
@@ -718,6 +729,14 @@ final class CloudLibrary {
     /// 「LTX&LADA 合集」这一格上一轮扫盘的自查记录
     /// （目录里列出多少条视频 / 入库多少条 / 片库多少部），对不上时一眼看出卡在哪
     static let packNoteKey = "nv.115.packNote"
+
+    /// 周更落地目录（2026欧美TVB4K合集）上一轮扫盘的自查记录。
+    /// 「欧美TVB 区怎么少了那批新片」时先看这一行：是没读到目录，还是读到了没进区。
+    static let weeklyNoteKey = "nv.115.weeklyNote"
+
+    var weeklyScanNote: String {
+        UserDefaults.standard.string(forKey: CloudLibrary.weeklyNoteKey) ?? ""
+    }
 
     var packScanNote: String {
         UserDefaults.standard.string(forKey: CloudLibrary.packNoteKey) ?? ""
@@ -1202,6 +1221,10 @@ final class CloudLibrary {
         var packListedFiles = 0
         var scannedPack = false
         var packShort = false
+        // 周更落地目录（2026欧美TVB4K合集）的自查：这一轮读到多少条视频。
+        // 欧美TVB 区少片时，先看这个数，分清是「没读到目录」还是「读到了但没过门槛」。
+        var weeklyListedFiles = 0
+        var scannedWeekly = false
         // 这一轮在网盘里**真看到**的 pickcode（对账就靠它）。
         // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
         var seenIDs = Set<String>()
@@ -1324,6 +1347,35 @@ final class CloudLibrary {
                     }
                 }
             }
+            // 「2026欧美TVB4K合集」这类**周更落地下载目录**：按用户要求必须读到。
+            //
+            // 以前只靠 `westernFolder(名字)` 顺带认出来（名字里带「欧美」就算），
+            // 有三个漏洞：
+            //   1. 用户把目录改名成不带「欧美」的写法 → 直接漏扫，欧美TVB 区那批新片就没了
+            //   2. 目录被收在「欧美系列4K」这类大类下面 → 根目录这一层认不到
+            //   3. 读到了也没个准数，用户看不出到底扫进来几部
+            // 现在按设置里那个目录名（含默认名）显式认，根目录没有就往下翻一层。
+            let weeklyNames = CloudLibrary.weeklyFolderNames()
+            if let rootList = rootFolders, !weeklyNames.isEmpty {
+                for f in rootList where weeklyNames.contains(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                }
+                // 根目录里一个都没认到：再往已挂目录的子层翻一层
+                if !targets.contains(where: { weeklyNames.contains($0.name) }) {
+                    for t in targets {
+                        guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }
+                        for sub in listed.folders where weeklyNames.contains(sub.name) {
+                            if !targets.contains(where: { $0.cid == sub.pickcode }) {
+                                targets.append((sub.pickcode, sub.name, "欧美"))
+                                NVTrace.note("子层找到周更目录：\(t.name) / \(sub.name)")
+                            }
+                        }
+                    }
+                }
+            }
+
             // 根目录没认出来就再往下找一层：有人会把卡卡 / LTXDA 合集 / TVB 合集
             // 收在「欧美系列4K…」「国产原版」这类大类下面。
             // 只翻已经要扫的那几个目录，不整盘乱翻（115 会限流）。
@@ -1362,10 +1414,14 @@ final class CloudLibrary {
                 let files: [(CloudFile, String)]
                 do {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
-                    // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层
+                    // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层。
+                    // 周更落地目录（2026欧美TVB4K合集）也下三层：下载器有时候
+                    // 会把一部片留在自己的子文件夹里，只看一层就整部漏掉。
+                    let weeklyFolder = CloudLibrary.weeklyFolderNames().contains(t.name)
                     let depth = (CloudLibrary.isKakaSeries(t.name)
                                  || CloudLibrary.isEutvbPack(t.name)
-                                 || CloudLibrary.isLtxLadaPack(t.name)) ? 3 : 1
+                                 || CloudLibrary.isLtxLadaPack(t.name)
+                                 || weeklyFolder) ? 3 : 1
                     files = try await walk(cid: t.cid, depth: depth, label: t.name)
                 } catch {
                     // 一个目录列不出来不影响别的目录，接着扫下一个。
@@ -1393,6 +1449,12 @@ final class CloudLibrary {
                 }
                 // 「历年欧美TVB 4K 中文合集」那个文件夹：整块归到它自己那一格
                 let eutvbPackFolder = CloudLibrary.isEutvbPack(t.name)
+                // 周更落地目录：片子照常归「115·欧美」，由「欧美TVB」区按「8 厂 + 4K」收；
+                // 这里只记一笔读到的条数，方便对账。
+                if weeklyFolder {
+                    scannedWeekly = true
+                    weeklyListedFiles += files.count
+                }
                 for (file, folderName) in files {
                     seenIDs.insert(file.pickcode)
                     // 已经收了的不重复收（同一部片的多版本由 reconcile 合并），
@@ -1433,7 +1495,9 @@ final class CloudLibrary {
                     // 卡卡这一格：folder 固定记成卡卡那个目录名——
                     // 深扫到子文件夹时，folder 会变成「Blacked」「2024」这种名字，
                     // 那样「中字」判定（靠目录名认）就失效了，卡片上的中字标会掉。
-                    let folderLabel = (kakaFolder || packFolder || eutvbPackFolder)
+                    // 周更目录同理：深扫到子文件夹时也把 folder 记成目录本名，
+                    // 不然那条「是不是周更落地目录」的判定就对不上，标签会掉。
+                    let folderLabel = (kakaFolder || packFolder || eutvbPackFolder || weeklyFolder)
                         ? t.name
                         : (folderName.isEmpty ? t.name : folderName)
                     // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
@@ -1577,6 +1641,24 @@ final class CloudLibrary {
                     + (names.isEmpty ? "" : " · 根目录现有：\(names)")
             }
             UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
+        }
+
+        // 周更落地目录的自查：读了几条、库里现在多少条欧美片。
+        if scannedWeekly {
+            let inEu = collected.values.filter { $0.cat == "115·欧美" }.count
+            UserDefaults.standard.set(
+                "周更目录列出 \(weeklyListedFiles) 条视频 · 欧美库 \(inEu) 条 · 欧美TVB 区按 8 厂 + 4K 收",
+                forKey: CloudLibrary.weeklyNoteKey)
+        } else if nodes.contains(where: { $0.cat == "115·欧美" }) {
+            let note: String
+            if rootFolders == nil {
+                note = "这轮没扫到周更目录：115 根目录没列出来（网络或被挡），稍后会自动再试"
+            } else {
+                let names = (rootFolders ?? []).map(\.name).prefix(12).joined(separator: "、")
+                note = "根目录里没找到周更目录「\(StudioWeekly.folderName)」（可能改名或挪了位置）"
+                    + (names.isEmpty ? "" : " · 根目录现有：\(names)")
+            }
+            UserDefaults.standard.set(note, forKey: CloudLibrary.weeklyNoteKey)
         }
 
         let k4 = nodes.filter { $0.is4K }.count
@@ -1859,6 +1941,12 @@ final class CloudLibrary {
             if !tags.contains(VideoItem.packTag),
                n.cat == CloudLibrary.packCat || CloudLibrary.isLtxLadaPack(n.folder) {
                 tags.append(VideoItem.packTag)
+            }
+            // 周更落地目录（「2026欧美TVB4K合集」）里的片：给一个来源标，
+            // 「欧美TVB」区认它 —— 用户明确要求这一格要读到这个目录里的片。
+            if CloudLibrary.weeklyFolderNames().contains(n.folder) {
+                if !tags.contains(VideoItem.weeklyTag) { tags.append(VideoItem.weeklyTag) }
+                if !tags.contains("欧美") { tags.append("欧美") }
             }
             if !n.res.isEmpty { tags.append(n.res) }
             if n.is4K && !tags.contains("4K") { tags.append("4K") }

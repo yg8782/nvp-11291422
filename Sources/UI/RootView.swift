@@ -76,6 +76,9 @@ struct RootView: View {
                     }
                     if store.section == .home && store.category == .eutvb {
                         weeklyBar
+                        if !CloudLibrary.shared.weeklyScanNote.isEmpty {
+                            weeklyNoteBar
+                        }
                     }
                     if store.section == .favorite && store.hasFavStore {
                         favoriteFixBar
@@ -491,11 +494,32 @@ struct RootView: View {
         // 2026-11-26：再撤两格 ——「欧美大厂」和「欧美 4K」。欧美那批现在只走
         // 「欧美TVB」（8 系列 4K 新片）和「欧美TVB 中文合集」两格，画质用筛选条管；
         // 这两格留着只是把同一批片再铺两遍，切换时还多算两次全库。
+        // 2026-11-28：按用户要求拿掉「XXXClub 在线」这一格（tab 消失，不再进片墙页）。
+        // 注意只删界面入口：片墙那份数据还在后台跑（`XxxClub.shared` 的封面预热），
+        // 欧美区和片墙借封面的那几条路照旧能用。
         let list: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
                                      .kakaSub, .eutvb, .eutvbPack,
-                                     .xxxclub, .melissa, .jessi, .sophia, .ltxLadaPack, .local,
+                                     .melissa, .jessi, .sophia, .ltxLadaPack, .local,
                                      .cloud115]
         return list
+    }
+
+    /// 周更落地目录（「2026欧美TVB4K合集」）这一轮的读取情况。
+    /// 「欧美TVB 区怎么少了那批新片」先看这一行：是目录没扫到，还是扫到了没过区门槛。
+    private var weeklyNoteBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder.badge.questionmark")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(0.85))
+            Text(CloudLibrary.shared.weeklyScanNote)
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.dim)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 6)
     }
 
     /// 欧美 8 大厂那一区的状态条：上次什么时候核的、入库几部、离线中几部。

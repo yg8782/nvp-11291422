@@ -154,18 +154,74 @@ enum MagnetParse {
         return v
     }
 
+    /// 片名开头常见的「不是厂牌」的噪声段。
+    ///
+    /// 115 里那批中文合集 / 字幕组的文件名长这样：
+    ///   `[中文字幕]Blackedraw.26.11.12.Scarlet.Skies.4k-C`
+    ///   `【中字】Tushy.2020.05.11.…2160p`
+    ///   `4K Blacked 19 08 03 …`
+    /// 以前只认**第一段**，于是第一段是「中文字幕」「4K」时厂牌直接认不出：
+    ///   · 官网官图匹配不上 → 「欧美TVB 中文合集」整区没封面（主因）
+    ///   · 严格厂牌为空 → 片子进不了「欧美TVB」区
+    ///   · 同一部片两个版本分不到同一个桶 → 区里重复
+    /// 现在先跳过这些前缀噪声，再在开头几段里找厂牌。
+    static let leadingNoise: Set<String> = [
+        "中文字幕", "中字", "中英", "中英字幕", "简繁", "简繁字幕", "字幕", "中文", "双语",
+        "双语字幕", "内嵌字幕", "外挂字幕", "高清", "超清", "无码", "破解", "无码破解",
+        "无修", "uncensored", "leak", "leaked", "xxx", "x", "18",
+        "4k", "2160p", "1080p", "720p", "uhd", "hdr", "hdr10", "dv", "sdr",
+        "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "mp4", "mkv", "avi", "wmv",
+        "web", "webrip", "webdl", "bluray", "bdrip", "remux", "repack", "proper",
+        "batch", "part", "cd1", "cd2", "v2", "v3", "fhd", "hd", "sd", "c",
+    ]
+
+    private static func isLeadingNoise(_ s: String) -> Bool {
+        if s.isEmpty { return true }
+        if leadingNoise.contains(s) { return true }
+        // 「中文字幕」「简繁中字」「4K中字」这类组合段
+        if s.count <= 8, s.contains("字幕") || s.contains("中字") || s.contains("中英") {
+            return true
+        }
+        // 纯数字（年份 / 分辨率尾巴 / 序号）也不是厂牌
+        if s.allSatisfy({ $0.isNumber }) { return true }
+        return false
+    }
+
+    /// `blacked261112` 这种「厂牌 + 年月日连写」：厂牌名开头、后面全是数字。
+    private static func aliasPrefixHit(_ s: String) -> String? {
+        for (alias, name) in studioAliases
+        where s.count > alias.count && s.hasPrefix(alias) {
+            let rest = s.dropFirst(alias.count)
+            if rest.allSatisfy({ $0.isNumber }) { return name }
+        }
+        return nil
+    }
+
     private static func studioLeadingUncached(_ title: String) -> String? {
         let parts = title.split(whereSeparator: { " ._-—–·[]()【】/\\|,;:".contains($0) })
-        guard let first = parts.first else { return nil }
-        let one = flatLower(String(first))
-        guard !one.isEmpty else { return nil }
-        // 「Blacked Raw」被拆成两段写的：把第二段拼上来看一眼
-        var two = one
-        if parts.count > 1 { two += flatLower(String(parts[1])) }
-        // 明确不要的老规矩（Slayed / Vixen Plus）和别家厂牌，先判掉
-        if foreignStudios.contains(where: { $0 == one || $0 == two }) { return "" }
-        if foreignStudios.contains(where: { one.hasPrefix($0) || two.hasPrefix($0) }) { return "" }
-        for (alias, name) in studioAliases where one == alias || two == alias { return name }
+        guard !parts.isEmpty else { return nil }
+        let segs = parts.prefix(8).map { flatLower(String($0)) }
+        guard !segs.isEmpty else { return nil }
+
+        // 跳过开头那串噪声（[中文字幕] / 4K / 2160p …），从第一个「像名字」的段开始试。
+        var start = 0
+        while start < segs.count && isLeadingNoise(segs[start]) { start += 1 }
+        guard start < segs.count else { return nil }
+
+        for i in start..<min(start + 3, segs.count) {
+            let one = segs[i]
+            guard !one.isEmpty, !isLeadingNoise(one) else { continue }
+            // 「Blacked Raw」被拆成两段写的：把下一段拼上来看一眼
+            var two = one
+            if i + 1 < segs.count, segs[i + 1].count <= 6 { two += segs[i + 1] }
+            // 明确不要的老规矩（Slayed / Vixen Plus）和别家厂牌，先判掉
+            if foreignStudios.contains(where: { $0 == one || $0 == two }) { return "" }
+            if foreignStudios.contains(where: { one.hasPrefix($0) || two.hasPrefix($0) }) { return "" }
+            for (alias, name) in studioAliases where one == alias || two == alias { return name }
+            // 厂牌和日期连写、中间没分隔符的（blacked261112）
+            if let hit = aliasPrefixHit(one) { return hit }
+            if let hit = aliasPrefixHit(two) { return hit }
+        }
         return nil
     }
 
