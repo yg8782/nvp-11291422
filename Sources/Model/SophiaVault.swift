@@ -78,6 +78,16 @@ enum SophiaVault {
             let k = JavCode.matchKey(c)
             if k.count >= 4 { return "code:" + k }
         }
+        return nameKey(it)
+    }
+
+    /// 只按文件名归一，**不掺番号**。
+    ///
+    /// 欧美片那批本来就没有番号，`code` 是从文件名里猜出来的（`23 11 01` 这种
+    /// 日期串有时会被当成番号的一部分），一旦拿它当键，同厂同日的不同片会被并成一部。
+    /// 所以欧美区整区去重只认这条：站点水印 / 画质 / 编码 / 中字标 / 压制组尾巴全抹掉，
+    /// 剩下片名本体再比。
+    static func nameKey(_ it: VideoItem) -> String {
         var t = (it.fileName.isEmpty ? it.title : it.fileName).lowercased()
         // 只留字母数字和中文，其他符号一律当分隔
         var buf = ""

@@ -1162,7 +1162,7 @@ final class XxxClub: ObservableObject {
     /// NaughtyAmerica 这些全是空串；片墙那边厂牌写在 `studio` 字段里。
     /// 两边的 head（厂牌|日期）天然对不上，只走上面那条精确索引永远是空手而归
     /// ——v300「那几格封面看着没变」，卡的就是这儿。
-    private var coverNameIndex: [String: [(tokens: [String], cover: String)]] = [:]
+    private var coverNameIndex: [String: [(tokens: [String], cover: String, day: String)]] = [:]
 
     /// 第三条索引：片名里的**每一个相邻词对**，外加每个够长的单词 → 候选下标。
     ///
@@ -1178,7 +1178,7 @@ final class XxxClub: ObservableObject {
     /// 一条查询的候选能有几百上千个，每个候选都要跑一遍 `coverage`（逐词前缀比较），
     /// 一屏卡下来就是几秒 —— 自检里「Melissa Stratton 区卡 3853ms」就是这一坨。
     /// 先用集合粗筛掉「连 need 个词都撞不上」的，剩下几十个再算覆盖率。
-    private var coverPool: [(tokens: [String], set: Set<String>, cover: String)] = []
+    private var coverPool: [(tokens: [String], set: Set<String>, cover: String, day: String)] = []
 
     /// 词 → 候选下标（倒排）。
     ///
@@ -1202,11 +1202,12 @@ final class XxxClub: ObservableObject {
         if stamp == coverIndexStamp, !coverPool.isEmpty { return }
         coverIndexStamp = stamp
         var idx: [String: [(tokens: [String], cover: String)]] = [:]
-        var byName: [String: [(tokens: [String], cover: String)]] = [:]
-        var pool: [(tokens: [String], set: Set<String>, cover: String)] = []
+        var byName: [String: [(tokens: [String], cover: String, day: String)]] = [:]
+        var pool: [(tokens: [String], set: Set<String>, cover: String, day: String)] = []
         var pairs: [String: [Int]] = [:]
         var words: [String: [Int]] = [:]
         for r in records where !r.cover.isEmpty {
+            let day = Self.dayKey(r.date.isEmpty ? MagnetParse.date(r.title) : r.date)
             let key = Self.filmKey(r)
             let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
             let head = parts.isEmpty ? "" : String(parts[0])
@@ -1219,7 +1220,7 @@ final class XxxClub: ObservableObject {
             if nt.count >= 2 {
                 let nlead = CoverStore.posterBucket(nt)
                 if !nlead.isEmpty {
-                    byName[nlead, default: []].append((nt, r.cover))
+                    byName[nlead, default: []].append((nt, r.cover, day))
                 }
             }
 
@@ -1227,7 +1228,7 @@ final class XxxClub: ObservableObject {
             let ct = nt.filter { !$0.allSatisfy { $0.isNumber } }
             if ct.count >= 2 {
                 let at = pool.count
-                pool.append((ct, Set(ct), r.cover))
+                pool.append((ct, Set(ct), r.cover, day))
                 for k in Self.pairKeys(ct) { pairs[k, default: []].append(at) }
                 var seen: Set<String> = []
                 for t in ct where t.count >= 3 && !seen.contains(t) {
@@ -1260,6 +1261,23 @@ final class XxxClub: ObservableObject {
     /// 倒排键：5 个字母以上取前 5 个（兼容连写 / 分写），短的整词当键。
     private static func wordKey(_ t: String) -> String {
         t.count >= 5 ? "p:" + String(t.prefix(5)) : "e:" + t
+    }
+
+    /// 发行日期归一成 6 位（`26 11 22` / `2026.11.22` / `231122` 都成 `261122`）。
+    /// 认不出返回空串 —— 认不出的一律不当依据，绝不用它否掉一部片。
+    ///
+    /// 为什么借封面非要认这个：片墙上那批是这两年的新片，115 里那批片名又常把
+    /// 演员名写在最前面；只按片名撞词，同一个人的几部片会一起命中同一条记录，
+    /// 四张卡贴同一张图就是这么来的。日期是硬的：同一个人同一天只出一部。
+    nonisolated static func dayKey(_ s: String) -> String {
+        var digits = ""
+        for ch in s where ch.isNumber {
+            digits.append(ch)
+            if digits.count >= 8 { break }
+        }
+        if digits.count == 8 { return String(digits.suffix(6)) }
+        if digits.count == 6 { return digits }
+        return ""
     }
 
     /// 一个词在候选里算不算对上：完全相等，或者一方是另一方的前缀（够长才算）。
@@ -1298,8 +1316,12 @@ final class XxxClub: ObservableObject {
         guard !body.isEmpty else { return nil }
         let tokens = body.split(separator: "-").map(String.init)
         let lead = head + "|" + tokens.prefix(2).joined(separator: "-")
+        var tried: Set<String> = []
         for c in coverIndex[lead] ?? [] where Self.sameFilm(c.tokens, tokens) {
-            return c.cover
+            guard !tried.contains(c.cover) else { continue }
+            tried.insert(c.cover)
+            // 同一张图已经归了别的片就换下一条，别把这张又贴出去
+            if claimCover(c.cover, owner: key) { return c.cover }
         }
         return nil
     }
@@ -1316,6 +1338,53 @@ final class XxxClub: ObservableObject {
     private var coverMemo: [String: String] = [:]
     private var coverMemoLock = NSLock()
 
+    /// 一张图只归一部片：封面 URL → 片身份（`filmKey`）。
+    ///
+    /// 光靠「日期 + 词表」还不够：片名撞词撞得狠的时候（同一个演员、同一句宣传语），
+    /// 两条不同的片会先后从同一条记录上借到同一张图，屏幕上就是几张卡长得一模一样。
+    /// 所以借到手之后在这里登记一次：同一张图，第一个借走的那部片归它，
+    /// 别的片来要一律不给 —— **宁可这张卡空着，也不贴一张别人的图**。
+    /// 同一部片的 4K / 1080 / 中字几份身份相同，共用一张图没问题。
+    private var coverLease: [String: String] = [:]
+
+    /// 申请把这张图给这部片用。已经归了别的片 → false。
+    func claimCover(_ url: String, owner: String) -> Bool {
+        let k = Self.leasable(url)
+        guard !k.isEmpty, !owner.isEmpty else { return true }
+        coverMemoLock.lock()
+        defer { coverMemoLock.unlock() }
+        if let cur = coverLease[k] {
+            return cur == owner || Self.sameLeaseFilm(cur, owner)
+        }
+        if coverLease.count > 20_000 { coverLease.removeAll(keepingCapacity: true) }
+        coverLease[k] = owner
+        return true
+    }
+
+    /// 只锁外链原图；本地文件、相对路径不掺和。
+    nonisolated private static func leasable(_ url: String) -> String {
+        let low = url.lowercased()
+        return low.hasPrefix("http") ? low : ""
+    }
+
+    /// 两个身份串是不是同一部片（同一部片的不同版本可以共用一张图）。
+    nonisolated private static func sameLeaseFilm(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        func split(_ s: String) -> (head: String, tokens: [String]) {
+            let p = s.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            let head = p.isEmpty ? "" : String(p[0])
+            let body = p.count > 2 ? String(p[2]) : ""
+            return (head, body.isEmpty ? [] : body.split(separator: "-").map(String.init))
+        }
+        let pa = split(a), pb = split(b)
+        guard !pa.tokens.isEmpty, !pb.tokens.isEmpty,
+              sameFilm(pa.tokens, pb.tokens) else { return false }
+        if pa.head == pb.head { return true }
+        let da = dayKey(pa.head), db = dayKey(pb.head)
+        if !da.isEmpty && !db.isEmpty { return da == db }
+        return true
+    }
+
     private func memoKey(_ title: String, _ studio: String, _ date: String) -> String {
         title.lowercased() + "|" + studio.lowercased() + "|" + date
     }
@@ -1328,6 +1397,11 @@ final class XxxClub: ObservableObject {
         coverMemoLock.unlock()
         if let memo { return memo.isEmpty ? nil : memo }
         let found = coverUncached(title: title, studio: studio, date: date)
+            .flatMap { raw in
+                // 这张图已经归了别的片就不给：宁可空着，也不贴错图
+                claimCover(raw, owner: Self.filmKey(title: title, studio: studio, date: date))
+                    ? raw : nil
+            }
         coverMemoLock.lock()
         if coverMemo.count > 12_000 { coverMemo.removeAll(keepingCapacity: true) }
         coverMemo[mk] = found ?? ""
@@ -1459,12 +1533,17 @@ final class XxxClub: ObservableObject {
         //     ——「找同片海报」那条路用的就是它，行为一致，不会冒出两套口径打架。
         let nt = CoverStore.titleTokens(title)
         guard nt.count >= 2 else { return nil }
+        // 查询这边自己的日期（日期字段空就从片名里抠）
+        let qDayRaw = date.isEmpty ? MagnetParse.date(title) : date
+        let qDay = Self.dayKey(qDayRaw)
         // 日期那串数字（24 / 05 / 12）在两边写法不一样，算相似度时只会拖后腿，先滤掉
         let a = nt.filter { !$0.allSatisfy { $0.isNumber } }
         let nlead = CoverStore.posterBucket(nt)
         if !nlead.isEmpty {
             var best: (cover: String, sim: Double)?
             for c in coverNameIndex[nlead] ?? [] {
+                // 日期两边都认得出却对不上 = 不是同一部，直接不要
+                if !qDay.isEmpty, !c.day.isEmpty, qDay != c.day { continue }
                 let b = c.tokens.filter { !$0.allSatisfy { $0.isNumber } }
                 let sim = CoverStore.titleSimilarity(a, b)
                 guard sim >= 0.6 else { continue }
@@ -1504,6 +1583,7 @@ final class XxxClub: ObservableObject {
             // 4.336/386：同上，池子和倒排必须同一份快照，坏下标一律跳过
             guard i >= 0, i < coverPool.count else { continue }
             let c = coverPool[i]
+            if !qDay.isEmpty, !c.day.isEmpty, qDay != c.day { continue }
             // 粗筛：连 need 个词都撞不上，后面那套逐词前缀比较根本不用跑。
             // 这一句把「四千条里几百个候选 × 每条几十个词」降到「几十个候选」。
             // 留一格余量（need-1）：`coverage` 还认「一方是另一方的前缀」

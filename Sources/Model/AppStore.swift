@@ -1377,7 +1377,17 @@ final class AppStore: ObservableObject {
         let key = thumb ? "s|" + item.id : item.id
         if let hit = coverURLCache[key] { return hit }
         if coverURLNil.contains(key) { return nil }
-        let r = computeCoverURL(for: item, thumb: thumb)
+        var r = computeCoverURL(for: item, thumb: thumb)
+        // 同一张图只许给一部片（渲染层最后一道闸）。
+        //
+        // 上面几条借图的路各有各的判据：按番号借、按片名借、按官图场景借，
+        // 它们只会问「我拿到没有」，从来不管「这张是不是已经在给别的片用了」。
+        // 片名撞词撞得狠的时候（同一个演员、同一句宣传语、同一场的几张图），
+        // 结果是屏幕上好几张卡长得一模一样 —— 用户截图里那四张就是。
+        // 到了这里已经是最终要显示的那一个地址，在这儿锁一次：
+        // 同一部片的不同版本共用（发片家同一部片的 4K / 1080 就是同一张原图），
+        // 不同片来要就给 nil，让那张卡走自己的兜底，宁可空着也不贴错。
+        if let u = r, !coverLeaseOK(u, for: item) { r = nil }
         if let r { coverURLCache[key] = r } else { coverURLNil.insert(key) }
         return r
     }
@@ -1514,6 +1524,23 @@ final class AppStore: ObservableObject {
         }
         guard let raw = VaultAPI.absolute(item.coverPath, base: base) else { return nil }
         return Self.withCoverRev(raw)
+    }
+
+    /// 一张封面图只归一部片（渲染层）。
+    /// 键是最终要显示的地址（小图/原图算两个地址，但同一个主人，互不影响）。
+    private var coverURLLease: [String: String] = [:]
+
+    private func coverLeaseOK(_ url: URL, for item: VideoItem) -> Bool {
+        let u = url.absoluteString.lowercased()
+        guard u.hasPrefix("http") else { return true }
+        var owner = SophiaVault.dedupKey(item)
+        if owner.isEmpty { owner = item.identityKey }
+        if owner.isEmpty { owner = item.id }
+        guard !owner.isEmpty else { return true }
+        if let cur = coverURLLease[u] { return cur == owner }
+        if coverURLLease.count > 30_000 { coverURLLease.removeAll(keepingCapacity: true) }
+        coverURLLease[u] = owner
+        return true
     }
 
     /// 哪些格子去 XXXClub 片墙借封面：欧美片全算——欧美大厂、欧美TVB、欧美 4K，
@@ -1899,6 +1926,16 @@ final class AppStore: ObservableObject {
             if section == .home && (category == .eutvb || category == .eutvbPack) {
                 list = dedupeSameScene(list)
             }
+            // 欧美TVB 再来一道「同一部片只留一张卡」。
+            //
+            // 这一格按 115 目录收片：周更落地目录（2026欧美TVB4K合集）里落下来的那份，
+            // 和区里原有的同一部片常常是两套文件名（一个带厂牌日期、一个只有人名），
+            // 上面两套去重都认不出来，于是并排铺两张卡。
+            // 用户的口径是「只进这一区里没有的片子」——同一部片已经有卡了，
+            // 新下来的那份就只是多一个版本，不该再多一张卡。
+            if section == .home && category == .eutvb {
+                list = dedupeZoneFilms(list)
+            }
         }
         mark("去重")
 
@@ -1989,6 +2026,49 @@ final class AppStore: ObservableObject {
                 }
             } else {
                 pos[key] = out.count
+                out.append(it)
+            }
+        }
+        return out
+    }
+
+    /// 「同一部片」的键（欧美TVB 整区去重用）：有番号用番号，
+    /// 没番号就把文件名洗干净（画质 / 编码 / 压制组 / 站点水印全抹掉）再比。
+    /// 一律带缓存：一区几百上千张卡，每次切区都重算字符串太亏。
+    private var zoneFilmKeyCache: [String: String] = [:]
+
+    private func zoneFilmKey(_ it: VideoItem) -> String {
+        if let k = zoneFilmKeyCache[it.id] { return k }
+        let k = SophiaVault.nameKey(it)
+        if zoneFilmKeyCache.count > 20_000 { zoneFilmKeyCache.removeAll(keepingCapacity: true) }
+        zoneFilmKeyCache[it.id] = k
+        return k
+    }
+
+    /// 同一部片留一张卡：画质高的、中字的、体积大的那份优先；
+    /// 两样一样好时留**本来就在区里**的那张（周更目录下来的只是补缺）。
+    private func keepZoneBetter(_ a: VideoItem, than b: VideoItem) -> Bool {
+        if Self.keepBetter(a, than: b) { return true }
+        if Self.keepBetter(b, than: a) { return false }
+        let wa = a.tags.contains(VideoItem.weeklyTag)
+        let wb = b.tags.contains(VideoItem.weeklyTag)
+        if wa != wb { return !wa }
+        return a.id < b.id
+    }
+
+    private func dedupeZoneFilms(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        var pos: [String: Int] = [:]
+        pos.reserveCapacity(list.count)
+        var out: [VideoItem] = []
+        out.reserveCapacity(list.count)
+        for it in list {
+            let k = zoneFilmKey(it)
+            guard !k.isEmpty else { out.append(it); continue }
+            if let at = pos[k] {
+                if keepZoneBetter(it, than: out[at]) { out[at] = it }
+            } else {
+                pos[k] = out.count
                 out.append(it)
             }
         }
