@@ -1505,6 +1505,67 @@ final class Cloud115: @unchecked Sendable {
 
     // MARK: - 全盘搜索
 
+    /// 用 115 自己的搜索接口按目录名搜**文件夹**（全盘，cid 传 "0"）。
+    ///
+    /// 为什么需要它：周更落地目录（`2026欧美TVB4K合集`）和她的文件夹
+    /// （`Sophia Locke`）以前只靠「根目录 + 往下翻一层」认，被挪进更深的
+    /// 合集大类里就永远认不到，界面只能写「没找到那个文件夹」。
+    /// 整盘遍历太贵（115 按请求次数抽风控），搜索一次就能定位，稳得多。
+    ///
+    /// 返回的 `pickcode` 存的是目录的 cid，跟 `listFolder` 那边一致。
+    func searchFolders(keyword: String, limit: Int = 40) async throws -> [CloudFile] {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return [] }
+        if !isLoggedIn { _ = await prepareCloud(wait: 10, reason: "搜网盘目录") }
+        var out: [CloudFile] = []
+        var seen = Set<String>()
+        var offset = 0
+        var pageCount = 0
+
+        while pageCount < 2 {
+            pageCount += 1
+            let url = URL(string: "https://webapi.115.com/files/search")!
+            let req = try request(url, query: [
+                "aid": "1", "cid": "0", "search_value": kw,
+                "offset": String(offset), "limit": "60",
+                "show_dir": "1", "format": "json", "natsort": "1"
+            ])
+            let (data, _) = try await session.data(for: req)
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Cloud115Error.badResponse("115 返回看不懂")
+            }
+            if let state = root["state"] as? Bool, state == false {
+                let msg = (root["msg"] as? String) ?? (root["error"] as? String) ?? "登录可能过期了"
+                throw Cloud115Error.badResponse(msg)
+            }
+            var arr: [[String: Any]] = []
+            if let a = root["data"] as? [[String: Any]] {
+                arr = a
+            } else if let d = root["data"] as? [String: Any] {
+                arr = (d["data"] as? [[String: Any]]) ?? (d["list"] as? [[String: Any]]) ?? []
+            }
+            if arr.isEmpty { break }
+
+            for item in arr {
+                // 文件带 fid / pc；目录只有 cid。靠这个区分，别把文件当成目录去列
+                guard item["fid"] == nil, item["pc"] == nil,
+                      let cid = item["cid"] as? String,
+                      !cid.isEmpty, cid != "0" else { continue }
+                let name = (item["n"] as? String) ?? ""
+                guard !name.isEmpty, !seen.contains(cid) else { continue }
+                seen.insert(cid)
+                out.append(CloudFile(pickcode: cid, name: name, size: 0, isVideo: false))
+                if out.count >= limit { break }
+            }
+
+            let total = (root["count"] as? Int) ?? arr.count
+            if out.count >= limit || offset + arr.count >= total { break }
+            offset += arr.count
+            try? await Task.sleep(nanoseconds: 350_000_000)
+        }
+        return out
+    }
+
     /// 用 115 自己的搜索接口按文件名搜（cid 传 "0" 就是全盘）。
     /// 只翻两页、每页之间停一下，不把号试进风控。
     func searchFiles(keyword: String, limit: Int = 150) async throws -> [CloudFile] {
@@ -1551,7 +1612,10 @@ final class Cloud115: @unchecked Sendable {
                 guard !pc.isEmpty, !seen.contains(pc) else { continue }
                 seen.insert(pc)
                 let size = Cloud115.sizeOf(item)
-                out.append(CloudFile(pickcode: pc, name: name, size: size, isVideo: true))
+                var f = CloudFile(pickcode: pc, name: name, size: size, isVideo: true)
+                // 搜索回来的条目带父目录 cid：同目录找字幕、判断它在哪堆里都要用
+                f.folderID = (item["cid"] as? String) ?? ""
+                out.append(f)
                 if out.count >= limit { break }
             }
 

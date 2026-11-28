@@ -732,6 +732,29 @@ final class CloudLibrary {
     }
 
 
+    /// 「下载落地」这类目录名（云下载 / 最近接收 / 最近下载…）。
+    ///
+    /// 周更目录这次真找不到时用它兜底：115 的任务下完就落在这几个目录里，
+    /// 8 大厂的片先按片名收进来，别让新片埋在里面一条都看不见。
+    static func isWeeklyLandingName(_ name: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return false }
+        let keys = ["云下载", "最近接收", "最近下载", "最近上传", "我的接收",
+                    "离线下载", "离线任务", "下载"]
+        return keys.contains { n.contains($0) }
+    }
+
+    /// 文件名里有没有她的名字（Sophia 那一路）。
+    ///
+    /// 只在「按名字搜片」那一步用：全盘搜回来的东西必须再筛一遍，
+    /// 不然叫 Sophia 的别人、同名片子会一并混进来。
+    nonisolated static func nameLooksLikeSophia(_ name: String) -> Bool {
+        let low = name.lowercased()
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
+        let flat = low.filter { $0.isLetter || $0.isNumber }
+        return flat.contains("sophialocke")
+    }
+
     /// 「LTX&LADA 合集」这一格的目录标记
     static let packCat = "115·LTX&LADA合集"
 
@@ -1243,6 +1266,8 @@ final class CloudLibrary {
         // 欧美TVB 区少片时，先看这个数，分清是「没读到目录」还是「读到了但没过门槛」。
         var weeklyListedFiles = 0
         var scannedWeekly = false
+        // 这一轮到底是「真扫到了那个目录」还是「目录不在、退回落地目录兜底」
+        var weeklyFolderSeen = false
         // 这一轮在网盘里**真看到**的 pickcode（对账就靠它）。
         // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
         var seenIDs = Set<String>()
@@ -1270,6 +1295,12 @@ final class CloudLibrary {
         // 声明放在 do 外面：后面那两条自查记录要拿它区分「根目录没列出来」和「真没这个名字」。
         var rootFolders: [CloudFile]? = nil
         var rootFail = ""
+        // 周更目录真的找不到时，退回「下载落地目录」兜底扫的那几个 cid。
+        // 兜底扫的目录里只认得出 8 大厂的片，别把整盘别的东西搬进库里。
+        var weeklyLooseCIDs = Set<String>()
+        // 索菲娅：网盘里真有一个「Sophia Locke / 索菲亚」目录就记下来，
+        // 没找到就走全盘搜索兜底（她的片常被丢在「云下载」那种目录里）。
+        var sophiaFolders: [String] = []
 
         do {
             do {
@@ -1392,6 +1423,93 @@ final class CloudLibrary {
                         }
                     }
                 }
+                // 还有一种藏法：被挪进更深的层级，或者改名改到跟设置里那串名字
+                // 都不沾边。以前到这一步就收工，界面写「没找到周更目录」，
+                // 用户明明有这个文件夹却永远扫不到。这里直接用 115 的搜索接口
+                // 按目录名搜（全盘，两页封顶），搜到哪个就扫哪个。
+                if !targets.contains(where: { CloudLibrary.isWeeklyFolder($0.name) }) {
+                    var keys = Array(weeklyNames.prefix(3))
+                    keys += ["TVB4K", "TVB 4K", "欧美TVB", "周更"]
+                    var hit = ""
+                    for k in keys {
+                        guard hit.isEmpty else { break }
+                        guard let found = try? await Cloud115.shared.searchFolders(keyword: k, limit: 40) else {
+                            continue
+                        }
+                        for f in found where CloudLibrary.isWeeklyFolder(f.name) {
+                            if !targets.contains(where: { $0.cid == f.pickcode }) {
+                                targets.append((f.pickcode, f.name, "欧美"))
+                            }
+                            hit = f.name
+                            NVTrace.note("按名字搜到周更目录：\(f.name)（关键词「\(k)」）")
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                    }
+                }
+                // 搜也搜不到：这个目录此刻真的不在网盘里。
+                // 那就退回「下载落地目录」兜底：8 大厂的片先按片名认出来收进欧美TVB，
+                // 别让新下的片埋在「云下载」里一条都看不见。
+                // 只收认得出厂牌的片（下面入库时按 weeklyLoose 过滤），不搬整盘。
+                if !targets.contains(where: {
+                    CloudLibrary.isWeeklyFolder($0.name) || weeklyLooseCIDs.contains($0.cid)
+                }) {
+                    for f in rootList where CloudLibrary.isWeeklyLandingName(f.name) {
+                        if !targets.contains(where: { $0.cid == f.pickcode }) {
+                            targets.append((f.pickcode, f.name, "欧美"))
+                        }
+                        weeklyLooseCIDs.insert(f.pickcode)
+                        NVTrace.note("周更目录这次没找到：先把「\(f.name)」当落地目录扫，只收 8 大厂的片")
+                        break
+                    }
+                }
+            }
+
+            // 索菲娅（Sophia Locke）：她的片散在「云下载」和各家上传者自己的目录里。
+            // ① 先按目录名找（在根目录或已挂目录的子层里）；
+            // ② 还找不到就全盘搜一遍目录名；
+            // ③ 目录也没有，就按文件名搜（sophia / sophialocke / 索菲亚），
+            //    搜到的片直接进库并打上「Sophia Locke」标，专区才收得全。
+            do {
+                var names = ["Sophia Locke", "Sophia", "索菲亚", "索菲娅"]
+                var foundNames = Set<String>()
+                for f in (rootFolders ?? []) where CloudLibrary.isSophiaFolder(f.name) {
+                    if !targets.contains(where: { $0.cid == f.pickcode }) {
+                        targets.append((f.pickcode, f.name, "欧美"))
+                    }
+                    sophiaFolders.append(f.pickcode)
+                    foundNames.insert(f.pickcode)
+                }
+                if sophiaFolders.isEmpty {
+                    for t in targets {
+                        guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }
+                        for sub in listed.folders where CloudLibrary.isSophiaFolder(sub.name) {
+                            if !targets.contains(where: { $0.cid == sub.pickcode }) {
+                                targets.append((sub.pickcode, sub.name, "欧美"))
+                                NVTrace.note("子层找到索菲娅目录：\(t.name) / \(sub.name)")
+                            }
+                            sophiaFolders.append(sub.pickcode)
+                            foundNames.insert(sub.pickcode)
+                        }
+                    }
+                }
+                if sophiaFolders.isEmpty {
+                    for k in names {
+                        guard let found = try? await Cloud115.shared.searchFolders(keyword: k, limit: 40) else { continue }
+                        for f in found where CloudLibrary.isSophiaFolder(f.name) {
+                            if !foundNames.contains(f.pickcode) {
+                                if !targets.contains(where: { $0.cid == f.pickcode }) {
+                                    targets.append((f.pickcode, f.name, "欧美"))
+                                }
+                                sophiaFolders.append(f.pickcode)
+                                foundNames.insert(f.pickcode)
+                                NVTrace.note("按名字搜到索菲娅目录：\(f.name)（关键词「\(k)」）")
+                            }
+                        }
+                        if !sophiaFolders.isEmpty { break }
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+                }
             }
 
             // 根目录没认出来就再往下找一层：有人会把卡卡 / LTXDA 合集 / TVB 合集
@@ -1432,16 +1550,21 @@ final class CloudLibrary {
                 // 这一轮扫的目录是不是周更落地目录（2026欧美TVB4K合集）：
                 // 放 do 外面，后面 depth / 打标 / 自查都要用
                 let weeklyFolder = CloudLibrary.isWeeklyFolder(t.name)
+                // 周更目录这次没找到时临时当落地目录扫的那几个（云下载 / 最近接收…）
+                let weeklyLoose = weeklyLooseCIDs.contains(t.cid)
                 let files: [(CloudFile, String)]
                 do {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
                     // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层。
                     // 周更落地目录（2026欧美TVB4K合集）也下三层：下载器有时候
                     // 会把一部片留在自己的子文件夹里，只看一层就整部漏掉。
+                    // 索菲娅的目录同理（她的片常按年份 / 拍摄地分层）。
                     let depth = (CloudLibrary.isKakaSeries(t.name)
                                  || CloudLibrary.isEutvbPack(t.name)
                                  || CloudLibrary.isLtxLadaPack(t.name)
-                                 || weeklyFolder) ? 3 : 1
+                                 || weeklyFolder
+                                 || sophiaFolders.contains(t.cid)) ? 3
+                              : (weeklyLoose ? 2 : 1)
                     files = try await walk(cid: t.cid, depth: depth, label: t.name)
                 } catch {
                     // 一个目录列不出来不影响别的目录，接着扫下一个。
@@ -1471,11 +1594,21 @@ final class CloudLibrary {
                 let eutvbPackFolder = CloudLibrary.isEutvbPack(t.name)
                 // 周更落地目录：片子照常归「115·欧美」，由「欧美TVB」区按「8 厂 + 4K」收；
                 // 这里只记一笔读到的条数，方便对账。
-                if weeklyFolder {
+                if weeklyFolder || weeklyLoose {
                     scannedWeekly = true
                     weeklyListedFiles += files.count
+                    if weeklyFolder { weeklyFolderSeen = true }
                 }
                 for (file, folderName) in files {
+                    // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
+                    // 只收认得出 8 大厂牌、或者认得出是她本人的片，
+                    // 其余的连 seenIDs 都不记，别让它们干扰对账。
+                    if weeklyLoose,
+                       WesternStudio.identify(file.name) == nil,
+                       !CloudLibrary.isSophiaFolder(file.name),
+                       !Self.nameLooksLikeSophia(file.name) {
+                        continue
+                    }
                     seenIDs.insert(file.pickcode)
                     // 已经收了的不重复收（同一部片的多版本由 reconcile 合并），
                     // 但卡卡目录里的要顺手把归区改过来（老库没有这一格）
@@ -1519,7 +1652,9 @@ final class CloudLibrary {
                     // 不然那条「是不是周更落地目录」的判定就对不上，标签会掉。
                     let folderLabel = (kakaFolder || packFolder || eutvbPackFolder || weeklyFolder)
                         ? t.name
-                        : (folderName.isEmpty ? t.name : folderName)
+                        : (weeklyLoose
+                            ? (weeklyNames.first ?? "2026欧美TVB4K合集")
+                            : (folderName.isEmpty ? t.name : folderName))
                     // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
                     // 它们跟着目录一起被归成欧美片的话，欧美区就废了 —— 逐条按片名再认一次
                     var src = t.src
@@ -1556,6 +1691,42 @@ final class CloudLibrary {
             return added
         }
 
+        // 她的片补齐：上面只按目录扫了一轮，可她的片常被人丢在「云下载」
+        // 「最近接收」这类目录，或者挂在只列过一层的子目录下面，扫目录收不全。
+        // 这里直接用 115 的搜索接口按名字搜一轮（几条请求，不至于触风控），
+        // 搜到的片收进片库并打上她的名字标；专区自己按 4K/1080 去重挑最高画质。
+        if !quick {
+            var sophiaHits = 0
+            var seenSearch = Set<String>()
+            for k in ["Sophia Locke", "SophiaLocke", "索菲亚", "索菲娅"] {
+                guard sophiaHits < 400 else { break }
+                guard let found = try? await Cloud115.shared.searchFiles(keyword: k, limit: 150) else {
+                    continue
+                }
+                for f in found {
+                    guard Self.nameLooksLikeSophia(f.name) else { continue }
+                    guard seenSearch.insert(f.pickcode).inserted else { continue }
+                    if seenIDs.contains(f.pickcode) { continue }
+                    let (resName, _) = CloudLibrary.quality(f.name)
+                    collected[f.pickcode] = Node(id: f.pickcode,
+                                                 title: CloudLibrary.cleanTitle(f.name),
+                                                 code: CloudLibrary.codeOf(f.name),
+                                                 cat: "115·欧美", res: resName,
+                                                 size: f.size, date: "",
+                                                 folder: "Sophia Locke", h: 0, src: "欧美",
+                                                 cid: f.folderID)
+                    seenIDs.insert(f.pickcode)
+                    sophiaHits += 1
+                    added += 1
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            if sophiaHits > 0 {
+                NVTrace.note("索菲娅：按名字在 115 全盘搜到 \(sophiaHits) 条她的片，已并入片库")
+                progressText = "索菲娅：又补了 \(sophiaHits) 条她的片"
+            }
+        }
+
         // 先把新片铺上去：这一步做完，专区里就能看到、能点开播了
         nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
         save()
@@ -1567,6 +1738,11 @@ final class CloudLibrary {
             let needProbe = collected
                 .filter { $0.value.h == 0 }
                 .sorted { a, b in
+                    // 她专区只认 4K / 1080：这几条不知道真高就会被判成「画质未标」，
+                    // 所以先探她这批
+                    let sa = SophiaVault.nameLooksHer(a.value)
+                    let sb = SophiaVault.nameLooksHer(b.value)
+                    if sa != sb { return sa }
                     let ka = a.value.cat == CloudLibrary.kakaCat
                     let kb = b.value.cat == CloudLibrary.kakaCat
                     if ka != kb { return ka }
@@ -1666,8 +1842,12 @@ final class CloudLibrary {
         // 周更落地目录的自查：读了几条、库里现在多少条欧美片。
         if scannedWeekly {
             let inEu = collected.values.filter { $0.cat == "115·欧美" }.count
+            let head = weeklyFolderSeen
+                ? "周更目录列出 \(weeklyListedFiles) 条视频"
+                : "网盘里没有「\(StudioWeekly.folderName)」这个目录,已退回扫「云下载 / 最近接收」:"
+                    + "\(weeklyListedFiles) 条视频(只收 8 大厂牌的片)"
             UserDefaults.standard.set(
-                "周更目录列出 \(weeklyListedFiles) 条视频 · 欧美库 \(inEu) 条 · 目录里的片全部进欧美TVB 区(按同一场去重)",
+                head + " · 欧美库 \(inEu) 条 · 目录里的片全部进欧美TVB 区(按同一场去重)",
                 forKey: CloudLibrary.weeklyNoteKey)
         } else if nodes.contains(where: { $0.cat == "115·欧美" }) {
             let note: String

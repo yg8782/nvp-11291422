@@ -63,7 +63,7 @@ struct RootView: View {
     @State private var crashLine = ""
     /// 轻量模式（批活被掐过）：见 HeavyGuard
     @State private var lightModeOn = HeavyGuard.lightMode
-    /// 刚装上新版、第一次打开时顶上那条「已更新到 4.358.0 · 408」。
+    /// 刚装上新版、第一次打开时顶上那条「已更新到 4.359.0 · 409」。
     /// 用户连报两轮「跟老版本一样」，缺的就是这一条：装没装上，一眼就分得清。
     @State private var buildNote = ""
     /// 「欧美TVB 中文合集」那一格的封面体检结果（进来后后台算一次，不在渲染路径上）
@@ -604,7 +604,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— 顶上金色版本小标就是这一版的证明：① 分类条里没有「XXXClub 在线」② 进「欧美TVB」顶上多一行周更目录计数 ③ 进「欧美TVB 中文合集」顶上多一行封面体检")
+            Text("已更新到 \(AppBuildStamp.short) —— 这一版四件事：① 网盘里找不到周更目录时，自动退回扫「云下载 / 最近接收」，8 大厂的片照样进欧美TVB（那行会写明是兜底扫的）② 索菲娅专区改成全盘按名字搜她的片，4K 与 1080 去重后全进这一格 ③ 磁力库隔天再点进来会自己重拉，不再停在昨天 ④ 她的片优先探真实画质")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)

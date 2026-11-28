@@ -161,6 +161,11 @@ final class MagnetLibrary: ObservableObject {
     @Published private(set) var dayCount = 0
 
     private var started = false
+    /// 上一次成功从站上拿到新数据的时刻。
+    /// 以前只在进程第一次进这一页时拉一次，App 挂着不动、隔天再点进来，
+    /// 看到的还是昨天那份（「最新一天一直停在昨天」就是这么来的，跟站上更没更无关）。
+    private var lastLoadedAt: Date?
+    private var reloadingNow = false
     private var cacheKey = "nv-magnet-library-v1"
 
     private var cacheFilePath: URL? {
@@ -171,7 +176,11 @@ final class MagnetLibrary: ObservableObject {
 
     /// 进页面调一次：有缓存先上屏，随后再对一次网络
     func start() async {
-        guard !started else { return }
+        guard !started else {
+            // 已经开着：回过这一页就看一眼是不是隔太久了，久了就顺手对一次网络
+            await refreshIfStale()
+            return
+        }
         started = true
         NVTrace.step("磁力库·读本机缓存")
         loadCache()
@@ -180,7 +189,17 @@ final class MagnetLibrary: ObservableObject {
         NVTrace.step("")
     }
 
+    /// 缓存超过 30 分钟就再对一次网络；不到就不动，免得每次翻页都打一趟请求
+    func refreshIfStale(minutes: Double = 30) async {
+        if let t = lastLoadedAt, Date().timeIntervalSince(t) < minutes * 60 { return }
+        if reloadingNow { return }
+        await reload(silent: true)
+    }
+
     func reload(silent: Bool = false) async {
+        if reloadingNow { return }
+        reloadingNow = true
+        defer { reloadingNow = false }
         if !silent { loading = true }
         defer { loading = false }
 
@@ -205,6 +224,9 @@ final class MagnetLibrary: ObservableObject {
                               userInfo: [NSLocalizedDescriptionKey: "一条都没解出来"])
             }
             apply(parsed)
+            // 只有真从网络上拿到的才算「刚更新过」；读本机缓存的那份不算，
+            // 否则拿旧缓存上屏也会把时间戳刷新，隔天再进来看的还是旧的
+            lastLoadedAt = Date()
             if let f = cacheFilePath {
                 try? data.write(to: f, options: .atomic)
             }

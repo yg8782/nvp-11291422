@@ -30,6 +30,17 @@ enum SophiaVault {
         return n.contains("sophia") && n.contains("locke")
     }
 
+    /// 片库里这条是不是她的（扫盘时用来定「先探哪几条的真画质」）。
+    ///
+    /// 跟前台判断同一套口径：片名 / 目录标签里带她的名字就算。
+    static func nameLooksHer(_ n: CloudLibrary.Node) -> Bool {
+        let raw = n.title + " " + n.folder
+        let low = raw.lowercased()
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
+        let flat = low.filter { $0.isLetter || $0.isNumber }
+        return flat.contains("sophialocke") || (flat.contains("sophia") && flat.contains("locke"))
+    }
+
     /// 画质档：3 = 4K，2 = 1080P，1 = 没写画质，-1 = 低画质（不要）
     ///
     /// 优先看 **115 报回来的真实高度**（`pxH`）：网盘里不少片挂在「4K」目录下、
