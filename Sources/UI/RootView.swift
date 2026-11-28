@@ -3,6 +3,23 @@ import Combine
 import UIKit
 import UniformTypeIdentifiers
 
+/// 这次装的到底是哪一版。
+///
+/// 用户连报两轮「跟老版本一样」，光靠设置里那一行对不上——那得点进去翻。
+/// 现在首屏顶栏就挂一颗小标，眼睛扫一下就够：没这标 = 装的不是这版。
+enum AppBuildStamp {
+    static var version: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+    }
+    static var number: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
+    }
+    /// 顶栏那颗标念的东西（版本 + 构建号）
+    static var short: String { "v\(version) · \(number)" }
+    /// 「装完第一次打开」那条提示条的钥匙
+    static let seenKey = "nv.seen.build"
+}
+
 /// 主屏。布局照网页夜匣来：顶栏（品牌 + 搜索 + 收藏/历史/排行）、分类条、
 /// 筛选条、区块标题 + 卡片网格。iPad 横屏一行排开，竖屏分两行，四向旋转都跟着变。
 struct RootView: View {
@@ -46,6 +63,14 @@ struct RootView: View {
     @State private var crashLine = ""
     /// 轻量模式（批活被掐过）：见 HeavyGuard
     @State private var lightModeOn = HeavyGuard.lightMode
+    /// 刚装上新版、第一次打开时顶上那条「已更新到 4.358.0 · 408」。
+    /// 用户连报两轮「跟老版本一样」，缺的就是这一条：装没装上，一眼就分得清。
+    @State private var buildNote = ""
+    /// 「欧美TVB 中文合集」那一格的封面体检结果（进来后后台算一次，不在渲染路径上）
+    @State private var packSummary = ""
+    @State private var packChecking = false
+    /// 手动触发一次网盘全扫（周更目录那一行用）
+    @State private var weeklyScanning = false
 
     var body: some View {
         GeometryReader { geo in
@@ -55,6 +80,7 @@ struct RootView: View {
 
                 VStack(spacing: 0) {
                     header(wide: wide)
+                    if !buildNote.isEmpty { buildNoteBar }
                     if store.section == .home {
                         categoryBar
                     }
@@ -76,9 +102,12 @@ struct RootView: View {
                     }
                     if store.section == .home && store.category == .eutvb {
                         weeklyBar
-                        if !CloudLibrary.shared.weeklyScanNote.isEmpty {
-                            weeklyNoteBar
-                        }
+                        // 这一行以前「有话说」才出现，于是「没扫到」的时候整行消失，
+                        // 用户根本不知道周更目录这一轮读没读到。现在常驻：没数就明写没扫。
+                        weeklyNoteBar
+                    }
+                    if store.section == .home && store.category == .eutvbPack {
+                        packCoverBar
                     }
                     if store.section == .favorite && store.hasFavStore {
                         favoriteFixBar
@@ -148,10 +177,25 @@ struct RootView: View {
         .onAppear {
             if crashLine.isEmpty { crashLine = NVTrace.pendingCrash }
             NVTrace.markOnce("boot-root-appear", "boot-root-appear")
+            // 装上新版第一次打开：顶上亮一条，把「这一版能一眼看到的差别」摆出来。
+            // 没这条的时候，用户连着两轮都在用旧包自己却以为换了新包 —— 只能靠这条区分。
+            let seen = UserDefaults.standard.string(forKey: AppBuildStamp.seenKey)
+            if seen != AppBuildStamp.number {
+                buildNote = "first-launch"
+            }
             // 4.337/387：真界面在这一刻才算是挂上了 —— 启动闸门从这里放行重活。
             // 386 是「壳一出现就放行」，结果片墙那条重活抢在挂载前面把主线程按住，
             // 屏幕上就永远停在「正在打开…」。
             BootGate.shared.markUIUp()
+        }
+        // 进「欧美TVB 中文合集」自动体检一次封面：等 0.6 秒让卡片先铺上屏，
+        // 再把三个数算出来写进顶上那行。用户不用点，也不占渲染路径。
+        .task(id: store.category) {
+            guard store.category == .eutvbPack else { return }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            packChecking = true
+            packSummary = store.packCoverSummary
+            packChecking = false
         }
         // 4.338/388：卡片分批放出去——0.45 秒先一小批，再 0.45 秒铺满。
         // 这样「界面出来了」这件事永远先发生，「卡片很多」永远在后面。
@@ -397,7 +441,20 @@ struct RootView: View {
                     .tracking(2.2)
                     .foregroundColor(Theme.gold.opacity(0.7))
             }
+            buildChip
         }
+    }
+
+    /// 顶栏那顆版本小标：装的哪一版，第一眼就该看得见。
+    private var buildChip: some View {
+        Text(AppBuildStamp.short)
+            .font(.system(size: 9.5, weight: .heavy))
+            .foregroundColor(Theme.gold)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Theme.gold.opacity(0.14))
+                .overlay(Capsule().stroke(Theme.gold.opacity(0.45), lineWidth: 1)))
+            .padding(.leading, 2)
     }
 
     /// 只留本地挂着的时候顶栏那颗小标：点一下回到本地库去关掉
@@ -511,15 +568,119 @@ struct RootView: View {
             Image(systemName: "folder.badge.questionmark")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(Theme.gold.opacity(0.85))
-            Text(CloudLibrary.shared.weeklyScanNote)
+            Text(CloudLibrary.shared.weeklyScanNote.isEmpty
+                 ? "周更目录「\(StudioWeekly.folderName)」这一轮还没扫过 —— 进「115 库」手动同步一次，回来这里就会写出读到几条"
+                 : CloudLibrary.shared.weeklyScanNote)
                 .font(.system(size: 10.5))
                 .foregroundColor(Theme.dim)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+            Spacer(minLength: 6)
+            if CloudLibrary.shared.weeklyScanNote.isEmpty {
+                Button {
+                    weeklyScanning = true
+                    Task { @MainActor in
+                        _ = await CloudLibrary.shared.scan(quick: false)
+                        store.refreshCloud()
+                        weeklyScanning = false
+                    }
+                } label: {
+                    Text(weeklyScanning ? "扫着…" : "现在扫一遍")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(weeklyScanning ? Theme.dim.opacity(0.6) : Theme.gold)
+                }
+                .buttonStyle(.plain)
+                .disabled(weeklyScanning)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 6)
+    }
+
+    /// 「刚装上新版」那一刻顶上这条：把这一版能一眼看到的差别摆出来。
+    /// 以前要证明「新版真装上了」只能翻设置→关于，用户根本不会去翻。
+    private var buildNoteBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(Theme.gold)
+            Text("已更新到 \(AppBuildStamp.short) —— 顶上金色版本小标就是这一版的证明：① 分类条里没有「XXXClub 在线」② 进「欧美TVB」顶上多一行周更目录计数 ③ 进「欧美TVB 中文合集」顶上多一行封面体检")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.text.opacity(0.9))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button {
+                UserDefaults.standard.set(AppBuildStamp.number, forKey: AppBuildStamp.seenKey)
+                buildNote = ""
+            } label: {
+                Text("知道了")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 8)
+        .background(Theme.gold.opacity(0.08))
+    }
+
+    /// 「欧美TVB 中文合集」顶上那一行封面体检。
+    /// 一进来先在后台算一次（不占渲染），算完直接写出三个数：
+    /// 对上官网几部、有官图几部、还有几部只能摆占位卡 —— 不用再翻设置。
+    private var packCoverBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.gold.opacity(0.85))
+            Text(packSummary.isEmpty
+                 ? (packChecking ? "正在核对这一区的封面…" : "封面体检：\(store.count(for: .eutvbPack)) 部")
+                 : packSummary)
+                .font(.system(size: 11))
+                .foregroundColor(Theme.dim)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            if !packSummary.isEmpty {
+                Button {
+                    UIPasteboard.general.string = packDiagText
+                    ToastHub.shared.show("体检结果已复制")
+                } label: {
+                    Text("复制")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.gold)
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                packChecking = true
+                Task { @MainActor in
+                    let s = store.packCoverSummary
+                    packSummary = s
+                    packChecking = false
+                }
+            } label: {
+                Text(packChecking ? "算着…" : "重新体检")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(packChecking ? Theme.dim.opacity(0.6) : Theme.gold)
+            }
+            .buttonStyle(.plain)
+            .disabled(packChecking)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
+    }
+
+    /// 复制出去的那段：体检三个数 + 认不出的片名原样带三条。
+    private var packDiagText: String {
+        var ls = [packSummary]
+        let miss = store.packCoverMissSamples
+        if !miss.isEmpty {
+            ls.append("对不上官网的片名（原样）：")
+            ls.append(contentsOf: miss)
+        }
+        return ls.joined(separator: "\n")
     }
 
     /// 欧美 8 大厂那一区的状态条：上次什么时候核的、入库几部、离线中几部。

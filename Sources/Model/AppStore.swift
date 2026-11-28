@@ -1579,6 +1579,21 @@ final class AppStore: ObservableObject {
         return "中文合集 \(pack.count) 部 · 对上官网 \(scene) 部 · 有官图 \(hasURL) 部"
     }
 
+    /// 这一区里「对不上官网」的片名举三条。
+    ///
+    /// 「封面还是不显示」这问题折腾了两轮，都是靠猜片名格式。把认不出的真名直接摆在屏上、
+    /// 带一键复制，用户贴一次就能定位到底是没厂牌、日期格式怪、还是总账里就没这场。
+    var packCoverMissSamples: [String] {
+        var out: [String] = []
+        for it in items where it.tags.contains(VideoItem.eutvbPackTag) {
+            guard it.vixenScene == nil else { continue }
+            let n = it.fileName.isEmpty ? it.title : it.fileName
+            if !n.isEmpty, !out.contains(n) { out.append(n) }
+            if out.count >= 3 { break }
+        }
+        return out
+    }
+
     /// 带一个版本参数：补过图的地址跟旧地址不是同一个键，
     /// 免得 CDN 上那份「图还没传上去时留下的空页面」被一直交回来
     private static func withCoverRev(_ raw: URL) -> URL {

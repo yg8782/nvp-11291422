@@ -714,6 +714,23 @@ final class CloudLibrary {
         return out
     }
 
+    /// 这个目录名是不是周更落地目录（2026欧美TVB4K合集）。
+    ///
+    /// 以前只做「一模一样的名字」比对，用户把目录名多写一个 [4K]、
+    /// 或者把它塞进「欧美系列4K」下面（文件夹只存最后一段名字）时，
+    /// 整块目录就认不出来，扫盘记的是「没扫到」，欧美TVB 区自然一条都不多。
+    /// 现在先严后宽：名字完全相同 → 目录名里包含它 → 带 TVB 又带 4K/合集。
+    static func isWeeklyFolder(_ folder: String) -> Bool {
+        let f = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !f.isEmpty else { return false }
+        let names = weeklyFolderNames()
+        if names.contains(f) { return true }
+        for n in names where f.contains(n) { return true }
+        let low = f.lowercased()
+        if low.contains("tvb") && (low.contains("4k") || f.contains("合集")) { return true }
+        return false
+    }
+
 
     /// 「LTX&LADA 合集」这一格的目录标记
     static let packCat = "115·LTX&LADA合集"
@@ -1358,16 +1375,16 @@ final class CloudLibrary {
             // 现在按设置里那个目录名（含默认名）显式认，根目录没有就往下翻一层。
             let weeklyNames = CloudLibrary.weeklyFolderNames()
             if let rootList = rootFolders, !weeklyNames.isEmpty {
-                for f in rootList where weeklyNames.contains(f.name) {
+                for f in rootList where CloudLibrary.isWeeklyFolder(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name, "欧美"))
                     }
                 }
                 // 根目录里一个都没认到：再往已挂目录的子层翻一层
-                if !targets.contains(where: { weeklyNames.contains($0.name) }) {
+                if !targets.contains(where: { CloudLibrary.isWeeklyFolder($0.name) }) {
                     for t in targets {
                         guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }
-                        for sub in listed.folders where weeklyNames.contains(sub.name) {
+                        for sub in listed.folders where CloudLibrary.isWeeklyFolder(sub.name) {
                             if !targets.contains(where: { $0.cid == sub.pickcode }) {
                                 targets.append((sub.pickcode, sub.name, "欧美"))
                                 NVTrace.note("子层找到周更目录：\(t.name) / \(sub.name)")
@@ -1414,7 +1431,7 @@ final class CloudLibrary {
                 progressText = "正在扫「\(t.name)」…"
                 // 这一轮扫的目录是不是周更落地目录（2026欧美TVB4K合集）：
                 // 放 do 外面，后面 depth / 打标 / 自查都要用
-                let weeklyFolder = CloudLibrary.weeklyFolderNames().contains(t.name)
+                let weeklyFolder = CloudLibrary.isWeeklyFolder(t.name)
                 let files: [(CloudFile, String)]
                 do {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
@@ -1650,7 +1667,7 @@ final class CloudLibrary {
         if scannedWeekly {
             let inEu = collected.values.filter { $0.cat == "115·欧美" }.count
             UserDefaults.standard.set(
-                "周更目录列出 \(weeklyListedFiles) 条视频 · 欧美库 \(inEu) 条 · 欧美TVB 区按 8 厂 + 4K 收",
+                "周更目录列出 \(weeklyListedFiles) 条视频 · 欧美库 \(inEu) 条 · 目录里的片全部进欧美TVB 区(按同一场去重)",
                 forKey: CloudLibrary.weeklyNoteKey)
         } else if nodes.contains(where: { $0.cat == "115·欧美" }) {
             let note: String
@@ -1947,7 +1964,7 @@ final class CloudLibrary {
             }
             // 周更落地目录（「2026欧美TVB4K合集」）里的片：给一个来源标，
             // 「欧美TVB」区认它 —— 用户明确要求这一格要读到这个目录里的片。
-            if CloudLibrary.weeklyFolderNames().contains(n.folder) {
+            if CloudLibrary.isWeeklyFolder(n.folder) {
                 if !tags.contains(VideoItem.weeklyTag) { tags.append(VideoItem.weeklyTag) }
                 if !tags.contains("欧美") { tags.append("欧美") }
             }

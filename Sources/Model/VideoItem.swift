@@ -939,7 +939,14 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // Slayed / Vixen Plus 照旧不算，别人家的厂牌名也算不出来。
             // 周更落地目录（2026欧美TVB4K合集）里的片：这是用户指定的来源目录，
             // 只要躺在里面、而且是 4K，就进这一区（不因为官网总账没收录而漏掉）。
-            if item.tags.contains(VideoItem.weeklyTag) { return item.is4KQuality }
+            // 周更落地目录（2026欧美TVB4K合集）里的片：这是用户指定的来源目录，
+            // 只要躺在里面就进这一区。
+            //
+            // 以前这里还要过一道「必须探到 4K」：目录里那些片 115 没报分辨率、
+            // 片名也没写 2160p 的，就被判成「不是 4K」直接不进区 ——
+            // 用户看到的就是「周更目录里的片一条都没多出来，跟老版本一样」。
+            // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
+            if item.tags.contains(VideoItem.weeklyTag) { return true }
             guard !item.strictStudio.isEmpty else { return false }
             // 115 里「历年欧美TVB 4K 中文合集」那个文件夹的片有自己一格，
             // 不再同时挤进这儿（同一部片两处出现，翻起来会以为重复入库了）。
