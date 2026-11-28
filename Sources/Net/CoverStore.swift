@@ -234,6 +234,18 @@ final class CoverStore: ObservableObject {
         return nil
     }
 
+    /// 这条片子手上有没有**真**封面（不算占位卡、不算品牌卡）。
+    /// 专区那边用它判断「还要不要再去截自己的画面」——
+    /// 以前判的是「地址是不是 nil」，可占位卡也是地址，一旦画了占位卡
+    /// 就再也不去截帧了，那张卡就永远是占位。
+    func hasRealCover(_ item: VideoItem) -> Bool {
+        let key = CoverStore.key(code: item.code, title: item.displayTitle)
+        guard !key.isEmpty else { return false }
+        if let name = hits[key], ready.contains(name) { return true }
+        // 115 库那批：条目自带 coverPath（站上的图）也算有
+        return false
+    }
+
     /// 排队补这一条。重复调用是幂等的，滚动时反复调也没关系。
     func claim(_ item: VideoItem, force: Bool = false) {
         // 本地视频自己抽到了帧就不用管，没抽到才去外面找
@@ -1042,6 +1054,8 @@ final class CoverStore: ObservableObject {
                     self.saveMiss()
                 }
                 self.active -= 1
+                // 补图过程中撞上「同一张图第二部片也拿到」的情况：这一轮把先拿到那张摘掉。
+                self.dropEvicted()
                 // 自家站上的图是我们的静态资源，不必留间隔；只有去公网站抓的时候
                 // 才慢一点，别把人家站点刷烦。
                 // 一千多部一次性换代时，这条决定是两分钟还是二十分钟。
@@ -1139,7 +1153,102 @@ final class CoverStore: ObservableObject {
 
     private func saveMiss() { scheduleSave() }
 
-    /// 番号解析结果缓存。key() 每次要跑五轮字符串替换 + 两条正则，
+    /// 一张图被好几部**不同**的片共用 —— 全部删掉，让它们重新走一遍。
+    ///
+    /// 升级后跑一次就够（stamp 记在 UserDefaults 里）。
+    /// 用户截图上的实例：DrDaddyPOV / ElegantAngel / MomDrips 三部不同的片，
+    /// 卡片上是同一帧画面。这些图是旧版本装进来的，那时候没有判重，
+    /// 光改 save() 拦不住**已经在库里**的错图 —— 这一趟就是清库存。
+    ///
+    /// 为什么「全删」而不是「留第一张」：同一张图能落到三部不同片上，
+    /// 说明它本来就对不上其中任何一部（站上按片名模糊配对那一路的产物），
+    /// 留哪张都是错。全删之后它们去截自己的画面，那才是不会错的。
+    func purgeDuplicatesIfNeeded() {
+        let k = "nv.cover.dup.purge"
+        let stamp = 1
+        guard UserDefaults.standard.integer(forKey: k) < stamp else { return }
+        UserDefaults.standard.set(stamp, forKey: k)
+
+        let d = dir
+        let snap = hits
+        guard snap.count > 1 else { return }
+
+        DispatchQueue.global(qos: .utility).async {
+            // 指纹 → 用到它的那些片
+            var byHash: [String: [String]] = [:]
+            for (key, name) in snap {
+                let u = d.appendingPathComponent(name)
+                autoreleasepool {
+                    guard let img = UIImage(contentsOfFile: u.path),
+                          let h = CoverDupGuard.dHash(img) else { return }
+                    byHash[h, default: []].append(key)
+                    // 顺手登记：老图之前没记过「主」，不补的话以后照样能再装一遍
+                    _ = CoverDupGuard.claim(hash: h, owner: key)
+                }
+            }
+
+            var dead: [String: String] = [:]   // key -> 文件名
+            var badCount = 0
+            for (h, keys) in byHash where keys.count > 1 {
+                CoverDupGuard.markBad(hash: h, reason: "\(keys.count) 部片共用同一张")
+                badCount += 1
+                for key in keys {
+                    if let n = snap[key] { dead[key] = n }
+                }
+            }
+
+            guard !dead.isEmpty else { return }
+            let fm = FileManager.default
+            for (_, name) in dead {
+                try? fm.removeItem(at: d.appendingPathComponent(name))
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for (key, _) in dead {
+                    self.hits.removeValue(forKey: key)
+                    self.soft.removeValue(forKey: key)
+                }
+                self.ready = Set(self.hits.values)
+                self.installed = self.ready.count
+                self.saveHits()
+                self.bumpRev()
+                // 这批片子摘掉封面之后要重新排队（截帧那条兜底会接住）
+                self.lastFail = "清掉 \(dead.count) 张错图（\(badCount) 组重复）"
+            }
+        }
+    }
+
+    /// 运行期撞车：同一张图已经判给别的片时，把**先拿到它的那部片**手里那张也摘掉。
+    ///
+    /// 只拉黑不清理不行。用户截图那种「三张卡一模一样」，第一部片先存下这张图、
+    /// 记在它名下；后两部被拦下来重新找。可第一部那张错图一直躺在库里，
+    /// 库里就永远留着至少一张对不上的图。这一趟把它也摘掉，三部一起去重找。
+    func dropEvicted() {
+        let keys = CoverDupGuard.takeEvicted()
+        guard !keys.isEmpty else { return }
+        let d = dir
+        var removed = 0
+        for key in keys {
+            if let name = hits[key] {
+                try? FileManager.default.removeItem(at: d.appendingPathComponent(name))
+                hits.removeValue(forKey: key)
+                ready.remove(name)
+                removed += 1
+            }
+            soft.removeValue(forKey: key)
+            // 摘掉之后要让它马上能重排队，别再等那半小时的冷却
+            miss.removeValue(forKey: key)
+        }
+        guard removed > 0 else { return }
+        installed = ready.count
+        saveHits()
+        saveMiss()
+        bumpRev()
+        lastFail = "摘掉 \(removed) 张重复封面，重新找"
+    }
+
+
     /// 而列表里每张卡片每次重绘都会问一次「这条的封面在哪」——
     /// 一千多张卡滚起来就是每帧上万次正则，iPad 上直接卡成幻灯片。
     /// 同一部的解析结果只算一次。
@@ -1479,7 +1588,10 @@ private enum CoverNet {
         // 不碰 115、不解码，画一张同风格的卡（片商 + 片名 + 日期），整齐也能认出是哪部片。
         if !pickcode.isEmpty {
             let img = CoverPlaceholder.card(title: title)
-            if let name = save(img, key: key, dir: dir, aspect: aspect) {
+            // 占位卡是程序画的，不同片的占位卡长得几乎一样（黑底 + 一行字），
+            // 要是走判重，第二部片就会被判成「这张归别人了」直接不存 ——
+            // 结果就是用户看到的那种「只剩一块黑、连字都没了」。这条必须放过。
+            if let name = save(img, key: key, dir: dir, aspect: aspect, allowDup: true) {
                 return (name, "占位卡")
             }
         }
@@ -1530,9 +1642,11 @@ private enum CoverNet {
     }
 
     /// 缩放 + 落盘：先裁成卡片那副 2:3，横图不再被硬塞成一条
+    /// 用户**自己指定**的那一张（详情页「换封面」）。
+    /// 这条故意跳过判重：他要哪张就是哪张，错了也是他挑的。
     static func saveAsCover(_ img: UIImage, key: String, dir: URL?) -> String? {
         guard let dir else { return nil }
-        return save(img, key: key, dir: dir)
+        return save(img, key: key, dir: dir, allowDup: true)
     }
 
     /// - Parameter keepOriginal: 官网那张（FANZA / DMM 800×538）**原样保存**：
@@ -1541,7 +1655,21 @@ private enum CoverNet {
     ///   卡片上看到的和官网上的根本不是同一张构图。这一档只给官网原图走。
     /// - Parameter aspect: 卡片框的宽高比。入库就按它做好，卡片那头 1:1 贴合。
     static func save(_ img: UIImage, key: String, dir: URL, keepOriginal: Bool = false,
-                     aspect: CGFloat = 2.0 / 3.0) -> String? {
+                     aspect: CGFloat = 2.0 / 3.0, allowDup: Bool = false) -> String? {
+        // 判重要用**下载回来的原图**算指纹，不能等裁完再算：
+        // 同一张源图在日本区被裁成 147:200、在欧美区裁成 1256:704，
+        // 裁完再算就变成两张不同的图，判不出「这是同一张」——正是要拦的那种。
+        var claimed: String? = nil
+        if !allowDup, let h = CoverDupGuard.dHash(img) {
+            switch CoverDupGuard.claim(hash: h, owner: key) {
+            case .otherOwner:
+                // 这张已经归别的片了（或者被判过不可信）。宁可不存，交给下一路来源。
+                return nil
+            case .fresh, .sameOwner:
+                claimed = h
+            }
+        }
+
         // 480 → 600：iPad 上卡片能到 330pt，@2x 就是 660px，480 宽看着是糊的。
         // 2:3 存成 600×900，一张约 90KB，一千多部也就百来兆，值。
         // 官网原图给到 800 宽（官网本来就 800，等于不缩），jpeg 质量也高一点。
@@ -1562,8 +1690,11 @@ private enum CoverNet {
         let dest = dir.appendingPathComponent(name)
         do {
             try jpeg.write(to: dest, options: .atomic)
+            // 同一部片换了新图：撤掉它名下旧图的占位，免得旧图一直挡着别的片。
+            if let h = claimed { CoverDupGuard.releaseOthers(owner: key, keep: h) }
             return name
         } catch {
+            if let h = claimed { CoverDupGuard.release(hash: h, owner: key) }
             return nil
         }
     }

@@ -790,6 +790,11 @@ final class AppStore: ObservableObject {
             guard !sameContent else { NVTrace.step(""); return }
             NVTrace.step("整库批活·占位图清理")
             CoverStore.shared.purgeBlanksIfNeeded()
+            // 还有一类更要命的库存：同一张图被好几部不同的片共用（用户截图里
+            // DrDaddyPOV / ElegantAngel / MomDrips 三张卡是同一帧画面）。
+            // 旧版本没有判重，这些图已经躺在库里了，光靠新加的 save() 拦不住 ——
+            // 这一趟按画面指纹把重复的那批全清掉，让它们重新排队。
+            CoverStore.shared.purgeDuplicatesIfNeeded()
         case 7:
             // 日系三格（Jasna / LTX / MissAV）那批封面：站上给的是「封面+封底」横版拼图，
             // 尺寸还从 330 到 800 混着来。这里挑出「还不是竖版大图」的，

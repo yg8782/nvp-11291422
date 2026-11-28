@@ -102,6 +102,12 @@ enum CloudFrameCover {
             try? FileManager.default.removeItem(at: f)
             return nil
         }
+        // 弱帧只顶一天：刚存的那张可能偏暗，隔天让卡片再截一次，
+        // 截到好的就替掉，还是不行就又是弱帧，用户看不出差别。
+        if let age = weakAge(pickcode), age > 24 * 3600 {
+            try? FileManager.default.removeItem(at: f)
+            return nil
+        }
         return f
     }
 
@@ -153,8 +159,31 @@ enum CloudFrameCover {
             if best == nil || s > best!.score { best = (cg, s) }
             if s >= strongScore { break }
         }
-        guard let pick = best, pick.score >= minScore else { return nil }
-        return save(presentable(pick.cg), to: dest, pickcode: pickcode)
+        guard let pick = best else { return nil }
+        if pick.score >= minScore {
+            return save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: false)
+        }
+        // 一个都没过线：如果这几帧里有一帧「虽然暗/淡，但确实是画面」
+        // （不是黑场、不是纯色、不是糊成一团），就先把它存下来顶着。
+        //
+        // 为什么要退这一步：门槛 52 是照用户截图里那三张坏卡反推的，
+        // 但真人片大量是室内暖光、夜戏、暗调打的镜头，整条片子挑不出一个
+        // 「亮堂堂」的时间点是常事。全按 52 卡住的结果就是他一整片黑卡 ——
+        // 没图比错图强，可一张自己的画面总比一块黑强。
+        // 这种帧标成 weak，隔一天判过期重截，等截到更好的自动换掉。
+        guard let s = stats(pick.cg), usableWeak(s) else { return nil }
+        return save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: true)
+    }
+
+    /// 弱帧的底线：只拦「根本不是画面」的（黑场、白场、纯色、糊成一片），
+    /// 亮度低、对比平都放行 —— 那是片子的调性，不是坏帧。
+    private static func usableWeak(_ s: FrameStats) -> Bool {
+        if s.mean < 20 { return false }          // 黑场
+        if s.darkRatio > 0.86 { return false }   // 几乎全黑
+        if s.brightRatio > 0.72 { return false } // 过曝 / 白场
+        if s.sd < 7 { return false }             // 一片平，纯色
+        if s.edge < 1.8 { return false }         // 糊掉 / 叠化
+        return true
     }
 
     /// 取哪几个时间点。
@@ -168,7 +197,7 @@ enum CloudFrameCover {
             return [300, 600, 900, 1200, 420, 1800]
         }
         let tail = max(2.0, duration - 3)
-        let ratio: [Double] = [0.20, 0.35, 0.50, 0.65, 0.12, 0.80, 0.28, 0.44]
+        let ratio: [Double] = [0.20, 0.35, 0.50, 0.65, 0.12, 0.80]
         return ratio.map { min(max(2.0, duration * $0), tail) }
     }
 
@@ -214,16 +243,38 @@ enum CloudFrameCover {
         return outCG
     }
 
-    private static func save(_ cg: CGImage, to dest: URL, pickcode: String) -> URL? {
+    private static func save(_ cg: CGImage, to dest: URL, pickcode: String, weak: Bool = false) -> URL? {
         let img = UIImage(cgImage: cg)
         guard let data = img.jpegData(compressionQuality: 0.86) else { return nil }
         do {
             try data.write(to: dest, options: .atomic)
+            markWeak(pickcode, weak)
             invalidate(pickcode)
             return dest
         } catch {
             return nil
         }
+    }
+
+    /// 弱帧（勉强能看的那张）记一笔：隔一天判过期，让卡片再截一次。
+    /// 截到好帧就自动顶掉，用户什么都不用点。
+    private static let weakKey = "nv.cloudframe.weak"
+
+    private static func markWeak(_ pickcode: String, _ on: Bool) {
+        var m = (UserDefaults.standard.dictionary(forKey: weakKey) as? [String: Double]) ?? [:]
+        if on { m[pickcode] = Date().timeIntervalSince1970 } else { m.removeValue(forKey: pickcode) }
+        if m.count > 8000 {
+            // 只留最近的，别让这个表无限长
+            let keep = m.sorted { $0.value > $1.value }.prefix(6000)
+            m = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(m, forKey: weakKey)
+    }
+
+    private static func weakAge(_ pickcode: String) -> Double? {
+        guard let t = (UserDefaults.standard.dictionary(forKey: weakKey) as? [String: Double])?[pickcode]
+        else { return nil }
+        return Date().timeIntervalSince1970 - t
     }
 
     /// 一帧画面的体检结果。
@@ -350,7 +401,48 @@ final class CloudFrameQueue: ObservableObject {
     private var failed: [String: Date] = [:]
     private var pending: [String] = []
     private var active = 0
-    private var limit: Int { NVDevice.compact ? 2 : 3 }
+
+    /// 同一部片一天最多试几次。
+    /// 4K 那批拉一条流要几秒到十几秒，一进专区就几十张一起要；
+    /// 用户一天点开十次专区不能变成十轮拉流（费流量、费电、还卡）。
+    /// 试满这一天就先放着，第二天自动再来。
+    private static let triesKey = "nv.cloudframe.tries"
+    private var tries: [String: Int] = [:]
+    private var triesReady = false
+    private var maxTriesPerDay: Int { 3 }
+
+    private var dayIndex: Int { Int(Date().timeIntervalSince1970 / 86400) }
+
+    private func ensureTries() {
+        guard !triesReady else { return }
+        triesReady = true
+        if let raw = UserDefaults.standard.dictionary(forKey: CloudFrameQueue.triesKey) {
+            var m: [String: Int] = [:]
+            for (k, v) in raw {
+                if let n = v as? Int { m[k] = n }
+                else if let n = v as? NSNumber { m[k] = n.intValue }
+            }
+            tries = m
+        }
+    }
+
+    private func triesToday(_ pc: String) -> Int {
+        ensureTries()
+        return tries["\(pc)|\(dayIndex)"] ?? 0
+    }
+
+    private func noteTry(_ pc: String) {
+        ensureTries()
+        tries["\(pc)|\(dayIndex)", default: 0] += 1
+        if tries.count > 4000 {
+            // 只留今天的，别让这张表跟着片子数一直涨
+            let keep = "|\(dayIndex)"
+            tries = tries.filter { $0.key.hasSuffix(keep) }
+        }
+        UserDefaults.standard.set(tries, forKey: CloudFrameQueue.triesKey)
+    }
+
+    private var limit: Int { NVDevice.compact ? 3 : 5 }
 
     /// 自检要看这几个数
     private(set) var okCount = 0
@@ -367,6 +459,9 @@ final class CloudFrameQueue: ObservableObject {
         pending.removeAll()
         okCount = 0
         failCount = 0
+        tries.removeAll()
+        triesReady = true
+        UserDefaults.standard.removeObject(forKey: CloudFrameQueue.triesKey)
         rev &+= 1
     }
 
@@ -377,6 +472,7 @@ final class CloudFrameQueue: ObservableObject {
         // 失败 2 分钟后允许再试。以前是 10 分钟：115 登录态刚恢复、或者网络抖一下，
         // 那一格就要空十分钟，用户看到的就是「合集区封面一直不显示」。
         if let t = failed[pc], Date().timeIntervalSince(t) < 120 { return }
+        if triesToday(pc) >= maxTriesPerDay { return }
         guard !pending.contains(pc) else { return }
         guard pending.count < 600 else { return }
         pending.append(pc)
@@ -389,6 +485,7 @@ final class CloudFrameQueue: ObservableObject {
             if done.contains(pc) || busy.contains(pc) { continue }
             busy.insert(pc)
             active += 1
+            self.noteTry(pc)
             Task { [weak self] in
                 let url = await CloudFrameCover.grab(pc)
                 guard let self else { return }

@@ -300,9 +300,20 @@ struct SophiaSpecialView: View {
         }
         .buttonStyle(.plain)
         .onAppear {
-            // 厂商图拿不到的，用视频自己的画面补一张（后台截帧，一次两张）
-            if coverURL(it) == nil { frames.request(it.id) }
+            // 厂商图拿不到的，用视频自己的画面补一张（后台截帧，一次两张）。
+            //
+            // 以前这里是 `coverURL(it) == nil` 才去截帧 —— 可占位卡也是「有地址」，
+            // 一旦画了那张暗金占位卡，这行就永远为假，截帧再也不会发生，
+            // 于是那一格就长期停在占位上（用户看就是「封面不显示」）。
+            // 现在按「有没有真封面」判：占位卡照样去截，截到就自动顶掉。
+            if needsFrame(it) { frames.request(it.id) }
         }
+    }
+
+    /// 还缺一张自己的画面吗？（本地已有截帧 / 已经有真封面都不缺）
+    private func needsFrame(_ it: VideoItem) -> Bool {
+        if CloudFrameCover.existing(it.id) != nil { return false }
+        return !store.hasRealCover(it)
     }
 
     /// 卡片封面：站上有官图就用官图；没有就用本地截好的那一帧（视频画面）。
