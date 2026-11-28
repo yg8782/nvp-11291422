@@ -38,6 +38,11 @@ struct NightVaultApp: App {
         BootGate.shared.afterFirstFrame {
             Task { @MainActor in Cloud115Session.shared.preload() }
         }
+        // 115 保管端：开了开关的话，App 一起来就得在跑（它是别的设备的取票口）。
+        // 放到首帧之后再起，不抢启动那口气。
+        BootGate.shared.afterFirstFrame {
+            Cloud115Bridge.shared.ensureRunning()
+        }
         // 字幕库里那些「名字写着 zh、内容其实是英文」的老文件，开机挪到 en/ 去。
         // 不挪的话它们会被当成中文字幕挂上来，看着就是「字幕全是英文」。
         // 这件事要翻一遍目录，纯属维护活儿——放到后台队列去跑，别卡在启动那一下。
@@ -236,6 +241,8 @@ struct NightVaultApp: App {
                     AccountShield.shared.refresh()
                     Task { await Cloud115.shared.keepAlive() }
                     Cloud115AutoLogin.shared.onForeground()
+                    // 保管端被系统收掉过的话，这一下自己起来
+                    Cloud115Bridge.shared.ensureRunning()
                     // 顺手跟网盘对一遍：你刚在别处往 115 里丢进去的 LTX / Jasna 新片，
                     // 回到 App 就能在专区里看到，不用等下次冷启动
                     Task { @MainActor in

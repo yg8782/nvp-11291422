@@ -89,6 +89,12 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>把 115 的登录状态借给同一个 Wi-Fi 下的夜匣客户端，免去每台设备各扫一次码。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nv115._tcp</string>
+	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于从相册选择字幕或封面文件</string>
 	<key>CFBundleDocumentTypes</key>

@@ -90,6 +90,7 @@ targets:
       - path: Sources/Net/FreeMT.swift
       - path: Sources/Net/WesternStudio.swift
       - path: Sources/Net/CloudRealName.swift
+      - path: Sources/Net/Cloud115Bridge.swift
       - path: Sources/Net/SiteConfig.swift
       - path: Sources/Net/SehuaSite.swift
       - path: Sources/Net/SehuaContentMatch.swift
@@ -174,8 +175,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.360.0"
-        CURRENT_PROJECT_VERSION: "410"
+        MARKETING_VERSION: "4.361.0"
+        CURRENT_PROJECT_VERSION: "411"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

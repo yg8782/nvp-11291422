@@ -277,6 +277,11 @@ struct SettingsView: View {
                             }
                         }
 
+                        // iPad 当 115 保管端：登录票只在这一台刷新，安卓只来要票
+                        section("115 保管端") {
+                            Cloud115BridgeCard()
+                        }
+
                         // 卡卡字幕组这类「按季发电报附件」的字幕库：
                         // 一次把 115 里的字幕目录同步进本机，之后每部片开播自动挂
                         KakaLibraryCard()
@@ -2546,5 +2551,184 @@ private struct StudioWeeklyCard: View {
                 .padding(.vertical, 9)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
         }
+    }
+}
+
+/// 115 保管端卡片。
+///
+/// 解决的问题很具体：115 一个账号同时只认一份登录票，iPad 扫了码，安卓再扫就把 iPad 挤掉，
+/// 反过来也一样。打开这一层之后，票只在 iPad 上刷新，安卓向它要，两边都不用再各扫一次，
+/// 以后加设备也不用。
+///
+/// 这一页只做四件事：开 / 关、把地址和口令交给人、看它活没活、看谁来过。
+@MainActor
+private struct Cloud115BridgeCard: View {
+
+    @ObservedObject private var bridge = Cloud115Bridge.shared
+
+    @State private var on   = Cloud115Bridge.shared.enabled
+    @State private var keep = Cloud115Bridge.shared.screenAlwaysOn
+    @State private var token = Cloud115Bridge.shared.token
+    @State private var copied = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(bridge.running ? Theme.gold : Color.orange.opacity(0.85))
+                    .frame(width: 7, height: 7)
+                Text(bridge.running ? "保管端在跑 · 局域网里能连" : "保管端没开")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                Spacer(minLength: 0)
+            }
+
+            Text("iPad 扫一次码，之后就由它保管 115 的登录票；安卓（以及以后任何设备）不再自己登录，只向它要票。这样两个端能同时用，不会互相把对方挤下线。片子本身还是从 115 直连拉，不经过 iPad，占用只有几 KB。")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim.opacity(0.8))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(isOn: Binding(
+                get: { on },
+                set: { v in
+                    on = v
+                    bridge.enabled = v
+                    if v { token = bridge.token }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("打开保管端")
+                        .font(.system(size: 14))
+                        .foregroundColor(Theme.text)
+                    Text("第一次打开时系统会问「是否允许夜匣访问本地网络」，选允许。iPad 和安卓要在同一个 Wi-Fi 下。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider().background(Color.white.opacity(0.08))
+
+            // 地址 + 口令：安卓那边就填这两样
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("地址")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim)
+                    Text(bridge.address)
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Theme.text)
+                    Spacer(minLength: 0)
+                    Button {
+                        UIPasteboard.general.string = bridge.address
+                        flash("地址")
+                    } label: {
+                        Text(copied == "地址" ? "已复制" : "复制")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 10) {
+                    Text("口令")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim)
+                    Text(token)
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Theme.gold)
+                        .tracking(2)
+                    Spacer(minLength: 0)
+                    Button {
+                        UIPasteboard.general.string = token
+                        flash("口令")
+                    } label: {
+                        Text(copied == "口令" ? "已复制" : "复制")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        token = bridge.rollToken()
+                        UIPasteboard.general.string = token
+                        flash("口令")
+                    } label: {
+                        Text("换一个口令")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().stroke(Theme.gold.opacity(0.7), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Text("换完安卓那边要重填")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.dim.opacity(0.6))
+                    Spacer(minLength: 0)
+                }
+            }
+
+            Divider().background(Color.white.opacity(0.08))
+
+            Toggle(isOn: Binding(
+                get: { keep },
+                set: { v in
+                    keep = v
+                    bridge.screenAlwaysOn = v
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("屏幕常亮")
+                        .font(.system(size: 14))
+                        .foregroundColor(Theme.text)
+                    Text("默认关。关着也能一直跑：这一版用后台音频保活，屏幕可以熄灭，锁屏后照样能连。开着的话屏幕一直亮着，更直观，但长时间亮屏对老电池不太好。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !bridge.note.isEmpty {
+                Text(bridge.note)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Theme.dim.opacity(0.8))
+            }
+
+            HStack(spacing: 10) {
+                Text("已服务 \(bridge.served) 次")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Theme.dim.opacity(0.75))
+                if !bridge.lastClient.isEmpty, let at = bridge.lastAt {
+                    Text("· 最近 \(Self.timeText(at)) 来自 \(bridge.lastClient)")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.6))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text("提醒两件事：① iPad 别在后台把它划掉，划掉以后安卓就连不上了，重开一次 App 即可；② 系统更新重启之后要手动再打开一次夜匣。")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.dim.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func flash(_ what: String) {
+        copied = what
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copied == what { copied = "" }
+        }
+    }
+
+    private static func timeText(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: d)
     }
 }
