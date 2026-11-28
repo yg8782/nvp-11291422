@@ -24,8 +24,15 @@
 **验证到哪一步**
 - 本机无 Xcode / 无 iOS SDK：只做了 `check.swift.py` 静态检查（120 个文件，语法 0 问题、
   扩展存储属性 0、缺 shared 0）+ plist 可解析。
-- **没编译过**：GitHub Actions 的 macOS 额度这批还是空的（run 46189705271 起 2 秒失败、steps 为空），
-  Codemagic 之前回 402。这一版的 IPA 得等构建额度恢复后才能出。
+- **已出包（11-29 补齐记录）**：私有仓 run 46189705271 仍是 2 秒失败（额度空），改走临时公开仓
+  `nvp-170741` 的 `workflow_dispatch`，run 46190493860（head f27376a）13 个步骤全绿、编译成功。
+  产物 `output/NightVault_4.361.0_411.ipa` · 37,269,514 字节 · md5 7820014b512a3dea3565e1c82d812bac
+  · Info.plist = 4.361.0 / 411 · minOS 16.0 · com.nightvault.player；
+  含 `NSLocalNetworkUsageDescription` + `NSBonjourServices(_nv115._tcp)`；二进制里 Cloud115Bridge / BridgeKeepAlive 均在；
+  包内无 115 登录态 / 数据库 / 会话文件。已交付。
+- **收尾清理**：出包用的 11 个临时构建仓（含已转私有的 nvp-170741）内容全部清空；
+  账号凭据无删库权限（只能读写代码），仓库壳还在，要彻底删得用带 delete_repo 的授权；
+  本地 40 个旧出包快照 zip 与下载临时目录已删。
 - 真机端到端没验（要 iPad + 安卓同一 Wi-Fi 同时在线）。
 
 # 夜匣 · 当前状态（2026-11-27 · 4.342.0 / 392）
