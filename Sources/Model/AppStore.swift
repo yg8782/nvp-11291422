@@ -1560,6 +1560,25 @@ final class AppStore: ObservableObject {
         return "借到 \(hit) 张 · 没借到 \(miss) 张"
     }
 
+    /// 「欧美TVB 中文合集」这一格的封面诊断（设置页点开才算，不在渲染路径上）。
+    ///
+    /// 一行三个数就能分清问题卡在哪：
+    ///   · 对上官网 0 → 片名认不出厂牌 / 日期，官图这条路根本没走通
+    ///   · 对上官网很多、官图地址少 → 总账里那几场本身没图
+    ///   · 都有却还空着 → 图取不回来（图床/网络），不是匹配的事
+    var packCoverSummary: String {
+        let pack = items.filter { $0.tags.contains(VideoItem.eutvbPackTag) }
+        guard !pack.isEmpty else { return "中文合集：还没有片（115 库里那个目录扫到就会进来）" }
+        var scene = 0
+        var hasURL = 0
+        for it in pack {
+            guard let s = it.vixenScene else { continue }
+            scene += 1
+            if !s.cover.isEmpty || !s.displayCover.isEmpty { hasURL += 1 }
+        }
+        return "中文合集 \(pack.count) 部 · 对上官网 \(scene) 部 · 有官图 \(hasURL) 部"
+    }
+
     /// 带一个版本参数：补过图的地址跟旧地址不是同一个键，
     /// 免得 CDN 上那份「图还没传上去时留下的空页面」被一直交回来
     private static func withCoverRev(_ raw: URL) -> URL {

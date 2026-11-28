@@ -704,7 +704,8 @@ final class CloudLibrary {
 
     /// 周更自动下载的落地目录名（设置里可以改，认的时候两个都算）。
     /// 这批片归「115·欧美」，再由「欧美TVB」区按「8 厂 + 4K」收进去。
-    nonisolated static func weeklyFolderNames() -> Set<String> {
+    @MainActor
+    static func weeklyFolderNames() -> Set<String> {
         var out = Set<String>()
         for n in [StudioWeekly.folderName, StudioWeekly.defaultFolderName] {
             let s = n.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1411,13 +1412,15 @@ final class CloudLibrary {
                     break
                 }
                 progressText = "正在扫「\(t.name)」…"
+                // 这一轮扫的目录是不是周更落地目录（2026欧美TVB4K合集）：
+                // 放 do 外面，后面 depth / 打标 / 自查都要用
+                let weeklyFolder = CloudLibrary.weeklyFolderNames().contains(t.name)
                 let files: [(CloudFile, String)]
                 do {
                     // 卡卡那个文件夹常按「厂牌 / 年份 / 每部片一个文件夹」分层放，
                     // 只扫一层会漏掉大半：这一格下到三层，其余照旧一层。
                     // 周更落地目录（2026欧美TVB4K合集）也下三层：下载器有时候
                     // 会把一部片留在自己的子文件夹里，只看一层就整部漏掉。
-                    let weeklyFolder = CloudLibrary.weeklyFolderNames().contains(t.name)
                     let depth = (CloudLibrary.isKakaSeries(t.name)
                                  || CloudLibrary.isEutvbPack(t.name)
                                  || CloudLibrary.isLtxLadaPack(t.name)

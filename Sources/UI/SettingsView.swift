@@ -27,6 +27,8 @@ struct SettingsView: View {
     @State private var msvTick = 0
     /// 欧美区封面借片墙的命中情况，进这一页算一次就够
     @State private var coverBorrowText = "—"
+    /// 「欧美TVB 中文合集」封面诊断（对上官网几部 / 有官图几部），进来时算一次
+    @State private var packCoverText = "—"
 
     /// 共享单例本来就不归这个视图所有，用 ObservedObject 观察就够了。
     /// （以前写成 StateObject，相当于让一页设置去「持有」全局对象，
@@ -1106,6 +1108,7 @@ struct SettingsView: View {
                             statRow("解码内核", "libmpv · Metal")
                             statRow("播放手势", "亮度 · 音量 · 拖进度")
                             statRow("欧美区封面", coverBorrowText)
+                            statRow("中文合集封面", packCoverText)
                         }
 
                         section("崩溃留痕") {
@@ -1186,6 +1189,7 @@ struct SettingsView: View {
             miniBarAutoHide = KernelSettings.miniBarAutoHide
             refreshCNStat()
             coverBorrowText = store.coverBorrowSummary
+            packCoverText = store.packCoverSummary
         }
         .onDisappear {
             UserDefaults.standard.removeObject(forKey: "nv.diag.settingsOpen")
