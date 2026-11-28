@@ -246,7 +246,16 @@ struct SophiaSpecialView: View {
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .overlay {
                             CoverImage(url: coverURL(it), corner: 12,
-                                       fallback: it.title, maxPixel: 760, tallFit: true)
+                                       fallback: it.title,
+                                       // 地址有、图却下不下来（图床没有 / 返一段网页）：
+                                       // 以前这种卡就永远是那块黑底 + 片名，因为地址不是 nil，
+                                       // 谁也看不出它其实失败了。现在回来补一轮：先让封面库再找一次别的源，
+                                       // 顺带排一次截帧。只回一次，不会跟着重绘反复触发。
+                                       onPrimaryFail: {
+                                           store.claim(it, force: true)
+                                           if needsFrame(it) { frames.request(it.id) }
+                                       },
+                                       maxPixel: 760, tallFit: true)
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
