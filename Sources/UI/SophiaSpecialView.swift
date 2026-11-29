@@ -107,7 +107,14 @@ struct SophiaSpecialView: View {
         var out: [String: URL] = [:]
         for it in shown.prefix(800) {
             // ① 站上 / 官图 / 借来的那张：过了本区的独占这道闸才发
-            if let u = store.coverURL(for: it, thumb: true) {
+            //
+            // ⚠️ 有一类"地址"不能算图：115 条目走不通时会画一张**占位卡**
+            // （黑底 + 一行片名），它也是本地文件、也是地址，于是以前在这里被当成封面发出去，
+            // 又因为它对上了，`needsFrame` 就再也不排截帧 ——
+            // 用户截图里那整格「黑底糊白字」就是这么来的，而且是永久的。
+            // 现在只认真封面：占位卡一律不算，往下走用它自己的画面。
+            if let u = store.coverURL(for: it, thumb: true),
+               !u.isFileURL || CoverStore.shared.hasRealCover(it) {
                 let k = u.absoluteString.lowercased()
                 if !used.contains(k) {
                     used.insert(k)
@@ -296,7 +303,9 @@ struct SophiaSpecialView: View {
                                        // 顺带排一次截帧。只回一次，不会跟着重绘反复触发。
                                        onPrimaryFail: {
                                            CoverStore.shared.claim(it, force: true)
-                                           if coverMap[it.id] == nil { frames.request(it.id) }
+                                           // 图挂了不一定是"没图"：占位卡也在这一格里显示过，
+                                           // 以前这里只在 coverMap 为空时才截帧，占位的那种就永远截不到。
+                                           if CloudFrameCover.existing(it.id) == nil { frames.request(it.id) }
                                        },
                                        maxPixel: 760, tallFit: true)
                         }
@@ -361,6 +370,10 @@ struct SophiaSpecialView: View {
 
     /// 还缺一张自己的画面吗？
     private func needsFrame(_ it: VideoItem) -> Bool {
-        coverMap[it.id] == nil && CloudFrameCover.existing(it.id) == nil
+        // 已经截好了就不排（CloudFrameQueue 自己也幂等，这里只是少走一趟）
+        if CloudFrameCover.existing(it.id) != nil { return false }
+        guard let u = coverMap[it.id] else { return true }
+        // 表里那张可能是占位卡（本地文件、但不是真封面）：一样要截帧。
+        return u.isFileURL && !CoverStore.shared.hasRealCover(it)
     }
 }

@@ -1586,12 +1586,25 @@ private enum CoverNet {
         // 两个问题：一是不停地碰用户的 115 账号，二是抓出来的帧又糊、比例又乱，
         // 跟官方海报混在一屏里就是参差不齐的根源。现在整条砍掉：
         // 不碰 115、不解码，画一张同风格的卡（片商 + 片名 + 日期），整齐也能认出是哪部片。
+        // 一步顺序之差，整格卡就能全是黑的：站上、公开站都没有这部的时候，
+        // 以前这里直接画一张占位卡（黑底 + 一行字）收工 —— 可「这条视频自己的画面」
+        // 早就截好躺在本地了，却没人在这条路上看一眼。用户截图里那一整格
+        // 「黑底糊白字、几张还共用一张图」，根子就在这一步的顺序。
+        if !pickcode.isEmpty, let frame = CloudFrameCover.existing(pickcode),
+           let img = UIImage(contentsOfFile: frame.path),
+           let name = save(img, key: key, dir: dir, aspect: aspect, allowDup: true) {
+            return (name, "115画面")
+        }
+
         if !pickcode.isEmpty {
             let img = CoverPlaceholder.card(title: title)
             // 占位卡是程序画的，不同片的占位卡长得几乎一样（黑底 + 一行字），
             // 要是走判重，第二部片就会被判成「这张归别人了」直接不存 ——
             // 结果就是用户看到的那种「只剩一块黑、连字都没了」。这条必须放过。
             if let name = save(img, key: key, dir: dir, aspect: aspect, allowDup: true) {
+                // 占位卡只是「先顶一下」，别让它成为终点：立刻把这条排进截帧队列，
+                // 截到自己的画面下一轮刷新就换上来。
+                CloudFrameQueue.shared.request(pickcode)
                 return (name, "占位卡")
             }
         }

@@ -98,6 +98,13 @@ struct SettingsView: View {
                     // 老 iPad 上那一下主线程堵得死死的，系统一看不响应就把 App 收了，
                     // 表现出来就是「点设置偶发闪退」。
                     LazyVStack(alignment: .leading, spacing: 26) {
+                        // 放在最上面:第二台 iPad 装完第一件事就是找它。
+                        // 以前它排在「115 保管端」那一大张卡后面那一屏之外,
+                        // 用户翻过去只看到「屏幕常亮」接着就是字幕库,以为这功能没做。
+                        section("115 借票 · 加设备不用重登（这台当客户端）") {
+                            Cloud115BorrowCard()
+                        }
+
                         section("站点") {
                             VStack(alignment: .leading, spacing: 10) {
                                 TextField("https://…", text: $site)
@@ -282,10 +289,8 @@ struct SettingsView: View {
                             Cloud115BridgeCard()
                         }
 
-                        // 反过来：这一台不登录，票从上面那台借（第二台 iPad / 更多设备走这条）
-                        section("115 借票（这台当客户端）") {
-                            Cloud115BorrowCard()
-                        }
+                        // 反过来（借票）那张卡已经挪到设置页最上面了：
+                        // 它排在保管端那张长卡后面时，用户根本翻不到。
 
                         // 卡卡字幕组这类「按季发电报附件」的字幕库：
                         // 一次把 115 里的字幕目录同步进本机，之后每部片开播自动挂
@@ -2743,7 +2748,7 @@ private struct Cloud115BridgeCard: View {
 /// 跟上面那张「保管端」是一对：那台把票借出去，这台来借。
 /// 解决的就是「第二台 iPad 也想用夜匣，但自己登一次会把第一台挤下线」。
 @MainActor
-private struct Cloud115BorrowCard: View {
+struct Cloud115BorrowCard: View {
 
     @ObservedObject private var borrow = Cloud115Borrower.shared
 
@@ -2936,6 +2941,42 @@ private struct Cloud115BorrowCard: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 9)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+        }
+    }
+}
+
+// MARK: - 借票面板（从 115 登录页直接叫出来）
+
+/// 115 那边没登录时,这一屏只会催你扫码 —— 可加第二台设备本来不该扫码。
+/// 所以在扫码页也放一个入口,点开就是同一张卡,不用先去设置里翻。
+struct Cloud115BorrowSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("加第二台、第三台 iPad 走这里:这台不登录、不扫码,票向已经登着的那台 iPad 借。")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Cloud115BorrowCard()
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 16)
+                }
+            }
+            .navigationTitle("115 借票")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关掉") { dismiss() }
+                        .foregroundColor(Theme.gold)
+                }
+            }
         }
     }
 }

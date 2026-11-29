@@ -23,6 +23,7 @@ struct Login115QRView: View {
     @State private var selfDrawn = false
     @State private var lastBeat = Date()
     @State private var waitSecs = 0
+    @State private var showBorrow = false
     @Environment(\.scenePhase) private var scenePhase
 
     private enum Phase {
@@ -77,6 +78,25 @@ struct Login115QRView: View {
                         }
                         .padding(.top, 8)
                     }
+
+                    // 加设备不该扫码:第二台 iPad 点这里,向已经登着的那台借票。
+                    // 以前这条路只藏在设置页里(还排在保管端长卡后面),用户翻不到。
+                    Button {
+                        showBorrow = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "ipad.and.iphone")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("这台不扫码 · 从另一台 iPad 借票")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(Theme.gold)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().stroke(Theme.gold.opacity(0.65), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
 
                     if phase == .waiting && waitSecs >= 40 {
                         VStack(spacing: 6) {
@@ -169,6 +189,9 @@ struct Login115QRView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showBorrow) {
+            Cloud115BorrowSheet()
+        }
         .onAppear {
             // 从后台回来 / 被别的页面盖过再回来：循环可能已经被打断，
             // 界面却还停在最后一行状态上（看着就是「一直 90038、一直不动」）。

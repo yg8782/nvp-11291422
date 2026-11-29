@@ -2049,10 +2049,20 @@ struct VideoCard: View {
             .task(id: item.id) {
                 // 站上没给封面（115 库整批、本地没抽到帧）：进视野就去公开站问一次。
                 // claim 自己幂等，重复问不会重复排队。
-                guard coverURL == nil else { return }
-                // 115 的片：站上/厂商都拿不到图时，从视频里截一帧顶上（后台两张并发）
-                if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
-                CoverStore.shared.claim(item)
+                //
+                // ⚠️ 「没图」和「只有一张占位卡」是两回事，以前只认前一种：
+                // 占位卡也是本地文件、也是地址，`coverURL` 不为 nil，于是整个 guard
+                // 直接 return —— 这一格的截帧从来没排上过，几百张卡就永远停在
+                // 黑底那一行字上（用户反复说的「封面不显示」）。
+                // 现在只要卡上显示的不是**真封面**，就排一次它自己的画面。
+                let hasOwn = CloudFrameCover.existing(item.id) != nil
+                let hasReal = hasOwn || CoverStore.shared.hasRealCover(item)
+                let ownLocal = (coverURL?.isFileURL ?? true)
+                if item.source == "115", !CoverStore.prefersVendorPoster(item),
+                   !hasReal, ownLocal {
+                    CloudFrameQueue.shared.request(item.id)
+                }
+                if coverURL == nil, !hasReal { CoverStore.shared.claim(item) }
             }
             .onReceive(CoverStore.shared.$rev) { g in
                 // 官网大图是后台一张张补的。补到这一条之后，封面从站上那张缩略图
@@ -2186,7 +2196,16 @@ private struct WaitingCover: View {
                    // 卡片框已经统一成 2:3，这里不再按单张图的自身比例“整张塞进去”，
                    // 否则宽图会在框里留黑边、看着还是大小不一。整张不裁的看详情页。
                    fitWhole: false)
-            .onAppear { local = CoverStore.shared.cover(for: item) }
+            .onAppear {
+                local = CoverStore.shared.cover(for: item)
+                // 这一格连"占位卡"都还没有（地址 nil）：115 的条目直接排一次自己的画面，
+                // 别等公开站那一圈问完才轮到它。
+                if item.source == "115", !CoverStore.prefersVendorPoster(item),
+                   CloudFrameCover.existing(item.id) == nil,
+                   !CoverStore.shared.hasRealCover(item) {
+                    CloudFrameQueue.shared.request(item.id)
+                }
+            }
             .onReceive(CoverStore.shared.$rev) { _ in
                 let u = CoverStore.shared.cover(for: item)
                 if u != local { local = u }
