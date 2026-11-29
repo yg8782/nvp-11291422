@@ -1604,7 +1604,7 @@ private enum CoverNet {
             if let name = save(img, key: key, dir: dir, aspect: aspect, allowDup: true) {
                 // 占位卡只是「先顶一下」，别让它成为终点：立刻把这条排进截帧队列，
                 // 截到自己的画面下一轮刷新就换上来。
-                CloudFrameQueue.shared.request(pickcode)
+                await CloudFrameQueue.shared.request(pickcode)
                 return (name, "占位卡")
             }
         }
