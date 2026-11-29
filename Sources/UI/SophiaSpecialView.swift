@@ -10,6 +10,7 @@ struct SophiaSpecialView: View {
 
     @EnvironmentObject var store: AppStore
     @ObservedObject private var frames = CloudFrameQueue.shared
+    @ObservedObject private var coverStore = CoverStore.shared
 
     enum Filter: String, CaseIterable, Identifiable {
         case all, uhd, hd
@@ -28,6 +29,8 @@ struct SophiaSpecialView: View {
     @State private var all: [VideoItem] = []
     @State private var playFile: CloudFile?
     @State private var loading = true
+    /// 这一格最终要显示的那张图（一部片一张，绝不共用）。见 rebuildCovers()。
+    @State private var coverMap: [String: URL] = [:]
 
     private var shown: [VideoItem] {
         let k = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -70,6 +73,10 @@ struct SophiaSpecialView: View {
         .scrollDismissesKeyboard(.immediately)
         .task { rebuild() }
         .onChange(of: store.items.count) { _ in rebuild() }
+        .onChange(of: frames.rev) { _ in rebuildCovers() }
+        .onChange(of: coverStore.rev) { _ in rebuildCovers() }
+        .onChange(of: filter) { _ in rebuildCovers() }
+        .onChange(of: keyword) { _ in rebuildCovers() }
         .fullScreenCover(item: $playFile) { file in
             CloudPlayerScreen(file: file)
         }
@@ -83,6 +90,42 @@ struct SophiaSpecialView: View {
         let list = SophiaVault.pickCached(from: pool)
         all = list
         loading = list.isEmpty && store.items.isEmpty
+        rebuildCovers()
+    }
+
+    /// 这一格「一部片一张图」的最终表。
+    ///
+    /// 用户连着两版都在说「封面错误 / 几张卡一模一样」。上几版在取图那条路上
+    /// 一层层加判重（按番号借、按片名借、按场景借、下载回来算指纹、最后再锁租约），
+    /// 但那是**各条支路自己管自己**，谁也管不到「屏幕上这一屏里有没有两张一样的」。
+    /// 这里放在最外层做一次：从上往下发图，一张地址发出去就记账，
+    /// 后面的片子来要同一张，一律不给，改用它自己视频里的那一帧。
+    ///
+    /// 顺序：官图/站上封面 → 自己那一帧 → 空着（空着的由卡片去排队截帧）。
+    private func rebuildCovers() {
+        var used = Set<String>()
+        var out: [String: URL] = [:]
+        for it in shown.prefix(800) {
+            // ① 站上 / 官图 / 借来的那张：过了本区的独占这道闸才发
+            if let u = store.coverURL(for: it, thumb: true) {
+                let k = u.absoluteString.lowercased()
+                if !used.contains(k) {
+                    used.insert(k)
+                    out[it.id] = u
+                    continue
+                }
+            }
+            // ② 撞图了 / 本来就没图：用它自己视频里的画面，这张天生只属于它
+            if let p = SophiaVault.existingFrame(for: it.id) {
+                let u = URL(fileURLWithPath: p)
+                let k = u.absoluteString.lowercased()
+                if !used.contains(k) {
+                    used.insert(k)
+                    out[it.id] = u
+                }
+            }
+        }
+        coverMap = out
     }
 
     // MARK: - 头
@@ -245,7 +288,7 @@ struct SophiaSpecialView: View {
                     Color.black
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .overlay {
-                            CoverImage(url: coverURL(it), corner: 12,
+                            CoverImage(url: coverMap[it.id], corner: 12,
                                        fallback: it.title,
                                        // 地址有、图却下不下来（图床没有 / 返一段网页）：
                                        // 以前这种卡就永远是那块黑底 + 片名，因为地址不是 nil，
@@ -253,7 +296,7 @@ struct SophiaSpecialView: View {
                                        // 顺带排一次截帧。只回一次，不会跟着重绘反复触发。
                                        onPrimaryFail: {
                                            CoverStore.shared.claim(it, force: true)
-                                           if needsFrame(it) { frames.request(it.id) }
+                                           if coverMap[it.id] == nil { frames.request(it.id) }
                                        },
                                        maxPixel: 760, tallFit: true)
                         }
@@ -309,26 +352,15 @@ struct SophiaSpecialView: View {
         }
         .buttonStyle(.plain)
         .onAppear {
-            // 厂商图拿不到的，用视频自己的画面补一张（后台截帧，一次两张）。
-            //
-            // 以前这里是 `coverURL(it) == nil` 才去截帧 —— 可占位卡也是「有地址」，
-            // 一旦画了那张暗金占位卡，这行就永远为假，截帧再也不会发生，
-            // 于是那一格就长期停在占位上（用户看就是「封面不显示」）。
-            // 现在按「有没有真封面」判：占位卡照样去截，截到就自动顶掉。
+            // 这张卡最终没图（撞图被撤掉、或者本来就没封面）→ 用视频自己的画面补一张。
+            // 这里必须看**最终表**：以前 `hasRealCover` 一为真就再也不截帧了，
+            // 可那张「真封面」可能正是跟别人撞了被撤下的那一张 —— 卡就永远空着了。
             if needsFrame(it) { frames.request(it.id) }
         }
     }
 
-    /// 还缺一张自己的画面吗？（本地已有截帧 / 已经有真封面都不缺）
+    /// 还缺一张自己的画面吗？
     private func needsFrame(_ it: VideoItem) -> Bool {
-        if CloudFrameCover.existing(it.id) != nil { return false }
-        return !CoverStore.shared.hasRealCover(it)
-    }
-
-    /// 卡片封面：站上有官图就用官图；没有就用本地截好的那一帧（视频画面）。
-    private func coverURL(_ it: VideoItem) -> URL? {
-        if let u = store.coverURL(for: it, thumb: true) { return u }
-        if let p = SophiaVault.existingFrame(for: it.id) { return URL(fileURLWithPath: p) }
-        return nil
+        coverMap[it.id] == nil && CloudFrameCover.existing(it.id) == nil
     }
 }

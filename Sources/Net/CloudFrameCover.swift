@@ -128,6 +128,26 @@ enum CloudFrameCover {
     /// 老版本只截一个时间点（时长不明时还是盲截 90 秒），截到片头厂标、
     /// 黑场、标题卡、叠化帧都照样存 —— 存下来就再也不会重截。
     /// 这一版：多点候选取分数最高的一帧，过不了最低分就不存（宁可留占位卡）。
+    /// 截帧要的那条流。
+    ///
+    /// ⚠️ 4.364/414 修的一处硬伤（「封面一直不显示」的真正原因）：
+    /// 以前这里拿的是 `directPlayURL` —— **115 裸地址**。115 的分片只认「签清单的那个人」，
+    /// 截帧用的是系统的解码器，它带的 UA / 身份跟当初取地址的不是同一个，分片一律 403，
+    /// 解码器一帧都出不来。所以这一格几百条卡片，截帧从来没成功过一次，
+    /// 每天白跑三次之后就那样空着（用户看到的就是一片黑底白字）。
+    ///
+    /// 播放早就不这么干了：它走 `playURL` → 本机中转，中转带着原封不动的身份去取。
+    /// 截帧现在也走同一条，并且**优先要低码流**（480/720）：
+    /// 一张 760px 的缩略图，从 4K 原档里拉一帧要几秒，低码流半秒就够。
+    private static func frameStreamURL(_ pickcode: String) async -> URL? {
+        // ① 轻码流（中转）：截一张 760px 的图，480/720 完全够，还快十几倍
+        if let u = await Cloud115.shared.speechStreamURL(pickcode: pickcode) {
+            return u
+        }
+        // ② 退到正常播放那条（也是中转，只是码率高）：慢一点，但一定能拿到画面
+        return try? await Cloud115.shared.playURL(pickcode: pickcode)
+    }
+
     static func grab(_ pickcode: String) async -> URL? {
         guard let dest = file(for: pickcode) else { return nil }
 
@@ -144,7 +164,7 @@ enum CloudFrameCover {
             invalidate(pickcode)
         }
 
-        guard let url = try? await Cloud115.shared.directPlayURL(pickcode: pickcode) else { return nil }
+        guard let url = await frameStreamURL(pickcode) else { return nil }
         let asset = AVURLAsset(url: url)
         let dur = (try? await asset.load(.duration))?.seconds ?? 0
 
@@ -409,13 +429,24 @@ final class CloudFrameQueue: ObservableObject {
     private static let triesKey = "nv.cloudframe.tries"
     private var tries: [String: Int] = [:]
     private var triesReady = false
-    private var maxTriesPerDay: Int { 3 }
+    /// 截帧规则版本。抬一格，以前那些「试满三次、以后都别试了」的记录就作废一次。
+    /// 4.364/414：截帧从 115 裸地址换成中转低码流（以前分片一律 403，从没成功过），
+    /// 老库里的失败计数全是那次 403 留下的，必须清掉，不然这一格要等到第二天才重试。
+    private static let triesVersion = "2026-11-29-relay"
+    private static let triesVersionKey = "nv.cloudframe.tries.v"
+    private var maxTriesPerDay: Int { 4 }
 
     private var dayIndex: Int { Int(Date().timeIntervalSince1970 / 86400) }
 
     private func ensureTries() {
         guard !triesReady else { return }
         triesReady = true
+        if UserDefaults.standard.string(forKey: CloudFrameQueue.triesVersionKey)
+            != CloudFrameQueue.triesVersion {
+            UserDefaults.standard.set(CloudFrameQueue.triesVersion,
+                                      forKey: CloudFrameQueue.triesVersionKey)
+            UserDefaults.standard.removeObject(forKey: CloudFrameQueue.triesKey)
+        }
         if let raw = UserDefaults.standard.dictionary(forKey: CloudFrameQueue.triesKey) {
             var m: [String: Int] = [:]
             for (k, v) in raw {
