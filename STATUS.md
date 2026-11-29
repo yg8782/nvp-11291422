@@ -2743,3 +2743,32 @@ Info.plist = 4.357.0 / 407 · minOS 16.0 · bundle com.nightvault.player · 解�
 - 卡片 onAppear 改成看**最终表**是否为空才截帧,不再用「有没有真封面」——撞图被撤下来的卡以前永远不截帧。
 - 核验:云端构建成功(公开临时仓 nvp-221107),Info.plist = 4.364.0 / 414 / minOS 16.0 / com.nightvault.player,37,299,060 字节;二进制里查到 `nv.cloudframe.tries.v`、`2026-11-29-relay`。
 - 真机未跑:没 iPad、没用户 115 账号。
+
+### 4.365.0(415) iPad 借票 —— 第二台 iPad 不登录也能用 -- 2026-11-29
+用户问：10.5 寸 iPad Pro 2017 也想装夜匣，用「加设备不重新登录」的办法怎么做。
+查下来：保管端（Cloud115Bridge）当初只做了「把票借出去」那一半，客户端那一半只在安卓上（Keeper115）。
+iPad 版没有任何地方向别的 iPad 要票 —— 所以第二台 iPad 以前只能自己扫码，一扫就把第一台顶掉。
+这一轮把客户端那一半补到 iPad 上：
+
+1. 新增 `Sources/Net/Cloud115Borrower.swift`
+   - 配置：地址（ip:port）+ 六位口令，存在偏好设置；缓存最近一次借到的票。
+   - 要票：GET /session?t=口令 → cookie/uid/ua → `Cloud115.saveCookie(..., origin: "bridge")`。
+   - 续借：冷启动先塞缓存票（界面立刻登录态），再 force 同步；每 10 分钟对一次；回前台对一次。
+   - 自动发现：NWBrowser 浏览 `_nv115._tcp`，用 NWConnection 拿 remoteEndpoint 解出 ip:port
+     （Bonjour 只给服务名，不给地址端口）。
+   - 状态文案：「票来自 <那台 iPad> · N 分钟前同步」。
+2. `Cloud115AutoLogin` 三处加门（关键，不然第二台会把第一台顶掉）
+   - `start()` 开头：借票开着就拒绝密码登录。
+   - `ensure()` expired 分支：先 force 向保管端重借；拿不到也不许拿账号密码登。
+   - `ensure()` 本机无票分支：先借票，拿不到就等。
+3. `Cloud115Session.originText` 加 `bridge` → 「借自 iPad 保管端」。
+4. 设置页在「115 保管端」后面加「115 借票（这台当客户端）」：开关、地址、口令、
+   保存并测试、自动找（列出同 Wi-Fi 里的保管端点选）。
+5. 启动（BootGate.afterFirstFrame）与回前台各接一次。
+
+- 核验：语法自检 122 文件 0 问题；云端 Build unsigned IPA 成功 + Sim Check（iPad 模拟器）成功；
+  产物 37,353,903 字节 · Info.plist = 4.365.0 / 415 · minOS 16.0 · com.nightvault.player；
+  二进制里查到 `nv.115.borrow.on`、`nv.115.borrow.cache`、「票来自」、「115 借票」、「借自 iPad 保管端」；
+  包里 66 个文件、无 115 登录态 / 会话 / 数据库。
+- 出包通道：临时公开仓 nvp-122946（跑完已转私有），私有仓只作源码留档。
+- 真机未跑：没第二台 iPad、也没有用户 115 账号。
