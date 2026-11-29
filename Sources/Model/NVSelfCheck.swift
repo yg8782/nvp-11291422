@@ -268,6 +268,12 @@ final class NVSelfCheck: ObservableObject {
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"
         out += "\n【115 截帧】\(CloudFrameQueue.shared.statsLine)\n"
+        if CloudFrameQueue.shared.lastFailNote.isEmpty == false {
+            // 有一条真失败：拿它把整条路重探一遍（只探一条，十几秒内出结论）。
+            // 光看「失败 25」谁也不知道该修哪一层。
+            let probe = await CloudFrameQueue.shared.probeLastFailure()
+            out += "  复探一张：\(probe)\n"
+        }
         if !sampleLines.isEmpty {
             out += "\n【卡片上显示的字】\n" + sampleLines.joined(separator: "\n") + "\n"
         }

@@ -2241,15 +2241,33 @@ final class Cloud115: @unchecked Sendable {
     /// 中转带着原封不动的 UA / Cookie 去取清单和分片，115 看到的是同一个人，
     /// 这条路才真的通。
     func speechStreamURL(pickcode: String) async -> URL? {
-        guard let raw = await speechRawStreamURL(pickcode: pickcode) else { return nil }
-        if HLSRelay.wantsRelay(raw),
-           let local = await HLSRelay.shared.playlistURL(upstream: raw) {
-            return local
-        }
-        return raw
+        await speechStreamURLDetail(pickcode: pickcode).url
     }
 
-    private func speechRawStreamURL(pickcode: String) async -> URL? {
+    /// 同一条轻码流，外加一份「断在哪一步」的记录。
+    ///
+    /// 截帧那一格以前只会报「失败 N」，三种完全不同的毛病混成一个数字：
+    /// 没登录态 / 115 没回视频信息 / 探针全被拒 / 中转没起来 / 系统解不出画面。
+    /// 现在把原因一路带回去，自检里直接能看出该修哪一条。
+    func speechStreamURLDetail(pickcode: String) async -> (url: URL?, trace: String) {
+        var notes: [String] = []
+        guard let raw = await speechRawStreamURL(pickcode: pickcode, trace: { notes.append($0) }) else {
+            return (nil, notes.isEmpty ? "115 没回可用清单" : notes.joined(separator: " · "))
+        }
+        if HLSRelay.wantsRelay(raw) {
+            if let local = await HLSRelay.shared.playlistURL(upstream: raw) {
+                notes.append("中转 \(HLSRelay.shared.statusLine)")
+                return (local, notes.joined(separator: " · "))
+            }
+            notes.append("中转没起来")
+        } else {
+            notes.append("主机 \(raw.host ?? "?") 不在中转范围")
+        }
+        return (raw, notes.joined(separator: " · "))
+    }
+
+    private func speechRawStreamURL(pickcode: String,
+                                    trace: ((String) -> Void)? = nil) async -> URL? {
         guard !pickcode.isEmpty else { return nil }
         cacheLock.lock()
         if let hit = speechURLCache[pickcode], Date().timeIntervalSince(hit.at) < 1800 {
@@ -2260,8 +2278,18 @@ final class Cloud115: @unchecked Sendable {
 
         // 转码档可能一条都没给（刚离线完的 4K 原档），那种也要往下走，
         // 后面还有 115 自己的清单兜底
-        guard let meta = await videoMeta(pickcode: pickcode), !meta.flagged else { return nil }
-        guard let cookie = savedCookie, !cookie.isEmpty else { return nil }
+        guard let meta = await videoMeta(pickcode: pickcode) else {
+            trace?("115 没回视频信息")
+            return nil
+        }
+        if meta.flagged {
+            trace?("115 要验证（\(meta.note.isEmpty ? "账号异常" : meta.note)）")
+            return nil
+        }
+        guard let cookie = savedCookie, !cookie.isEmpty else {
+            trace?("没有 115 登录态")
+            return nil
+        }
 
         // 低档优先：先 480，再 720、1080，最后才是不标码率的原档
         // （不标码率的那种往往就是原档，抽音轨一样慢，放到最后再试）
@@ -2286,8 +2314,10 @@ final class Cloud115: @unchecked Sendable {
                 cacheLock.lock()
                 speechURLCache[pickcode] = (u, Date())
                 cacheLock.unlock()
+                trace?("转码档 OK")
                 return u
             }
+            trace?("转码档探针：\(p.status == 0 ? "没回包" : "HTTP \(p.status)") \(p.note)")
         }
         // 连转码档都没给（常见于刚离线完的 4K 原档）：退到 115 自己的清单直连，
         // 这条不走本机中转，抽音轨总比从中转那头拖快
@@ -2297,9 +2327,14 @@ final class Cloud115: @unchecked Sendable {
                 cacheLock.lock()
                 speechURLCache[pickcode] = (h, Date())
                 cacheLock.unlock()
+                trace?("官方清单 OK")
                 return h
             }
+            trace?("官方清单探针：HTTP \(p.status) \(p.note)")
+        } else {
+            trace?("没有官方清单地址")
         }
+        trace?("转码档 \(ranked.count) 条全没过")
         return nil
     }
 

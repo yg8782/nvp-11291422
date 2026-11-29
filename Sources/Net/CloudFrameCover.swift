@@ -140,16 +140,41 @@ enum CloudFrameCover {
     /// 截帧现在也走同一条，并且**优先要低码流**（480/720）：
     /// 一张 760px 的缩略图，从 4K 原档里拉一帧要几秒，低码流半秒就够。
     private static func frameStreamURL(_ pickcode: String) async -> URL? {
+        await frameStreamURLDetail(pickcode).url
+    }
+
+    /// 跟上面同一条路，但把「断在哪一步」一起带回来。
+    ///
+    /// 为什么要带这句：4.366 的自检只报了「失败 25」，没人知道是没取到流、
+    /// 流取到了解不出画面、还是解出来了画面不过关 —— 三种修法完全不同。
+    /// 现在这条记录会直接出现在自检那一行里。
+    static func frameStreamURLDetail(_ pickcode: String) async -> (url: URL?, why: String) {
         // ① 轻码流（中转）：截一张 760px 的图，480/720 完全够，还快十几倍
-        if let u = await Cloud115.shared.speechStreamURL(pickcode: pickcode) {
-            return u
-        }
+        let light = await Cloud115.shared.speechStreamURLDetail(pickcode: pickcode)
+        if let u = light.url { return (u, light.trace) }
         // ② 退到正常播放那条（也是中转，只是码率高）：慢一点，但一定能拿到画面
-        return try? await Cloud115.shared.playURL(pickcode: pickcode)
+        if let full = try? await Cloud115.shared.playURL(pickcode: pickcode) {
+            return (full, "轻码流没取到（\(light.trace)）→ 改走播放那条")
+        }
+        return (nil, "轻码流和播放两条都没取到（\(light.trace)）")
+    }
+
+    /// 一次截帧的结果。step 是「断在哪一步」，detail 是那句话。
+    struct GrabReport {
+        var url: URL?
+        var step: String = ""
+        var detail: String = ""
+        var ok: Bool { url != nil }
     }
 
     static func grab(_ pickcode: String) async -> URL? {
-        guard let dest = file(for: pickcode) else { return nil }
+        await grabReport(pickcode).url
+    }
+
+    static func grabReport(_ pickcode: String) async -> GrabReport {
+        guard let dest = file(for: pickcode) else {
+            return GrabReport(url: nil, step: "缓存目录", detail: "目录建不出来")
+        }
 
         // 已经截过的：先验一遍画面。以前的版本只判「文件在不在」，
         // 一张黑帧存下来就永远是黑卡 —— 用户截图里那几张黑封面就是这么留下的。
@@ -158,30 +183,79 @@ enum CloudFrameCover {
                let img = UIImage(data: d),
                let cg = img.cgImage,
                frameScore(cg) >= minScore {
-                return dest
+                return GrabReport(url: dest, step: "已有", detail: "")
             }
             try? FileManager.default.removeItem(at: dest)
             invalidate(pickcode)
         }
 
-        guard let url = await frameStreamURL(pickcode) else { return nil }
+        let (maybeURL, why) = await frameStreamURLDetail(pickcode)
+        guard let url = maybeURL else {
+            return GrabReport(url: nil, step: "取流", detail: why)
+        }
         let asset = AVURLAsset(url: url)
-        let dur = (try? await asset.load(.duration))?.seconds ?? 0
+        var loadNote = ""
+        let dur: Double
+        do {
+            dur = try await asset.load(.duration).seconds
+        } catch {
+            dur = 0
+            loadNote = "时长读不出来（\(Self.errText(error))）"
+        }
 
         // ⚠️ 上一版是「第一枪过关就用」。问题在于第一枪永远在同一个位置，
         // 那一秒要是暗场/标题卡/叠化，整条片子就只剩这一张 —— 用户一屏看下去
         // 全是暗卡就是这么来的。这一版不留「第一枪」，一律跑多点取最优，
         // 但分够高就提前收手（strongScore），不多拉码流。
         var best: (cg: CGImage, score: Double)? = nil
+        var firstFail = ""
+        // 「精确帧」在流式资源上有时整条都交不出图。第一枪拿不到就不再试精确，
+        // 后面统一放宽 —— 不然一张卡要连做十几次精确 seek，比不截还慢。
+        var exactBroken = false
         for t in candidateTimes(duration: dur) {
-            guard let cg = await shot(asset: asset, at: t) else { continue }
+            let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
+            var img = exactBroken ? nil : await shotOnce(asset: asset, at: at, tolerance: .zero)
+            if img == nil {
+                if !exactBroken {
+                    exactBroken = true
+                    if firstFail.isEmpty { firstFail = "\(Int(t))s 精确帧拿不到" }
+                }
+                img = await shotOnce(asset: asset, at: at,
+                                     tolerance: CMTime(seconds: 3, preferredTimescale: 600))
+            }
+            guard let cg = img else {
+                if firstFail.isEmpty { firstFail = "\(Int(t))s 拿不到帧" }
+                continue
+            }
             let s = frameScore(cg)
             if best == nil || s > best!.score { best = (cg, s) }
             if s >= strongScore { break }
         }
-        guard let pick = best else { return nil }
+        if best == nil {
+            // ② 流式地址一帧都交不出来：改成「把开头几段拉到本地，再从本地文件截」。
+            //    系统解码器在流地址上做精确 seek 本来就容易失手；本地文件没有这个问题。
+            //    只在流式那一路彻底失败时才走，正常卡片一张都不用多下。
+            let local = await localSegmentFrame(url)
+            if let cg = local.img {
+                if let u = save(presentable(cg), to: dest, pickcode: pickcode, weak: false) {
+                    return GrabReport(url: u, step: "存下·本地分片", detail: "")
+                }
+                return GrabReport(url: nil, step: "写盘", detail: "图存不进缓存目录")
+            }
+            var d = "六个时间点一个都没解出画面"
+            if !firstFail.isEmpty { d += "：\(firstFail)" }
+            else if !loadNote.isEmpty { d += "：\(loadNote)" }
+            d += "；本地分片也没成：\(local.note)"
+            return GrabReport(url: nil, step: "解码", detail: d)
+        }
+        guard let pick = best else {
+            return GrabReport(url: nil, step: "解码", detail: "六个时间点一个都没解出画面")
+        }
         if pick.score >= minScore {
-            return save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: false)
+            if let u = save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: false) {
+                return GrabReport(url: u, step: "存下", detail: "")
+            }
+            return GrabReport(url: nil, step: "写盘", detail: "图存不进缓存目录")
         }
         // 一个都没过线：如果这几帧里有一帧「虽然暗/淡，但确实是画面」
         // （不是黑场、不是纯色、不是糊成一团），就先把它存下来顶着。
@@ -191,8 +265,142 @@ enum CloudFrameCover {
         // 「亮堂堂」的时间点是常事。全按 52 卡住的结果就是他一整片黑卡 ——
         // 没图比错图强，可一张自己的画面总比一块黑强。
         // 这种帧标成 weak，隔一天判过期重截，等截到更好的自动换掉。
-        guard let s = stats(pick.cg), usableWeak(s) else { return nil }
-        return save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: true)
+        let pickStats = stats(pick.cg)
+        guard let s = pickStats, usableWeak(s) else {
+            var d = "画面不过关（\(Int(pick.score)) 分"
+            if let pickStats = pickStats {
+                d += String(format: "，亮度 %.0f 层次 %.0f 细节 %.1f",
+                            pickStats.mean, pickStats.sd, pickStats.edge)
+            }
+            d += "）"
+            return GrabReport(url: nil, step: "画面不过关", detail: d)
+        }
+        if let u = save(presentable(pick.cg), to: dest, pickcode: pickcode, weak: true) {
+            return GrabReport(url: u, step: "存下·弱帧", detail: "")
+        }
+        return GrabReport(url: nil, step: "写盘", detail: "图存不进缓存目录")
+    }
+
+    /// 自检专用：拿一条现成的流，把「解码」这一段单独走一遍并报出结果。
+    /// 只试前三个时间点、每个最多两次（精确 + ±3 秒），十几秒内出结论。
+    static func probeFrames(url: URL) async -> String {
+        let asset = AVURLAsset(url: url)
+        var out: [String] = []
+        var dur: Double = 0
+        do {
+            dur = try await asset.load(.duration).seconds
+            out.append(String(format: "时长 %.0f 秒", dur))
+        } catch {
+            out.append("时长读不出来（\(errText(error))）")
+        }
+        let times = Array(candidateTimes(duration: dur).prefix(3))
+        var got = 0
+        for t in times {
+            let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
+            if let cg = await shotOnce(asset: asset, at: at, tolerance: .zero) {
+                got += 1
+                out.append("\(Int(t))s ✓ \(Int(frameScore(cg))) 分")
+            } else if let cg = await shotOnce(asset: asset, at: at,
+                                              tolerance: CMTime(seconds: 3, preferredTimescale: 600)) {
+                got += 1
+                out.append("\(Int(t))s ✓ 放宽后 \(Int(frameScore(cg))) 分")
+            } else {
+                out.append("\(Int(t))s ✕ 拿不到帧")
+            }
+            if got > 0 { break }
+        }
+        return out.joined(separator: " · ")
+    }
+
+    /// 最后一道兜底：把清单开头的几个分片拉到本地拼成一个临时文件，再从本地截一帧。
+    ///
+    /// 为什么需要它：系统解码器（AVFoundation）在**流式**地址上做精确定位经常
+    /// 整条都交不出图 —— 25 张卡全军覆没就是这种「一步都走不动」的样子。
+    /// 本地文件不存在这个问题，seek 是确定性的。
+    /// 只在流式那一路彻底失败时才跑，正常卡片不会多下任何一个字节。
+    private static func localSegmentFrame(_ url: URL) async -> (img: CGImage?, note: String) {
+        guard !url.isFileURL else { return (nil, "已经是本地地址") }
+        guard url.host == "127.0.0.1" || url.host == "localhost" else {
+            return (nil, "不是本机中转地址（\(url.host ?? "?")），拉分片带不上 115 身份")
+        }
+        guard let text = await fetchText(url) else { return (nil, "本机清单取不到") }
+
+        var initSeg: URL?
+        var segs: [URL] = []
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-MAP") {
+                if let k = line.range(of: "URI=\"") {
+                    let after = line[k.upperBound...]
+                    if let close = after.firstIndex(of: "\""),
+                       let u = URL(string: String(after[..<close]), relativeTo: url)?.absoluteURL {
+                        initSeg = u
+                    }
+                }
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            guard let u = URL(string: line, relativeTo: url)?.absoluteURL else { continue }
+            segs.append(u)
+        }
+        guard !segs.isEmpty else { return (nil, "清单里没有分片") }
+        // 4 段足够走到「正片开始之后」；再多纯属白下流量
+        let take = Array(segs.prefix(4))
+
+        var body = Data()
+        var isFMP4 = false
+        if let initSeg = initSeg {
+            guard let d = await fetchData(initSeg, cap: 4 << 20) else { return (nil, "init 段取不到") }
+            body.append(d)
+            isFMP4 = true
+        }
+        for seg in take {
+            guard let d = await fetchData(seg, cap: 12 << 20) else { return (nil, "分片取不到") }
+            if body.count + d.count > 40 << 20 { break }
+            body.append(d)
+        }
+        guard body.count > 60_000 else { return (nil, "分片太小（\(body.count) 字节）") }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nvframe-\(UUID().uuidString).\(isFMP4 ? "mp4" : "ts")")
+        guard (try? body.write(to: tmp, options: .atomic)) != nil else { return (nil, "临时文件写不进") }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let asset = AVURLAsset(url: tmp)
+        let dur = (try? await asset.load(.duration))?.seconds ?? 0
+        guard dur.isFinite, dur > 3 else { return (nil, "拼出来的片段读不出时长（\(body.count) 字节）") }
+        // 开头那几段里常是片头 logo，往后挪一点再取
+        for t in [dur * 0.55, dur * 0.75, dur * 0.35] {
+            let at = CMTime(seconds: max(1.0, t), preferredTimescale: 600)
+            if let cg = await shotOnce(asset: asset, at: at, tolerance: CMTime(seconds: 2, preferredTimescale: 600)) {
+                if frameScore(cg) >= minScore { return (cg, "") }
+            }
+        }
+        return (nil, "片段 \(Int(dur)) 秒，里面没截到合格画面")
+    }
+
+    private static func fetchText(_ url: URL) async -> String? {
+        guard let d = await fetchData(url, cap: 2 << 20) else { return nil }
+        let t = String(decoding: d, as: UTF8.self)
+        return t.contains("#EXTM3U") ? t : nil
+    }
+
+    private static func fetchData(_ url: URL, cap: Int) async -> Data? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        guard let (d, resp) = try? await URLSession.shared.data(for: req) else { return nil }
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        guard d.count <= cap else { return nil }
+        return d
+    }
+
+    private static func errText(_ error: Error) -> String {
+        let ns = error as NSError
+        let code = ns.code
+        var s = "\(ns.domain) \(code)"
+        if let u = ns.userInfo[NSLocalizedDescriptionKey] as? String, !u.isEmpty { s += " \(u)" }
+        return s
     }
 
     /// 弱帧的底线：只拦「根本不是画面」的（黑场、白场、纯色、糊成一片），
@@ -221,20 +429,22 @@ enum CloudFrameCover {
         return ratio.map { min(max(2.0, duration * $0), tail) }
     }
 
-    private static func shot(asset: AVAsset, at seconds: Double) async -> CGImage? {
+    /// 单次取帧。用 iOS 16 的 `image(at:)`，它能直接把错误交回来 ——
+    /// 以前的老回调把 error 丢了，于是自检只能看到「没图」，看不见为什么没图。
+    private static func shotOnce(asset: AVAsset, at: CMTime, tolerance: CMTime) async -> CGImage? {
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 720, height: 720)
-        // ⚠️ 2026-11-28：容差原来是 ±2 秒。
-        //
-        // 系统允许在这个窗口里挑**任意一帧**交货，实际挑到的常常是转场/叠化那一帧 ——
-        // 用户截图里左边那两张「重影、糊成一团」的卡就是这么来的：
-        // 不是片子暗，是抽到了两镜之间的叠化帧。
-        // 改成精确帧（容差 0）：解码会慢一点点，但拿到的是我们要的那一秒。
-        gen.requestedTimeToleranceBefore = .zero
-        gen.requestedTimeToleranceAfter = .zero
-        let at = CMTime(seconds: max(0.5, seconds), preferredTimescale: 600)
-        // forTimes 只传了一个时间点，回调只会来一次
+        gen.requestedTimeToleranceBefore = tolerance
+        gen.requestedTimeToleranceAfter = tolerance
+        if #available(iOS 16.0, *) {
+            do {
+                let r = try await gen.image(at: at)
+                return r.image
+            } catch {
+                return nil
+            }
+        }
         return await withCheckedContinuation { cont in
             gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: at)]) { _, img, _, _, _ in
                 cont.resume(returning: img)
@@ -419,6 +629,12 @@ final class CloudFrameQueue: ObservableObject {
     /// 失败时间。以前是一次失败就整轮不再试；115 登录态晚到、或者网络抖一下，
     /// 那一格就永久空了。现在过 10 分钟允许再来一次。
     private var failed: [String: Date] = [:]
+    /// 失败原因：断在哪一步 → 次数。自检那一行直接摆出来。
+    private var failSteps: [String: Int] = [:]
+    /// 最近一次失败的完整说明（自检里「最近一次失败：…」那一行）
+    private(set) var lastFailNote: String = ""
+    /// 最近一张失败卡片的 pickcode，自检可以考虑单独探它一条
+    private(set) var lastFailPick: String = ""
     private var pending: [String] = []
     private var active = 0
 
@@ -432,7 +648,7 @@ final class CloudFrameQueue: ObservableObject {
     /// 截帧规则版本。抬一格，以前那些「试满三次、以后都别试了」的记录就作废一次。
     /// 4.364/414：截帧从 115 裸地址换成中转低码流（以前分片一律 403，从没成功过），
     /// 老库里的失败计数全是那次 403 留下的，必须清掉，不然这一格要等到第二天才重试。
-    private static let triesVersion = "2026-11-29-relay"
+    private static let triesVersion = "2026-11-30-local-fallback"
     private static let triesVersionKey = "nv.cloudframe.tries.v"
     private var maxTriesPerDay: Int { 4 }
 
@@ -480,13 +696,38 @@ final class CloudFrameQueue: ObservableObject {
     private(set) var failCount = 0
 
     var statsLine: String {
-        "截帧：已存 \(done.count) · 排队 \(pending.count) · 进行中 \(active) · 失败 \(failCount)"
+        var s = "截帧：已存 \(done.count) · 排队 \(pending.count) · 进行中 \(active) · 失败 \(failCount)"
+        if !failSteps.isEmpty {
+            let parts = failSteps.sorted { $0.value > $1.value }
+                .prefix(4)
+                .map { "\($0.key) \($0.value)" }
+            s += "（" + parts.joined(separator: " · ") + "）"
+        }
+        if !lastFailNote.isEmpty {
+            s += "\n  最近一次失败：\(lastFailNote)"
+        }
+        return s
+    }
+
+    /// 自检用：拿最近一张失败的卡，把整条路重探一遍，把断点写清楚。
+    /// 只探一条，不碰队列里的活。
+    func probeLastFailure() async -> String {
+        let pc = lastFailPick
+        guard pc.count >= 8 else { return "这次还没失败过卡片" }
+        let stream = await CloudFrameCover.frameStreamURLDetail(pc)
+        var out = stream.url == nil ? "取流 ✕ \(stream.why)" : "取流 ✓ \(stream.why)"
+        guard let u = stream.url else { return out }
+        out += "\n  " + (await CloudFrameCover.probeFrames(url: u))
+        return out
     }
 
     /// 设置页那颗「115 封面全部重截」用：清掉已存/失败记录，卡片会重新排队。
     func resetAll() {
         done.removeAll()
         failed.removeAll()
+        failSteps.removeAll()
+        lastFailNote = ""
+        lastFailPick = ""
         pending.removeAll()
         okCount = 0
         failCount = 0
@@ -518,17 +759,22 @@ final class CloudFrameQueue: ObservableObject {
             active += 1
             self.noteTry(pc)
             Task { [weak self] in
-                let url = await CloudFrameCover.grab(pc)
+                let r = await CloudFrameCover.grabReport(pc)
                 guard let self else { return }
                 self.active -= 1
                 self.busy.remove(pc)
-                if url != nil {
+                if let url = r.url {
+                    _ = url
                     self.done.insert(pc)
                     self.okCount += 1
                     self.rev &+= 1
                 } else {
                     self.failed[pc] = Date()
                     self.failCount += 1
+                    self.failSteps[r.step, default: 0] += 1
+                    self.lastFailPick = pc
+                    let d = r.detail.isEmpty ? r.step : "\(r.step) · \(r.detail)"
+                    self.lastFailNote = d.count > 220 ? String(d.prefix(220)) + "…" : d
                 }
                 self.pump()
             }
