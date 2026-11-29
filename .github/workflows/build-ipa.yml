@@ -1,0 +1,263 @@
+# NightVault iOS · GitHub Actions 出 ipa（不签名，TrollStore 直接装）
+# 放在仓库的 .github/workflows/build-ipa.yml
+# 要点：
+#  1) 按「包内版本号」挑源码 zip，不按文件名排（仓库里躺着老包也不会挑错）
+#  2) 解压后把 project.yml 漏列的 Swift 自动补进清单，清单外的一律删掉
+#  3) 解码库 MPVKit 的 MinimumOSVersion 拉回 16.0（打包前再修一次，仓内文件也修）
+#  4) 编译失败只把 error: 行打到日志末尾，不用翻几千行
+
+name: NightVault IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: 取仓库文件
+        uses: actions/checkout@v4
+
+      - name: 挑源码包并解压（看包内版本号，不看文件名）
+        run: |
+          set -e
+          BEST=""
+          BESTV=""
+          echo "---- 仓库根目录的压缩包 ----"
+          for z in *.zip; do
+            [ -f "$z" ] || continue
+            v=$(unzip -p "$z" 'project.yml' 2>/dev/null | grep -m1 'MARKETING_VERSION' | sed 's/.*MARKETING_VERSION:[ ]*//' | tr -d "\"' \r" || true)
+            if [ -z "$v" ]; then
+              v=$(unzip -p "$z" '*/project.yml' 2>/dev/null | grep -m1 'MARKETING_VERSION' | sed 's/.*MARKETING_VERSION:[ ]*//' | tr -d "\"' \r" || true)
+            fi
+            echo "  $z -> 包内版本 ${v:-未知}"
+            [ -z "$v" ] && continue
+            if [ -z "$BEST" ]; then BEST="$z"; BESTV="$v"; continue; fi
+            NEWER=$(printf '%s\n%s\n' "$BESTV" "$v" | sort -V | tail -1)
+            if [ "$NEWER" = "$v" ]; then BEST="$z"; BESTV="$v"; fi
+          done
+          test -n "$BEST" || { echo "FAIL: 仓库根目录没有源码 zip"; exit 1; }
+          echo "使用源码包: $BEST（包内版本 $BESTV）"
+
+          rm -rf ._src app
+          mkdir -p ._src
+          unzip -q -o "$BEST" -d ._src
+          if [ -d ._src/Sources ]; then
+            mv ._src ./app
+          elif [ -d ._src/app/Sources ]; then
+            mv ._src/app ./app
+          else
+            HIT=$(find ._src -maxdepth 3 -type d -name Sources | head -1)
+            test -n "$HIT" || { echo "FAIL: 压缩包里没找到 Sources"; exit 1; }
+            mv "$(dirname "$HIT")" ./app
+          fi
+          rm -rf ._src
+          test -d app/Sources || { echo "FAIL: 没找到 app/Sources"; exit 1; }
+          echo "磁盘上的 Swift 文件数: $(find app/Sources -name '*.swift' | wc -l | tr -d ' ')"
+          echo "包内版本: $(grep -m1 'MARKETING_VERSION' app/project.yml | sed 's/.*: *//') build $(grep -m1 'CURRENT_PROJECT_VERSION' app/project.yml | sed 's/.*: *//')"
+
+      - name: 清单核对（漏列的补上，清单外的删掉）
+        run: |
+          set -e
+          cd app
+          grep -o 'path: Sources/[^ ]*\.swift' project.yml 2>/dev/null | sed 's/^path: //' | tr -d "\"'" | sort -u > /tmp/nv_keep.txt || true
+
+          # 磁盘上有、清单里漏了的，自动补进 project.yml
+          find Sources -name '*.swift' | sort > /tmp/nv_have0.txt
+          : > /tmp/nv_auto.txt
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            grep -qxF "$f" /tmp/nv_keep.txt || echo "$f" >> /tmp/nv_auto.txt
+          done < /tmp/nv_have0.txt
+          if [ -s /tmp/nv_auto.txt ]; then
+            awk 'BEGIN { while ((getline line < "/tmp/nv_auto.txt") > 0) a[++n] = line }
+                 { L[NR] = $0; if ($0 ~ /^[[:space:]]*- path: Sources\//) last = NR }
+                 END {
+                   for (i = 1; i <= NR; i++) {
+                     print L[i]
+                     if (i == last) {
+                       ind = "      "
+                       if (match(L[i], /^[[:space:]]*/)) ind = substr(L[i], 1, RLENGTH)
+                       for (j = 1; j <= n; j++) print ind "- path: " a[j]
+                     }
+                   }
+                 }' project.yml > /tmp/nv_yml_new.txt
+            mv /tmp/nv_yml_new.txt project.yml
+            grep -o 'path: Sources/[^ ]*\.swift' project.yml | sed 's/^path: //' | tr -d "\"'" | sort -u > /tmp/nv_keep.txt
+            echo "已自动补进清单: $(tr '\n' ' ' < /tmp/nv_auto.txt)"
+          else
+            echo "清单完整，无需补齐"
+          fi
+
+          KEEP=$(wc -l < /tmp/nv_keep.txt | tr -d ' ')
+          echo "清单文件数: $KEEP"
+          test "$KEEP" -ge 50 || { echo "FAIL: project.yml 只列出 $KEEP 个文件，包不对"; exit 1; }
+
+          find Sources -name '*.swift' | sort > /tmp/nv_have.txt
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if ! grep -qxF "$f" /tmp/nv_keep.txt; then
+              rm -f "$f"
+              echo "删掉清单外的文件: $f"
+            fi
+          done < /tmp/nv_have.txt
+
+          MISS=0
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [ -f "$f" ] || { echo "缺少文件: $f"; MISS=$((MISS+1)); }
+          done < /tmp/nv_keep.txt
+          if [ "$MISS" -gt 0 ]; then echo "FAIL: 缺 $MISS 个文件，源码包不完整"; exit 1; fi
+          echo "文件校验通过: $(find Sources -name '*.swift' | wc -l | tr -d ' ') 个（清单 $KEEP 个）"
+
+      - name: 装 xcodegen
+        run: |
+          set -e
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen --version
+          else
+            brew install xcodegen
+            xcodegen --version
+          fi
+
+      - name: 生成 Xcode 工程
+        working-directory: app
+        run: |
+          set -e
+          mkdir -p Resources/fonts Resources/Icons
+          rm -rf NightVault.xcodeproj
+          xcodegen generate
+          echo "工程收录的 Swift: $(grep -c '\.swift' NightVault.xcodeproj/project.pbxproj || true)"
+
+      - name: 拉取解码库
+        working-directory: app
+        run: |
+          set -e
+          xcodebuild -resolvePackageDependencies \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -derivedDataPath build || true
+          echo "---- 解码库 ----"
+          find build/SourcePackages/artifacts -maxdepth 3 -name "*.framework" -type d 2>/dev/null | sed 's#.*/##' | sort -u || true
+
+      - name: 修解码库最低系统版本
+        working-directory: app
+        run: |
+          set -e
+          python3 - <<'PY'
+          import glob, os, plistlib
+          base = os.path.join("build", "SourcePackages", "artifacts")
+          files = glob.glob(os.path.join(base, "**", "*.framework", "Info.plist"), recursive=True)
+          fixed = 0
+          for p in files:
+              try:
+                  with open(p, "rb") as f:
+                      d = plistlib.load(f)
+              except Exception:
+                  continue
+              v = str(d.get("MinimumOSVersion", "")).strip()
+              if not v:
+                  continue
+              try:
+                  major = float(v.split(".")[0])
+              except Exception:
+                  continue
+              if major > 16.0:
+                  d["MinimumOSVersion"] = "16.0"
+                  with open(p, "wb") as f:
+                      plistlib.dump(d, f, fmt=plistlib.FMT_XML, sort_keys=False)
+                  fixed += 1
+                  print("修正:", p.split("/")[-2], "原值", v)
+          print("检查", len(files), "个，修正", fixed, "个")
+          PY
+
+      - name: 编译 Release（不签名）
+        working-directory: app
+        run: |
+          echo "---- 环境 ----"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          set +e
+          xcodebuild \
+            -project NightVault.xcodeproj \
+            -scheme NightVault \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > /tmp/build.log 2>&1
+          RC=$?
+          set -e
+          echo "编译退出码: $RC"
+          tail -25 /tmp/build.log || true
+          APP_BIN=$(find build/Build/Products/Release-iphoneos -maxdepth 2 -name "NightVault" -type f 2>/dev/null | head -1)
+          if [ -n "$APP_BIN" ]; then echo "产物架构: $(lipo -archs "$APP_BIN" 2>/dev/null)"; fi
+          if [ "$RC" -ne 0 ]; then
+            echo "==== 关键线索 ===="
+            grep -m 6 -E "no such module|unable to type-check|failed to emit module|requires that|Segmentation fault|Command .* failed with a nonzero exit code" /tmp/build.log || echo "（没有典型线索）"
+            echo "==== 错误行 ===="
+            ERR=$(grep -E "error:" /tmp/build.log | sort -u | head -40 || true)
+            if [ -n "$ERR" ]; then echo "$ERR"; else grep -i -E "error|failed" /tmp/build.log | tail -12; fi
+            exit 1
+          fi
+          echo "编译通过"
+
+      - name: 打包 ipa（顺带修仓内解码库版本）
+        run: |
+          set -e
+          APP=$(find app/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP"
+          test -n "$APP"
+          export APP_BUNDLE="$APP"
+          python3 - <<'PY'
+          import glob, os, plistlib
+          app = os.environ["APP_BUNDLE"]
+          pats = [
+              os.path.join(app, "Frameworks", "*.framework", "Info.plist"),
+              os.path.join(app, "Frameworks", "*.framework", "Versions", "*", "Resources", "Info.plist"),
+          ]
+          files = []
+          for pat in pats:
+              files += glob.glob(pat)
+          fixed = 0
+          for p in files:
+              try:
+                  with open(p, "rb") as f:
+                      d = plistlib.load(f)
+              except Exception:
+                  continue
+              v = str(d.get("MinimumOSVersion", "")).strip()
+              if not v:
+                  continue
+              try:
+                  major = float(v.split(".")[0])
+              except Exception:
+                  continue
+              if major > 16.0:
+                  d["MinimumOSVersion"] = "16.0"
+                  with open(p, "wb") as f:
+                      plistlib.dump(d, f, fmt=plistlib.FMT_XML, sort_keys=False)
+                  fixed += 1
+                  print("app内修正:", p.split("/")[-2], "原值", v)
+          print("app内检查", len(files), "个，修正", fixed, "个")
+          PY
+          rm -rf Payload NightVault.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry NightVault.ipa Payload
+          rm -rf Payload
+          ls -lh NightVault.ipa
+          echo "---- 版本核对 ----"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+
+      - name: 上传 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightVault-ipa
+          path: NightVault.ipa
+          if-no-files-found: error
