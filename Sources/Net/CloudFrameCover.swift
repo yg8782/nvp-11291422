@@ -214,7 +214,10 @@ enum CloudFrameCover {
         var exactBroken = false
         for t in candidateTimes(duration: dur) {
             let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
-            var img = exactBroken ? nil : await shotOnce(asset: asset, at: at, tolerance: .zero)
+            var img: CGImage? = nil
+            if !exactBroken {
+                img = await shotOnce(asset: asset, at: at, tolerance: .zero)
+            }
             if img == nil {
                 if !exactBroken {
                     exactBroken = true
