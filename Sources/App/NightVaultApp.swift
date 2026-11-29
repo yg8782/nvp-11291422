@@ -43,6 +43,11 @@ struct NightVaultApp: App {
         BootGate.shared.afterFirstFrame {
             Cloud115Bridge.shared.ensureRunning()
         }
+        // 115 借票（这台当客户端）：开了开关就把上次借到的那张票先塞回本机，
+        // 界面立刻是登录态，然后后台跟保管端对一次拿新的。
+        BootGate.shared.afterFirstFrame {
+            Cloud115Borrower.shared.boot()
+        }
         // 字幕库里那些「名字写着 zh、内容其实是英文」的老文件，开机挪到 en/ 去。
         // 不挪的话它们会被当成中文字幕挂上来，看着就是「字幕全是英文」。
         // 这件事要翻一遍目录，纯属维护活儿——放到后台队列去跑，别卡在启动那一下。
@@ -239,6 +244,11 @@ struct NightVaultApp: App {
                 case .active:
                     // 每次回到前台补一次续期：用的次数越多，登录活得越久
                     AccountShield.shared.refresh()
+                    // 借票的那台：先跟 iPad 对一次票（它那边续期了，这边要跟上），
+                    // 再拿票去 115 续期
+                    if Cloud115Borrower.shared.isOn {
+                        Cloud115Borrower.shared.syncSoon()
+                    }
                     Task { await Cloud115.shared.keepAlive() }
                     Cloud115AutoLogin.shared.onForeground()
                     // 保管端被系统收掉过的话，这一下自己起来

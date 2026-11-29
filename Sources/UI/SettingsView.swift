@@ -282,6 +282,11 @@ struct SettingsView: View {
                             Cloud115BridgeCard()
                         }
 
+                        // 反过来：这一台不登录，票从上面那台借（第二台 iPad / 更多设备走这条）
+                        section("115 借票（这台当客户端）") {
+                            Cloud115BorrowCard()
+                        }
+
                         // 卡卡字幕组这类「按季发电报附件」的字幕库：
                         // 一次把 115 里的字幕目录同步进本机，之后每部片开播自动挂
                         KakaLibraryCard()
@@ -2730,5 +2735,207 @@ private struct Cloud115BridgeCard: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f.string(from: d)
+    }
+}
+
+/// 115 借票卡片（这台当客户端）。
+///
+/// 跟上面那张「保管端」是一对：那台把票借出去，这台来借。
+/// 解决的就是「第二台 iPad 也想用夜匣，但自己登一次会把第一台挤下线」。
+@MainActor
+private struct Cloud115BorrowCard: View {
+
+    @ObservedObject private var borrow = Cloud115Borrower.shared
+
+    @State private var on = Cloud115Borrower.shared.isOn
+    @State private var addr = ""
+    @State private var token = ""
+    @State private var testing = false
+    @State private var result = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(borrow.ok ? Theme.gold : Color.orange.opacity(0.85))
+                    .frame(width: 7, height: 7)
+                Text(borrow.statusText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                Spacer(minLength: 0)
+            }
+
+            Text("这台当「客户端」：不登录、不扫码，票从另一台开着「115 保管端」的 iPad 借。加第二台、第三台设备都走这条——每台自己扫一次码，会把别人挤下线；借票就不会。片子照旧从 115 直连拉，不经过那台 iPad。")
+                .font(.system(size: 11.5))
+                .foregroundColor(Theme.dim.opacity(0.8))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(isOn: Binding(
+                get: { on },
+                set: { v in
+                    on = v
+                    borrow.setOn(v)
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("这台向 iPad 借票")
+                        .font(.system(size: 14))
+                        .foregroundColor(Theme.text)
+                    Text("要跟那台 iPad 在同一个 Wi-Fi 下。第一次填地址和口令时，系统会问「是否允许夜匣访问本地网络」，选允许。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if on {
+                Divider().background(Color.white.opacity(0.08))
+
+                field("那台 iPad 的地址", text: $addr, placeholder: "192.168.1.20:11515")
+
+                field("口令", text: $token, placeholder: "六位 · 看那台 iPad 上显示的")
+
+                HStack(spacing: 10) {
+                    Button {
+                        saveAndTest()
+                    } label: {
+                        Text(testing ? "正在测…" : "保存并测试")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Theme.gold))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(testing)
+
+                    Button {
+                        borrow.discover()
+                    } label: {
+                        Text(borrow.discovering ? "正在找…" : "自动找")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().stroke(Theme.gold.opacity(0.7), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 0)
+                }
+
+                if !borrow.peers.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(borrow.peers) { p in
+                            Button {
+                                borrow.adopt(p)
+                                addr = "\(p.host):\(p.port)"
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(p.name)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundColor(Theme.text)
+                                    Text("\(p.host):\(p.port)")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundColor(Theme.dim)
+                                    Spacer(minLength: 0)
+                                    Text("用这台")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(Theme.gold)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !result.isEmpty {
+                    Text(result)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !borrow.note.isEmpty {
+                    Text(borrow.note)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Theme.dim.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text("两条要记住：① 开了借票就别在这台上扫码 / 用账号密码登录——那会把 iPad 那张票顶掉，两台一起掉线；② 这台别同时开上面的「保管端」，一台当保管端、其余当客户端就够了。")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.dim.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear {
+            on = Cloud115Borrower.shared.isOn
+            let h = Cloud115Borrower.shared.host
+            if !h.isEmpty {
+                addr = "\(h):\(Cloud115Borrower.shared.port)"
+            }
+            token = Cloud115Borrower.shared.token
+        }
+    }
+
+    private func saveAndTest() {
+        guard let (h, p) = Self.parse(addr) else {
+            result = "先填那台 iPad 设置里显示的地址，形如 192.168.1.20:11515"
+            return
+        }
+        let tk = token.trimmingCharacters(in: .whitespaces).uppercased()
+        guard tk.count == 6 else {
+            result = "口令是六位（看那台 iPad 上那串，去掉容易看错的 0/1）"
+            return
+        }
+        token = tk
+        addr = "\(h):\(p)"
+        borrow.save(host: h, port: p, token: tk)
+
+        testing = true
+        result = "正在测…"
+        Task {
+            let r = await borrow.probe(host: h, port: p, token: tk)
+            let good = await borrow.sync(force: true)
+            await MainActor.run {
+                testing = false
+                result = good ? "通了 · 票已拿到，也存进本机了" : r
+            }
+        }
+    }
+
+    private static func parse(_ s: String) -> (String, Int)? {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return nil }
+        if let i = t.lastIndex(of: ":") {
+            let h = String(t[..<i]).trimmingCharacters(in: .whitespaces)
+            let ps = String(t[t.index(after: i)...]).trimmingCharacters(in: .whitespaces)
+            guard !h.isEmpty else { return nil }
+            let p = Int(ps) ?? 11515
+            return (h, (p > 0 && p < 65536) ? p : 11515)
+        }
+        return (t, 11515)
+    }
+
+    @ViewBuilder
+    private func field(_ title: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(Theme.dim)
+            TextField(placeholder, text: text)
+                .font(.system(size: 13))
+                .foregroundColor(Theme.text)
+                .autocorrectionDisabled(true)
+                .textInputAutocapitalization(.characters)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+        }
     }
 }

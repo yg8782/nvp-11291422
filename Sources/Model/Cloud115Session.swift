@@ -208,6 +208,7 @@ final class Cloud115Session {
         case "qr": return "扫码登录"
         case "password": return "账号密码登录"
         case "web": return "网页扫码登录"
+        case "bridge": return "借自 iPad 保管端"
         case "preset": return "随包登录态"
         default: return "登录"
         }

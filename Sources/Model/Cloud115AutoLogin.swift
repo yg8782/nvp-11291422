@@ -225,6 +225,27 @@ final class Cloud115AutoLogin: ObservableObject {
                 return
 
             case .expired:
+                // 这台是「借票」的：票只从 iPad 保管端来。
+                // 绝不能在这儿拿本机存的账号密码重登一次 —— 115 会顺手把保管端那张票
+                // 一起作废，结果两台设备一起掉线（安卓当初就是这么被顶的）。
+                if Cloud115Borrower.shared.isOn {
+                    if await Cloud115Borrower.shared.sync(force: true) {
+                        await MainActor.run {
+                            self.sessionSuspect = false
+                            self.needsUser = false
+                            self.retryStep = 0
+                            self.lastMessage = "票已从 iPad 重新借到"
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        self.sessionSuspect = true
+                        self.needsUser = false
+                        self.lastMessage = "这台用 iPad 借来的票；现在连不上那台 iPad，把它上面的夜匣打开、确认两台同一个 Wi-Fi"
+                    }
+                    scheduleRetry(after: 30)
+                    return
+                }
                 // 先试包里带的随包登录态：这份只要还有效，就是「打开即用」，密码和扫码都不用。
                 if await Cloud115PresetSession.shared.adopt(force: true) {
                     await MainActor.run {
@@ -271,6 +292,19 @@ final class Cloud115AutoLogin: ObservableObject {
                 }
                 scheduleRetry(after: 25)
             }
+            return
+        }
+
+        // 借票模式：本机不该有「自己的登录」，票从 iPad 来。手上没票就去要一张，
+        // 拿不到也只等下次，别自作主张用账号密码登（会把保管端那张顶掉）。
+        if Cloud115Borrower.shared.isOn {
+            if await Cloud115Borrower.shared.sync(force: force) { return }
+            await MainActor.run {
+                if self.lastMessage.isEmpty {
+                    self.lastMessage = "这台用 iPad 借来的票；现在还没连上它，去设置 →「115 借票」填那台 iPad 的地址和六位口令"
+                }
+            }
+            scheduleRetry(after: 45)
             return
         }
 
@@ -382,6 +416,12 @@ final class Cloud115AutoLogin: ObservableObject {
     /// 开一轮静默登录。调用方保证在主线程。
     /// manual = true 是你自己点按钮触发的：账号冷却也放行，不然改完密码想立刻试一下还得先解冷却。
     func start(reason: String, manual: Bool = false) {
+        // 借票模式：这台不登录、不扫码，票只在保管端那张。
+        // 这里要是真拿账号密码登一次，115 会立刻把保管端那张作废，两台一起掉线。
+        if Cloud115Borrower.shared.isOn {
+            lastMessage = "这台是从 iPad 借票的，不会自己登录（会把 iPad 那张票顶掉）。要单独登录，先在设置里把「115 借票」关掉。"
+            return
+        }
         // manual = 人在设置页亲手点的那一下：总开关关着也照样跑。
         // 这一版把「自动」关掉了，登录一律靠手点，别让开关挡住手点。
         guard enabled || manual else {
